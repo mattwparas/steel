@@ -10,7 +10,10 @@ use core::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{ffi::OsStr, fmt};
 
-pub static OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    pub static OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+}
 pub(crate) static MAXIMUM_OBJECTS: usize = 50000;
 
 pub use shared::{GcMut, MutContainer, ShareableMut, Shared, SharedMut};
@@ -1231,8 +1234,11 @@ pub mod unsafe_erased_pointers {
     // TODO: Think about if this makes sense, of it we need to move to something that isn't
     // thread local. I _think_ this makes complete sense, given that the main thread of execution
     // is not going to be moved across threads. Nothing ever references this?
-    thread_local! {
-        static NURSERY: OpaqueReferenceNursery = OpaqueReferenceNursery::new();
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            static NURSERY: OpaqueReferenceNursery = OpaqueReferenceNursery::new();
+        }
     }
 
     impl OpaqueReferenceNursery {

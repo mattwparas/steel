@@ -2237,8 +2237,11 @@ impl BoxedDynFunction {
     }
 }
 
-thread_local! {
-    pub static FFI_MODULES: Arc<Mutex<Vec<RBox<FFIModule>>>> = Arc::new(Mutex::new(Vec::new()));
+steel_parser::process_state! {
+    #[state(Remade)]
+    thread_local! {
+        pub static FFI_MODULES: Arc<Mutex<Vec<RBox<FFIModule>>>> = Arc::new(Mutex::new(Vec::new()));
+    }
 }
 
 pub struct FFIWrappedModule {

@@ -1004,31 +1004,43 @@ pub fn channel_try_recv(receiver: &SteelVal) -> Result<SteelVal> {
     }
 }
 
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    static EMPTY_CHANNEL_OBJECT: once_cell::unsync::Lazy<(SteelVal, crate::values::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
-        crate::values::structs::make_struct_singleton("#%empty-channel")
-    });
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        static EMPTY_CHANNEL_OBJECT: once_cell::unsync::Lazy<(SteelVal, crate::values::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
+            crate::values::structs::make_struct_singleton("#%empty-channel")
+        });
+    }
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        static DISCONNECTED_CHANNEL_OBJECT: once_cell::unsync::Lazy<(SteelVal, crate::values::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
+            crate::values::structs::make_struct_singleton("#%disconnected-channel")
+        });
+    }
+}
 
-    static DISCONNECTED_CHANNEL_OBJECT: once_cell::unsync::Lazy<(SteelVal, crate::values::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static EMPTY_CHANNEL_OBJECT: once_cell::sync::Lazy<(
+        SteelVal,
+        crate::values::structs::StructTypeDescriptor,
+    )> =
+        once_cell::sync::Lazy::new(|| crate::values::structs::make_struct_singleton("#%empty-channel"));
+}
+
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static DISCONNECTED_CHANNEL_OBJECT: once_cell::sync::Lazy<(
+        SteelVal,
+        crate::values::structs::StructTypeDescriptor,
+    )> = once_cell::sync::Lazy::new(|| {
         crate::values::structs::make_struct_singleton("#%disconnected-channel")
     });
 }
-
-#[cfg(feature = "sync")]
-pub static EMPTY_CHANNEL_OBJECT: once_cell::sync::Lazy<(
-    SteelVal,
-    crate::values::structs::StructTypeDescriptor,
-)> =
-    once_cell::sync::Lazy::new(|| crate::values::structs::make_struct_singleton("#%empty-channel"));
-
-#[cfg(feature = "sync")]
-pub static DISCONNECTED_CHANNEL_OBJECT: once_cell::sync::Lazy<(
-    SteelVal,
-    crate::values::structs::StructTypeDescriptor,
-)> = once_cell::sync::Lazy::new(|| {
-    crate::values::structs::make_struct_singleton("#%disconnected-channel")
-});
 
 /// Returns `#t` if the value is an empty-channel object.
 ///
@@ -1317,7 +1329,10 @@ struct MissingSlot(SteelVal);
 // It holds a function pointer and nothing else.
 unsafe impl Sync for MissingSlot {}
 
-static TLS_MISSING: MissingSlot = MissingSlot(SteelVal::BuiltIn(tls_missing));
+steel_parser::process_state! {
+    #[state(Constant)]
+    static TLS_MISSING: MissingSlot = MissingSlot(SteelVal::BuiltIn(tls_missing));
+}
 
 // Where jitted code reads the marker for a slot that is out of bounds.
 pub(crate) fn tls_missing_place() -> usize {

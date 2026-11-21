@@ -182,7 +182,14 @@ fn extern_c_add_four(
 
 // `+` of 5 values, folded left like the interpreter's
 #[cross_platform_fn]
-fn extern_c_add_five(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d: SteelVal, e: SteelVal) -> SteelVal {
+fn extern_c_add_five(
+    ctx: *mut VmCore,
+    a: SteelVal,
+    b: SteelVal,
+    c: SteelVal,
+    d: SteelVal,
+    e: SteelVal,
+) -> SteelVal {
     match add_two(&a, &b)
         .and_then(|x| add_two(&x, &c))
         .and_then(|x| add_two(&x, &d))
@@ -203,7 +210,15 @@ fn extern_c_add_five(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d:
 
 // `+` of 6 values, folded left like the interpreter's
 #[cross_platform_fn]
-fn extern_c_add_six(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d: SteelVal, e: SteelVal, f: SteelVal) -> SteelVal {
+fn extern_c_add_six(
+    ctx: *mut VmCore,
+    a: SteelVal,
+    b: SteelVal,
+    c: SteelVal,
+    d: SteelVal,
+    e: SteelVal,
+    f: SteelVal,
+) -> SteelVal {
     match add_two(&a, &b)
         .and_then(|x| add_two(&x, &c))
         .and_then(|x| add_two(&x, &d))
@@ -225,7 +240,16 @@ fn extern_c_add_six(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d: 
 
 // `+` of 7 values, folded left like the interpreter's
 #[cross_platform_fn]
-fn extern_c_add_seven(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d: SteelVal, e: SteelVal, f: SteelVal, g: SteelVal) -> SteelVal {
+fn extern_c_add_seven(
+    ctx: *mut VmCore,
+    a: SteelVal,
+    b: SteelVal,
+    c: SteelVal,
+    d: SteelVal,
+    e: SteelVal,
+    f: SteelVal,
+    g: SteelVal,
+) -> SteelVal {
     match add_two(&a, &b)
         .and_then(|x| add_two(&x, &c))
         .and_then(|x| add_two(&x, &d))
@@ -248,7 +272,17 @@ fn extern_c_add_seven(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d
 
 // `+` of 8 values, folded left like the interpreter's
 #[cross_platform_fn]
-fn extern_c_add_eight(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal, d: SteelVal, e: SteelVal, f: SteelVal, g: SteelVal, h: SteelVal) -> SteelVal {
+fn extern_c_add_eight(
+    ctx: *mut VmCore,
+    a: SteelVal,
+    b: SteelVal,
+    c: SteelVal,
+    d: SteelVal,
+    e: SteelVal,
+    f: SteelVal,
+    g: SteelVal,
+    h: SteelVal,
+) -> SteelVal {
     match add_two(&a, &b)
         .and_then(|x| add_two(&x, &c))
         .and_then(|x| add_two(&x, &d))

@@ -5,6 +5,8 @@ use super::{
         CallKind::{Normal, SelfTailCall, TailCall},
     },
 };
+use crate::compiler::process_tables::FUNCTION_ID;
+use crate::compiler::session::LOCAL_FUNCTION_IDS;
 use crate::{
     compiler::passes::analysis::IdentifierStatus::{
         Captured, Free, Global, HeapAllocated, LetVar, Local, LocallyDefinedFunction,
@@ -26,18 +28,11 @@ use crate::{
     stop, SteelVal,
 };
 use smallvec::SmallVec;
-use std::sync::atomic::AtomicUsize;
 use steel_parser::tokens::{IntLiteral, NumberLiteral, RealLiteral};
 
 use crate::rvals::Result;
 
 // TODO: Have this interner also be a part of what gets saved...
-pub(crate) static FUNCTION_ID: AtomicUsize = AtomicUsize::new(0);
-
-std::thread_local! {
-    // While a module's code is put together on its own: the next of its function ids
-    static LOCAL_FUNCTION_IDS: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
-}
 
 /// Runs `f` with function ids numbered from 0, as a module's own
 pub(crate) fn with_local_function_ids<T>(f: impl FnOnce() -> T) -> T {
@@ -112,7 +107,9 @@ impl<'a> CodeGenerator<'a> {
         self.visit(expr)?;
         self.instructions
             .push(LabeledInstruction::builder(OpCode::POPPURE));
-        Ok(crate::core::labels::resolve_labels_relocatable(self.instructions))
+        Ok(crate::core::labels::resolve_labels_relocatable(
+            self.instructions,
+        ))
     }
 
     pub fn top_level_compile(mut self, expr: &ExprKind) -> Result<Vec<Instruction>> {

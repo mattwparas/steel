@@ -21,6 +21,7 @@ mod containers;
 mod conversions;
 
 pub mod parser;
+mod process_state;
 pub mod steel_vm;
 
 // Lets the binary dump the tail call deopt census. Temporary.

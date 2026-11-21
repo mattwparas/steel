@@ -8,9 +8,9 @@
 //! pass that rewrites the program and wants fresh facts returns its result;
 //! the next pass gets a new analysis.
 
+use crate::compiler::session::FACTS;
 use alloc::format;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::marker::PhantomData;
 
 use rustc_hash::FxHashSet;
@@ -19,8 +19,8 @@ use steel_parser::interner::InternedString;
 use steel_parser::parser::SyntaxObjectId;
 
 use crate::compiler::passes::analysis::{
-    bound_names, struct_predicate_names, Analysis, IdentifierStatus, SemanticInformation, BOOLEAN_PRIMITIVES,
-    REORDERABLE_PRIMITIVES,
+    bound_names, struct_predicate_names, Analysis, IdentifierStatus, SemanticInformation,
+    BOOLEAN_PRIMITIVES, REORDERABLE_PRIMITIVES,
 };
 use crate::compiler::passes::syntax_bridge::SyntaxBridge;
 use crate::gc::Gc;
@@ -39,7 +39,7 @@ enum Program {
     Decoded(Vec<ExprKind>),
 }
 
-struct Facts {
+pub(crate) struct Facts {
     // Valid while the `FactsGuard` that put them here lives, which borrows
     // them
     program: Program,
@@ -98,10 +98,6 @@ impl Facts {
         }
         self.struct_predicates.as_ref().unwrap()
     }
-}
-
-std::thread_local! {
-    static FACTS: RefCell<Option<Facts>> = const { RefCell::new(None) };
 }
 
 /// Makes a program the one queries answer about until it's dropped
@@ -197,7 +193,11 @@ fn optional_id(id: Option<SyntaxObjectId>) -> SteelVal {
         .unwrap_or(SteelVal::BoolV(false))
 }
 
-fn binding_hash(id: u32, info: &SemanticInformation, binding: Option<&SemanticInformation>) -> SteelVal {
+fn binding_hash(
+    id: u32,
+    info: &SemanticInformation,
+    binding: Option<&SemanticInformation>,
+) -> SteelVal {
     let binding = binding.unwrap_or(info);
     hash(vec![
         ("id", SteelVal::IntV(id as isize)),
@@ -263,7 +263,11 @@ fn function_info(value: SteelVal) -> Result<SteelVal> {
             return SteelVal::BoolV(false);
         };
         let names = |vars: &[(InternedString, crate::compiler::passes::analysis::ScopeInfo)]| {
-            SteelVal::ListV(vars.iter().map(|(name, _)| symbol(name.resolve())).collect())
+            SteelVal::ListV(
+                vars.iter()
+                    .map(|(name, _)| symbol(name.resolve()))
+                    .collect(),
+            )
         };
         hash(vec![
             ("id", SteelVal::IntV(id as isize)),
@@ -353,7 +357,11 @@ fn fresh_name(prefix: SteelVal) -> Result<SteelVal> {
             format!("fresh-name: expects a symbol, found {prefix}"),
         ));
     };
-    Ok(symbol(&format!("{}{}", prefix.as_str(), SyntaxObjectId::fresh().0)))
+    Ok(symbol(&format!(
+        "{}{}",
+        prefix.as_str(),
+        SyntaxObjectId::fresh().0
+    )))
 }
 
 /// `(reorderable-primitive? name)`: whether calls to the primitive `name`
@@ -406,9 +414,4 @@ pub(crate) fn register(module: &mut BuiltInModule) {
         .register_fn("fresh-name", fresh_name)
         .register_fn("reorderable-primitive?", reorderable_primitive)
         .register_fn("compiler-setting", compiler_setting);
-}
-
-#[cfg(test)]
-pub(crate) fn thread_state_for_tests() -> Vec<(&'static str, String)> {
-    vec![("FACTS", FACTS.with(|x| x.borrow().is_some()).to_string())]
 }

@@ -25,11 +25,17 @@ use steel_parser::parser::ParserState;
 
 // use crate::rvals::{new_rc_ref_cell, RcRefSteelVal};
 
-thread_local! {
-    // TODO: This needs to be per engine, not global, and functions should accept the port they use
-    // Probably by boxing up the port that gets used
-    pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort { port: Gc::new_lock(SteelPortRepr::StdOutput(io::stdout())) } );
-    pub static CAPTURED_OUTPUT_PORT: GcMut<BufWriter<Vec<u8>>> = Gc::new_mut(BufWriter::new(Vec::new()));
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // TODO: This needs to be per engine, not global, and functions should accept the port they use
+        // Probably by boxing up the port that gets used
+        pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort { port: Gc::new_lock(SteelPortRepr::StdOutput(io::stdout())) } );
+    }
+    #[state(Runtime)]
+    thread_local! {
+        pub static CAPTURED_OUTPUT_PORT: GcMut<BufWriter<Vec<u8>>> = Gc::new_mut(BufWriter::new(Vec::new()));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1545,19 +1551,25 @@ impl SteelPort {
     }
 }
 
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    pub static WOULD_BLOCK_OBJECT: once_cell::unsync::Lazy<(crate::SteelVal,
-        super::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
-        super::structs::make_struct_singleton("would-block")
-    });
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static WOULD_BLOCK_OBJECT: once_cell::unsync::Lazy<(crate::SteelVal,
+            super::structs::StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
+            super::structs::make_struct_singleton("would-block")
+        });
+    }
 }
 
-#[cfg(feature = "sync")]
-pub static WOULD_BLOCK_OBJECT: once_cell::sync::Lazy<(
-    crate::SteelVal,
-    super::structs::StructTypeDescriptor,
-)> = once_cell::sync::Lazy::new(|| super::structs::make_struct_singleton("would-block"));
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static WOULD_BLOCK_OBJECT: once_cell::sync::Lazy<(
+        crate::SteelVal,
+        super::structs::StructTypeDescriptor,
+    )> = once_cell::sync::Lazy::new(|| super::structs::make_struct_singleton("would-block"));
+}
 
 pub fn would_block() -> SteelVal {
     #[cfg(feature = "sync")]

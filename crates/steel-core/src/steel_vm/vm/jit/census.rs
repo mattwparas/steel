@@ -7,8 +7,11 @@ pub fn deopt_census_enabled() -> bool {
     crate::config::config().deopt_census
 }
 
-pub static DEOPT_CENSUS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
-    std::sync::Mutex::new(None);
+steel_parser::process_state! {
+    #[state(Host)]
+    pub static DEOPT_CENSUS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+        std::sync::Mutex::new(None);
+}
 
 pub(super) fn record_deopt(func: &SteelVal, index: usize, ctx: &VmCore) {
     let kind = match func {

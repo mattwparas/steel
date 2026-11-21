@@ -4,8 +4,11 @@ use steel_gen::OpCode;
 
 use crate::core::instructions::DenseInstruction;
 
-static PROFILER: std::sync::LazyLock<Mutex<Profiler>> =
-    std::sync::LazyLock::new(|| Mutex::new(Profiler::default()));
+steel_parser::process_state! {
+    #[state(Host)]
+    static PROFILER: std::sync::LazyLock<Mutex<Profiler>> =
+        std::sync::LazyLock::new(|| Mutex::new(Profiler::default()));
+}
 
 #[derive(Default)]
 struct Profiler {

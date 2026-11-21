@@ -80,8 +80,11 @@ impl CustomFunctionConstructors {
     }
 }
 
-static SERDE_HANDLERS: Lazy<Mutex<NativeSerdeHandlers>> =
-    Lazy::new(|| Mutex::new(NativeSerdeHandlers::default()));
+steel_parser::process_state! {
+    #[state(Host)]
+    static SERDE_HANDLERS: Lazy<Mutex<NativeSerdeHandlers>> =
+        Lazy::new(|| Mutex::new(NativeSerdeHandlers::default()));
+}
 
 pub fn register_serializer<T: 'static>(f: fn(&mut SerializationContext, &T) -> Result<Vec<u8>>) {
     SERDE_HANDLERS.lock().register_serializer(f);

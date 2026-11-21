@@ -53,7 +53,10 @@ fn jit_should_compile(id: u32) -> bool {
         return false;
     }
 
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+    }
     let n = COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
     if config.jit_log {
@@ -296,19 +299,26 @@ impl QueuedJob {
     }
 }
 
-std::thread_local! {
-    static BACKGROUND_RETURNS: (
-        crossbeam_channel::Sender<QueuedJob>,
-        crossbeam_channel::Receiver<QueuedJob>,
-    ) = crossbeam_channel::unbounded();
-
-    // Jobs this thread queued that have not come back yet. Every job comes
-    // back, compiled or not, so this reaching zero means all of this thread's
-    // compiles are installed (or failed).
-    static BACKGROUND_OUTSTANDING: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-
-    // See `settle_background_compiles`.
-    static SETTLE_AT_TOP_LEVEL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static BACKGROUND_RETURNS: (
+            crossbeam_channel::Sender<QueuedJob>,
+            crossbeam_channel::Receiver<QueuedJob>,
+        ) = crossbeam_channel::unbounded();
+    }
+    #[state(Runtime)]
+    thread_local! {
+        // Jobs this thread queued that have not come back yet. Every job comes
+        // back, compiled or not, so this reaching zero means all of this thread's
+        // compiles are installed (or failed).
+        static BACKGROUND_OUTSTANDING: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        // See `settle_background_compiles`.
+        static SETTLE_AT_TOP_LEVEL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
 }
 
 fn settle_returned_job(mut queued: QueuedJob) {
@@ -417,9 +427,12 @@ fn sparse_globals_snapshot(
 // is never freed either. A later body at a reused address is only looked up once
 // its own compile has overwritten the slot (a synchronously compiled lambda
 // always carries its entry and never looks it up).
-static BACKGROUND_ENTRIES: std::sync::LazyLock<
-    std::sync::RwLock<rustc_hash::FxHashMap<usize, usize>>,
-> = std::sync::LazyLock::new(Default::default);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static BACKGROUND_ENTRIES: std::sync::LazyLock<
+        std::sync::RwLock<rustc_hash::FxHashMap<usize, usize>>,
+    > = std::sync::LazyLock::new(Default::default);
+}
 
 /// The entry point for a lambda whose body was patched to enter native code
 /// after the lambda itself was made (so it copied an empty entry); cached on
@@ -451,7 +464,10 @@ pub(crate) fn body_entered_natively(body: &[crate::core::instructions::DenseInst
 // worker drops and retakes it between jobs, so a synchronous compile (capturing
 // closures still compile in line) could wait out the whole queue. The worker
 // steps aside while this is non zero, so the wait is at most one compile.
-static INTERPRETER_WAITING_ON_JIT: AtomicUsize = AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static INTERPRETER_WAITING_ON_JIT: AtomicUsize = AtomicUsize::new(0);
+}
 
 fn lock_jit_for_interpreter(
     jit: &std::sync::Mutex<crate::jit2::cgen::JIT>,
@@ -462,8 +478,11 @@ fn lock_jit_for_interpreter(
     guard
 }
 
-static BACKGROUND_QUEUE: std::sync::OnceLock<crossbeam_channel::Sender<QueuedJob>> =
-    std::sync::OnceLock::new();
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static BACKGROUND_QUEUE: std::sync::OnceLock<crossbeam_channel::Sender<QueuedJob>> =
+        std::sync::OnceLock::new();
+}
 
 fn background_queue() -> &'static crossbeam_channel::Sender<QueuedJob> {
     BACKGROUND_QUEUE.get_or_init(|| {

@@ -4200,8 +4200,11 @@ mod tests {
                 }
                 {
                     if !required_checks.is_empty() {
-                        static N: std::sync::atomic::AtomicUsize =
-                            std::sync::atomic::AtomicUsize::new(0);
+                        steel_parser::process_state! {
+                            #[state(PerCompile, local)]
+                            static N: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                        }
                         let tmp = crate::parser::interner::InternedString::from(format!(
                             "__req_tmp{}",
                             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -4226,8 +4229,11 @@ mod tests {
         }
     }
 
-    /// The struct type names of the program being checked, by index.
-    static STRUCT_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    steel_parser::process_state! {
+        #[state(Host)]
+        /// The struct type names of the program being checked, by index.
+        static STRUCT_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    }
 
     /// Whether `value` is of `ty`: its kind, and for a container, what it holds.
     fn matches_ty(ty: Ty, value: &SteelVal) -> bool {
@@ -4285,11 +4291,14 @@ mod tests {
         holds
     }
 
-    std::thread_local! {
-        /// Containers already found to hold what a claim says, by identity,
-        /// length, and the claimed element and key kinds.
-        static CHECKED: std::cell::RefCell<FxHashMap<(usize, usize, u64, u64), SteelVal>> =
-            std::cell::RefCell::new(FxHashMap::default());
+    steel_parser::process_state! {
+        #[state(Cache, local)]
+        thread_local! {
+            /// Containers already found to hold what a claim says, by identity,
+            /// length, and the claimed element and key kinds.
+            static CHECKED: std::cell::RefCell<FxHashMap<(usize, usize, u64, u64), SteelVal>> =
+                std::cell::RefCell::new(FxHashMap::default());
+        }
     }
 
     /// `ty.matches(value)`, where a struct matches a struct type of the program
@@ -4309,10 +4318,16 @@ mod tests {
             .any(|(index, name)| name.as_str() == s.name().resolve() && ty.has_struct(index))
     }
 
-    /// The first bad value seen at each site.
-    static VIOLATIONS: std::sync::Mutex<std::collections::BTreeMap<usize, String>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-    static CHECKS_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    steel_parser::process_state! {
+        #[state(Host)]
+        /// The first bad value seen at each site.
+        static VIOLATIONS: std::sync::Mutex<std::collections::BTreeMap<usize, String>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+    }
+    steel_parser::process_state! {
+        #[state(Host)]
+        static CHECKS_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    }
 
     fn tycheck(
         kinds: isize,

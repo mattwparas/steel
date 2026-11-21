@@ -7,6 +7,8 @@ pub mod interner;
 pub mod lexer;
 pub mod parser;
 pub mod pretty;
+pub mod process_state;
+pub mod process_tables;
 pub mod scopes;
 pub mod span;
 #[cfg(feature = "std")]

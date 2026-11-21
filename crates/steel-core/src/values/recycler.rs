@@ -67,7 +67,10 @@ impl<T: Recyclable + core::hash::Hash + Default> core::hash::Hash for Recycle<T>
     }
 }
 
-static RECYCLE_LIMIT: AtomicUsize = AtomicUsize::new(128);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static RECYCLE_LIMIT: AtomicUsize = AtomicUsize::new(128);
+}
 
 #[allow(unused)]
 fn set_recycle_limit(value: usize) {

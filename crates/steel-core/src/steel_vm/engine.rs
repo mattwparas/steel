@@ -5,6 +5,10 @@ use super::{
     primitives::{register_builtin_modules, CONSTANTS},
     vm::{threads::ThreadHandle, SteelThread, Synchronizer, ThreadStateController},
 };
+use crate::compiler::process_tables::{
+    STATIC_DEFAULT_PRELUDE_MACROS, STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX,
+};
+use crate::compiler::session::{BUILDING_BOOT_IMAGE, PREPARING_PASS_IMAGE};
 
 #[cfg(feature = "dylibs")]
 use super::{ffi::FFIModule, ffi::FFIWrappedModule};
@@ -91,8 +95,15 @@ use steel_rc::QueueHandle;
 
 use crate::parser::ast::IteratorExtensions;
 
-thread_local! {
-    static KERNEL_BIN_FILE: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
+// What the runtime acts on in this file (see `process_state`)
+pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] =
+    &[&DEFAULT_PRELUDE_MACROS::STATE];
+
+steel_parser::process_state! {
+    #[state(Host)]
+    thread_local! {
+        static KERNEL_BIN_FILE: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
+    }
 }
 
 // Install the binary file to be used during bootup
@@ -219,7 +230,10 @@ pub struct EngineId(pub(crate) usize);
 
 impl EngineId {
     pub fn new() -> Self {
-        static ENGINE_ID: AtomicUsize = AtomicUsize::new(0);
+        steel_parser::process_state! {
+            #[state(Runtime)]
+            static ENGINE_ID: AtomicUsize = AtomicUsize::new(0);
+        }
         let id = ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         Self(id)
     }
@@ -259,7 +273,10 @@ impl Clone for Recording {
 
 impl BootStep {
     // The step, its program reading `constants`
-    pub(crate) fn with_constants(&self, constants: &crate::compiler::constants::ConstantMap) -> BootStep {
+    pub(crate) fn with_constants(
+        &self,
+        constants: &crate::compiler::constants::ConstantMap,
+    ) -> BootStep {
         let with = |program: &Executable| {
             let mut program = program.clone();
             program.constant_map = constants.clone();
@@ -690,34 +707,39 @@ macro_rules! time {
     }};
 }
 
-std::thread_local! {
-    // Set while `Engine::new` makes the pass engine's image before any program
-    static PREPARING_PASS_IMAGE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    // Set while this thread builds a boot image
-    static BUILDING_BOOT_IMAGE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
 // The pass engine's image, made from the default engine's the first time a Steel
 // pass runs
 fn pass_boot_image() -> Result<Arc<BootImage>> {
     #[cfg(feature = "sync")]
     {
-        static IMAGE: OnceCell<core::result::Result<Arc<BootImage>, String>> = OnceCell::new();
+        steel_parser::process_state! {
+            #[state(Remade)]
+            static IMAGE: OnceCell<core::result::Result<Arc<BootImage>, String>> = OnceCell::new();
+        }
         IMAGE
-            .get_or_init(|| Engine::cached_pass_image().map(Arc::new).map_err(|e| e.to_string()))
+            .get_or_init(|| {
+                Engine::cached_pass_image()
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            })
             .clone()
             .map_err(|e| SteelErr::new(crate::rerrs::ErrorKind::Generic, e))
     }
     #[cfg(not(feature = "sync"))]
     {
-        std::thread_local! {
-            static IMAGE: core::cell::RefCell<Option<core::result::Result<Arc<BootImage>, String>>> =
-                const { core::cell::RefCell::new(None) };
+        steel_parser::process_state! {
+            #[state(Remade)]
+            thread_local! {
+                static IMAGE: core::cell::RefCell<Option<core::result::Result<Arc<BootImage>, String>>> =
+                    const { core::cell::RefCell::new(None) };
+            }
         }
         if let Some(image) = IMAGE.with(|image| image.borrow().clone()) {
             return image.map_err(|e| SteelErr::new(crate::rerrs::ErrorKind::Generic, e));
         }
-        let image = Engine::cached_pass_image().map(Arc::new).map_err(|e| e.to_string());
+        let image = Engine::cached_pass_image()
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
         IMAGE.with(|slot| *slot.borrow_mut() = Some(image.clone()));
         image.map_err(|e| SteelErr::new(crate::rerrs::ErrorKind::Generic, e))
     }
@@ -725,10 +747,16 @@ fn pass_boot_image() -> Result<Arc<BootImage>> {
 
 // Set by `Engine::enable_boot_image_cache`: the directory, or None for the default
 // How many images this process read from the cache
-#[cfg(test)]
-pub(crate) static IMAGES_READ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(test)]
+    pub(crate) static IMAGES_READ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+}
 
-static BOOT_IMAGE_CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+steel_parser::process_state! {
+    #[state(Host)]
+    static BOOT_IMAGE_CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+}
 
 pub(crate) fn boot_image_cache_requested() -> Option<&'static Option<PathBuf>> {
     BOOT_IMAGE_CACHE.get()
@@ -738,12 +766,15 @@ pub(crate) fn boot_image_cache_requested() -> Option<&'static Option<PathBuf>> {
 // an engine needs it
 #[cfg(feature = "sync")]
 fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
-    static IMAGES: [OnceCell<Arc<BootImage>>; 4] = [
-        OnceCell::new(),
-        OnceCell::new(),
-        OnceCell::new(),
-        OnceCell::new(),
-    ];
+    steel_parser::process_state! {
+        #[state(Remade)]
+        static IMAGES: [OnceCell<Arc<BootImage>>; 4] = [
+            OnceCell::new(),
+            OnceCell::new(),
+            OnceCell::new(),
+            OnceCell::new(),
+        ];
+    }
 
     IMAGES[(sandbox as usize) * 2 + kernel_sandbox as usize]
         .get_or_init(|| Arc::new(Engine::cached_boot_image(sandbox, kernel_sandbox)))
@@ -752,9 +783,12 @@ fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
 
 #[cfg(not(feature = "sync"))]
 fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
-    std::thread_local! {
-        static IMAGES: core::cell::RefCell<[Option<Arc<BootImage>>; 4]> =
-            const { core::cell::RefCell::new([None, None, None, None]) };
+    steel_parser::process_state! {
+        #[state(Remade)]
+        thread_local! {
+            static IMAGES: core::cell::RefCell<[Option<Arc<BootImage>>; 4]> =
+                const { core::cell::RefCell::new([None, None, None, None]) };
+        }
     }
 
     let index = (sandbox as usize) * 2 + kernel_sandbox as usize;
@@ -765,12 +799,6 @@ fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
     IMAGES.with(|images| images.borrow_mut()[index] = Some(image.clone()));
     image
 }
-
-static STATIC_DEFAULT_PRELUDE_MACROS: OnceCell<Arc<FxHashMap<InternedString, SteelMacro>>> =
-    OnceCell::new();
-
-static STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX: OnceCell<Arc<FxHashMap<InternedString, SteelMacro>>> =
-    OnceCell::new();
 
 pub(crate) fn set_default_prelude_macros(
     prelude_macros: FxHashMap<InternedString, SteelMacro>,
@@ -793,7 +821,9 @@ pub(crate) fn set_default_prelude_macros(
 }
 
 // The prelude macros set for this sandbox setting, for a boot image
-pub(crate) fn prelude_macros_for(sandbox: bool) -> Option<Arc<FxHashMap<InternedString, SteelMacro>>> {
+pub(crate) fn prelude_macros_for(
+    sandbox: bool,
+) -> Option<Arc<FxHashMap<InternedString, SteelMacro>>> {
     if cfg!(feature = "sync") {
         if sandbox {
             STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX.get().cloned()
@@ -818,9 +848,12 @@ pub(crate) fn default_prelude_macros() -> Arc<FxHashMap<InternedString, SteelMac
     }
 }
 
-thread_local! {
-    // TODO: Replace this with a once cell?
-    pub(crate) static DEFAULT_PRELUDE_MACROS: RefCell<Arc<FxHashMap<InternedString, SteelMacro>>> = RefCell::new(Arc::new(HashMap::default()));
+steel_parser::process_state! {
+    #[state(Saved)]
+    thread_local! {
+        // TODO: Replace this with a once cell?
+        pub(crate) static DEFAULT_PRELUDE_MACROS: RefCell<Arc<FxHashMap<InternedString, SteelMacro>>> = RefCell::new(Arc::new(HashMap::default()));
+    }
 }
 
 impl Engine {
@@ -1977,8 +2010,11 @@ impl Engine {
     // are numbered in the order they're made, and a saved image's have to be
     // free in the process that reads it
     fn prepare_cached_pass_image(sandbox: bool, kernel_sandbox: bool) {
-        std::thread_local! {
-            static CHECKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        steel_parser::process_state! {
+            #[state(PerCompile, local)]
+            thread_local! {
+                static CHECKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+            }
         }
         if (sandbox, kernel_sandbox) != (false, Kernel::default_sandbox())
             || CHECKED.with(|checked| checked.replace(true))
@@ -2068,9 +2104,8 @@ impl Engine {
         let _no_module_cache = crate::compiler::module_cache::pause();
 
         let foreign_before = ThreadExpanderState::foreign_expansions();
-        let (booted, prelude, prelude_closures) = crate::parser::kernel::recording_kernels(|| {
-            Self::booting(sandbox, kernel_sandbox)
-        });
+        let (booted, prelude, prelude_closures) =
+            crate::parser::kernel::recording_kernels(|| Self::booting(sandbox, kernel_sandbox));
         let kernel_steps = booted
             .virtual_machine
             .compiler
@@ -2134,7 +2169,12 @@ impl Engine {
                 .last()
                 .cloned()
                 .map(|passes_at| (engine, passes_at))
-                .ok_or_else(|| SteelErr::new(crate::rerrs::ErrorKind::Generic, "the pass registry didn't load".into())),
+                .ok_or_else(|| {
+                    SteelErr::new(
+                        crate::rerrs::ErrorKind::Generic,
+                        "the pass registry didn't load".into(),
+                    )
+                }),
         )
     }
 
@@ -2243,7 +2283,9 @@ impl Engine {
         let kernel = match &image.delta {
             Some(delta) => {
                 let mut copy = compiler;
-                let kernel = delta.apply(&mut copy).expect("applying the pass engine's image");
+                let kernel = delta
+                    .apply(&mut copy)
+                    .expect("applying the pass engine's image");
                 compiler = copy;
                 Some(kernel)
             }
@@ -2766,7 +2808,11 @@ impl Engine {
     ) -> Result<Executable> {
         let symbol_map_offset = self.virtual_machine.compiler.read().symbol_map.len();
         // Only this build's replacements are rolled back
-        self.virtual_machine.compiler.write().symbol_map.clear_replaced();
+        self.virtual_machine
+            .compiler
+            .write()
+            .symbol_map
+            .clear_replaced();
 
         let result = program.build(
             "TestProgram".to_string(),
@@ -2781,7 +2827,11 @@ impl Engine {
             guard.symbol_map.roll_back(symbol_map_offset);
             guard.module_manager.rollback_metadata();
         } else {
-            self.virtual_machine.compiler.write().symbol_map.clear_replaced();
+            self.virtual_machine
+                .compiler
+                .write()
+                .symbol_map
+                .clear_replaced();
         }
 
         result
@@ -4172,7 +4222,10 @@ mod kernel_replay_check {
         let before = engine.virtual_machine.compiler.read().symbol_map.len();
         replay_steps(&mut engine, &steps, &|name| scratch.extract_value(name)).unwrap();
         // Nothing is compiled again
-        assert_eq!(engine.virtual_machine.compiler.read().symbol_map.len(), before);
+        assert_eq!(
+            engine.virtual_machine.compiler.read().symbol_map.len(),
+            before
+        );
         // The transformer functions are the only values the host registers
         assert_eq!(counts.2, 5);
         assert!(counts.0 + counts.3 > 0);
@@ -4199,15 +4252,27 @@ mod kernel_replay_check {
         let _ = fixed;
 
         let replayed = engine.virtual_machine.global_env.roots();
-        let kernel_names = kernel.engine.virtual_machine.compiler.read().symbol_map.values().clone();
+        let kernel_names = kernel
+            .engine
+            .virtual_machine
+            .compiler
+            .read()
+            .symbol_map
+            .values()
+            .clone();
         let mut differ = Vec::new();
         for i in 0..original.len().max(replayed.len()) {
             let booted_value = original.get(i);
             if booted_value.is_some_and(crate::env::is_undefined_global) {
                 continue;
             }
-            let a = booted_value.map(describe).unwrap_or_else(|| "<none>".into());
-            let b = replayed.get(i).map(describe).unwrap_or_else(|| "<none>".into());
+            let a = booted_value
+                .map(describe)
+                .unwrap_or_else(|| "<none>".into());
+            let b = replayed
+                .get(i)
+                .map(describe)
+                .unwrap_or_else(|| "<none>".into());
             if a != b {
                 differ.push(format!(
                     "slot {i} {:?}: booted {a:.200} / replayed {b:.200}",

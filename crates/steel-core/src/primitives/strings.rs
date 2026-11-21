@@ -12,9 +12,12 @@ use icu_casemap::CaseMapper;
 use steel_derive::{function, native};
 
 fn compiled_regex(pattern: &str) -> Result<regex::Regex> {
-    thread_local! {
-        static COMPILED: core::cell::RefCell<rustc_hash::FxHashMap<String, regex::Regex>> =
-            core::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    steel_parser::process_state! {
+        #[state(Cache, local)]
+        thread_local! {
+            static COMPILED: core::cell::RefCell<rustc_hash::FxHashMap<String, regex::Regex>> =
+                core::cell::RefCell::new(rustc_hash::FxHashMap::default());
+        }
     }
     if let Some(regex) = COMPILED.with(|x| x.borrow().get(pattern).cloned()) {
         return Ok(regex);

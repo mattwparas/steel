@@ -11,8 +11,11 @@ impl crate::rvals::Custom for UndefinedGlobal {
     }
 }
 
-#[cfg(feature = "sync")]
-static UNDEFINED_GLOBAL: Lazy<SteelVal> = Lazy::new(|| UndefinedGlobal.into_steelval().unwrap());
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    static UNDEFINED_GLOBAL: Lazy<SteelVal> = Lazy::new(|| UndefinedGlobal.into_steelval().unwrap());
+}
 
 // One value for every such slot, so compiled code can tell one by comparing with it
 #[cfg(feature = "sync")]
@@ -95,7 +98,10 @@ pub struct Env {
 }
 
 fn fresh_env_id() -> u64 {
-    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    }
     NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
@@ -289,8 +295,11 @@ impl Env {
 
     #[inline]
     pub(crate) fn default_env(&mut self) {
-        static DEFAULT_ENV: Lazy<SharedVectorWrapper> =
-            Lazy::new(|| SharedVectorWrapper(shared_vector::arc_vector!()));
+        steel_parser::process_state! {
+            #[state(Constant)]
+            static DEFAULT_ENV: Lazy<SharedVectorWrapper> =
+                Lazy::new(|| SharedVectorWrapper(shared_vector::arc_vector!()));
+        }
 
         self.bindings = DEFAULT_ENV.clone();
     }

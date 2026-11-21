@@ -213,7 +213,10 @@ const HARNESS: &str = r#"
       (cons mine (map thread-join! threads)))))
 "#;
 
-static TICKS: AtomicIsize = AtomicIsize::new(0);
+steel_parser::process_state! {
+    #[state(Host)]
+    static TICKS: AtomicIsize = AtomicIsize::new(0);
+}
 
 fn tick() -> isize {
     TICKS.fetch_add(1, Ordering::SeqCst)

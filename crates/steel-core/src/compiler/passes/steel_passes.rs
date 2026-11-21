@@ -26,6 +26,7 @@
 //! reported once and its input is kept. Passes that fail to load are reported
 //! and switched off.
 
+use crate::compiler::session::{IN_PASS_ENGINE, RUST_PASSES_ONLY};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -42,19 +43,19 @@ use crate::steel_vm::engine::Engine;
 
 type LoadedEngine = std::sync::Arc<std::sync::Mutex<(Engine, SteelVal)>>;
 
-std::thread_local! {
-    // Set while the pass engine is made or used: code it compiles doesn't run passes
-    static IN_PASS_ENGINE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+// What the runtime acts on in this file (see `process_state`)
+pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] = &[&SHARED_ENGINE::STATE];
 
-    // Set while an engine loads its prelude, which is compiled with the Rust passes
-    static RUST_PASSES_ONLY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-
-    // The pass engine compilers on this thread share when they load only the
-    // built-in passes and STEEL_PASS_MODULES, or why it didn't load. Never
-    // dropped: an engine dropped while the thread exits can reach thread locals
-    // already gone.
-    static SHARED_ENGINE: core::mem::ManuallyDrop<core::cell::RefCell<Option<core::result::Result<LoadedEngine, String>>>> =
-        const { core::mem::ManuallyDrop::new(core::cell::RefCell::new(None)) };
+steel_parser::process_state! {
+    #[state(Cache)]
+    thread_local! {
+        // The pass engine compilers on this thread share when they load only the
+        // built-in passes and STEEL_PASS_MODULES, or why it didn't load. Never
+        // dropped: an engine dropped while the thread exits can reach thread locals
+        // already gone.
+        static SHARED_ENGINE: core::mem::ManuallyDrop<core::cell::RefCell<Option<core::result::Result<LoadedEngine, String>>>> =
+            const { core::mem::ManuallyDrop::new(core::cell::RefCell::new(None)) };
+    }
 }
 
 pub(crate) struct InPassEngine(bool);
@@ -188,7 +189,11 @@ impl SteelPasses {
     /// passes, going by the settings
     pub(crate) fn builtin_engine_wanted() -> bool {
         let config = crate::config::config();
-        if config.pass_modules.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        if config
+            .pass_modules
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+        {
             return false;
         }
         let mut passes = SteelPasses::default();
@@ -297,7 +302,9 @@ impl SteelPasses {
         if self.sources.is_empty() && self.modules.is_empty() {
             if let Some(loaded) = Engine::pass_engine() {
                 let (engine, passes_at) = loaded?;
-                return Ok(std::sync::Arc::new(std::sync::Mutex::new((engine, passes_at))));
+                return Ok(std::sync::Arc::new(std::sync::Mutex::new((
+                    engine, passes_at,
+                ))));
             }
         }
         let mut engine = Engine::new();
@@ -318,7 +325,9 @@ impl SteelPasses {
         let passes_at = loaded.last().cloned().ok_or_else(|| {
             SteelErr::new(ErrorKind::Generic, "the pass registry didn't load".into())
         })?;
-        Ok(std::sync::Arc::new(std::sync::Mutex::new((engine, passes_at))))
+        Ok(std::sync::Arc::new(std::sync::Mutex::new((
+            engine, passes_at,
+        ))))
     }
 
     fn passes(
@@ -392,7 +401,10 @@ impl SteelPasses {
             if !matches!(result, SteelVal::ListV(_)) {
                 return Err(SteelErr::new(
                     ErrorKind::ConversionError,
-                    format!("the compiler pass {} returned {result}, not a program", pass.name),
+                    format!(
+                        "the compiler pass {} returned {result}, not a program",
+                        pass.name
+                    ),
                 ));
             }
             syntax = result;
@@ -436,9 +448,9 @@ impl SteelPasses {
                 return changed;
             }
         }
-        group
-            .iter()
-            .fold(exprs, |exprs, pass| self.run_steel_or_keep(engine, pass, point, exprs))
+        group.iter().fold(exprs, |exprs, pass| {
+            self.run_steel_or_keep(engine, pass, point, exprs)
+        })
     }
 
     /// The passes registered at `point`, each by its mode
@@ -527,7 +539,8 @@ impl SteelPasses {
             Err(err) => Some(format!("failed: {err}")),
         };
         if let Some(problem) = problem {
-            let message = format!("The Steel version of the compiler pass {name} at {point} {problem}");
+            let message =
+                format!("The Steel version of the compiler pass {name} at {point} {problem}");
             if self.compare_fails {
                 return Err(SteelErr::new(ErrorKind::Generic, message));
             }
@@ -584,8 +597,10 @@ impl SteelPasses {
                         .take_while(|(_, _, pass, mode)| *mode == PassMode::Steel && pass.is_some())
                         .map(|(_, _, pass, _)| pass.as_ref().unwrap())
                         .collect();
-                    let rusts: Vec<&dyn Fn(&mut Vec<ExprKind>) -> bool> =
-                        plan[i..i + group.len()].iter().map(|(_, rust, _, _)| *rust).collect();
+                    let rusts: Vec<&dyn Fn(&mut Vec<ExprKind>) -> bool> = plan[i..i + group.len()]
+                        .iter()
+                        .map(|(_, rust, _, _)| *rust)
+                        .collect();
                     i += group.len();
                     let input = core::mem::take(exprs);
                     if group.len() > 1 {

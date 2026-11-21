@@ -1541,8 +1541,14 @@ mod ffi_borrowed_custom_value_tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    static RELEASE: AtomicBool = AtomicBool::new(false);
+    steel_parser::process_state! {
+        #[state(Host)]
+        static STARTED: AtomicBool = AtomicBool::new(false);
+    }
+    steel_parser::process_state! {
+        #[state(Host)]
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+    }
 
     struct Blocker;
 
@@ -1648,8 +1654,14 @@ mod ffi_shared_receiver_tests {
         }))
     }
 
-    static EXCLUSIVE_STARTED: AtomicBool = AtomicBool::new(false);
-    static EXCLUSIVE_RELEASE: AtomicBool = AtomicBool::new(false);
+    steel_parser::process_state! {
+        #[state(Host)]
+        static EXCLUSIVE_STARTED: AtomicBool = AtomicBool::new(false);
+    }
+    steel_parser::process_state! {
+        #[state(Host)]
+        static EXCLUSIVE_RELEASE: AtomicBool = AtomicBool::new(false);
+    }
 
     #[derive(Default)]
     struct Blocker {

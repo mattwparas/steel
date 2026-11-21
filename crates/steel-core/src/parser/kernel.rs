@@ -1,5 +1,5 @@
+use crate::compiler::session::{MACRO_INPUTS, RECORD_KERNEL_ENGINE};
 use std::{
-    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -44,15 +44,27 @@ use super::{
     visitors::VisitorMutRef,
 };
 
-thread_local! {
-    pub(crate) static KERNEL_IMAGE: Engine = Engine::new_bootstrap_kernel(false);
-    pub(crate) static KERNEL_IMAGE_SB: Engine = Engine::new_bootstrap_kernel(true);
+steel_parser::process_state! {
+    #[state(Remade)]
+    thread_local! {
+        pub(crate) static KERNEL_IMAGE: Engine = Engine::new_bootstrap_kernel(false);
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub(crate) static KERNEL_IMAGE_SB: Engine = Engine::new_bootstrap_kernel(true);
+    }
 }
 
-#[cfg(feature = "sync")]
-pub static STATIC_KERNEL_IMAGE: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(false));
-#[cfg(feature = "sync")]
-pub static STATIC_KERNEL_IMAGE_SB: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(true));
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_KERNEL_IMAGE: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(false));
+}
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_KERNEL_IMAGE_SB: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(true));
+}
 
 pub(crate) fn fresh_kernel_image(sandbox: bool) -> Engine {
     // Just deep clone the env coming out
@@ -1370,12 +1382,6 @@ pub struct Kernel {
     phase1_procedural: FxHashMap<String, FxHashMap<InternedString, (String, InternedString)>>,
 }
 
-thread_local! {
-    // Set while a boot image is made: kernels made then record what their engine
-    // is made to do (`Engine::recording`)
-    static RECORD_KERNEL_ENGINE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
 /// Runs `f` with kernels made in it recording what their engine does
 pub(crate) fn recording_kernels<T>(f: impl FnOnce() -> T) -> T {
     let was = RECORD_KERNEL_ENGINE.with(|x| x.replace(true));
@@ -1511,7 +1517,7 @@ pub(crate) struct MacroModule {
 }
 
 // The input to a kernel macro, used to tell what the use wrote from what the macro introduces
-struct MacroInput {
+pub(crate) struct MacroInput {
     // The use-site scope. The input has it, what the macro introduces doesn't.
     use_site: steel_parser::scopes::Scope,
     // Set by syntax-case transformers, whose introduced identifiers are hygienic
@@ -1526,10 +1532,6 @@ impl MacroInput {
     fn wrote(&self, syn: &SyntaxObject) -> bool {
         syn.scopes.contains(self.use_site)
     }
-}
-
-thread_local! {
-    static MACRO_INPUTS: RefCell<Vec<MacroInput>> = RefCell::new(Vec::new());
 }
 
 // Whether the identifier came from the input of the kernel macro being called
@@ -3946,11 +3948,6 @@ fn without_pattern_variables(template: ExprKind, names: &[InternedString]) -> Ex
         ])]),
         template,
     ])
-}
-
-#[cfg(test)]
-pub(crate) fn thread_state_for_tests() -> Vec<(&'static str, String)> {
-    vec![("MACRO_INPUTS", MACRO_INPUTS.with(|x| x.borrow().len()).to_string())]
 }
 
 #[cfg(test)]

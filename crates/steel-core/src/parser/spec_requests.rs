@@ -1,6 +1,4 @@
-use core::cell::{Cell, RefCell};
-
-use rustc_hash::FxHashMap;
+use crate::compiler::session::{ANSWERS, ASKING, REQUESTS};
 
 use crate::rvals::{Result, SteelVal};
 use steel_parser::scopes::{Scope, ScopeSetId};
@@ -10,13 +8,6 @@ pub(crate) enum SpecRequest {
     Export(SteelVal),
     Exports(SteelVal),
     Eval(SteelVal),
-}
-
-thread_local! {
-    static ANSWERS: RefCell<FxHashMap<String, (ScopeSetId, SteelVal)>> =
-        RefCell::new(FxHashMap::default());
-    static REQUESTS: RefCell<Vec<(String, SpecRequest)>> = const { RefCell::new(Vec::new()) };
-    static ASKING: Cell<bool> = const { Cell::new(false) };
 }
 
 // While the compiler expands a module or a top level require. Requests made inside are its own
@@ -126,15 +117,4 @@ pub(crate) fn answer(key: String, asked: &SteelVal, value: SteelVal) {
 pub(crate) fn clear() {
     ANSWERS.with(|x| x.borrow_mut().clear());
     REQUESTS.with(|x| x.borrow_mut().clear());
-}
-
-#[cfg(test)]
-pub(crate) fn thread_state_for_tests() -> Vec<(&'static str, String)> {
-    let mut answers: Vec<String> = ANSWERS.with(|x| x.borrow().keys().cloned().collect());
-    answers.sort();
-    vec![
-        ("ANSWERS", format!("{answers:?}")),
-        ("REQUESTS", REQUESTS.with(|x| x.borrow().len()).to_string()),
-        ("ASKING", ASKING.with(|x| x.get()).to_string()),
-    ]
 }

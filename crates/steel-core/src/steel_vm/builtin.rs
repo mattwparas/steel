@@ -176,21 +176,39 @@ impl RegisterValue for BuiltInModule {
     }
 }
 
-pub static MODULE_GET: Lazy<InternedString> = Lazy::new(|| "%module-get%".into());
-pub static VOID: Lazy<InternedString> = Lazy::new(|| "void".into());
-pub static GET_DYLIB: Lazy<InternedString> = Lazy::new(|| "#%get-dylib".into());
-pub static VOID_MODULE: Lazy<InternedString> =
-    Lazy::new(|| "%-builtin-module-steel/constants".into());
-
-// Global function table
-thread_local! {
-    pub static FUNCTION_TABLE: RefCell<HashMap<BuiltInFunctionType, FunctionSignatureMetadata>> = RefCell::new(HashMap::new());
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static MODULE_GET: Lazy<InternedString> = Lazy::new(|| "%module-get%".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static VOID: Lazy<InternedString> = Lazy::new(|| "void".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static GET_DYLIB: Lazy<InternedString> = Lazy::new(|| "#%get-dylib".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static VOID_MODULE: Lazy<InternedString> =
+        Lazy::new(|| "%-builtin-module-steel/constants".into());
 }
 
-#[cfg(feature = "sync")]
-pub static STATIC_FUNCTION_TABLE: Lazy<
-    RwLock<HashMap<BuiltInFunctionType, FunctionSignatureMetadata>>,
-> = Lazy::new(|| RwLock::new(HashMap::new()));
+// Global function table
+steel_parser::process_state! {
+    #[state(Remade)]
+    thread_local! {
+        pub static FUNCTION_TABLE: RefCell<HashMap<BuiltInFunctionType, FunctionSignatureMetadata>> = RefCell::new(HashMap::new());
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_FUNCTION_TABLE: Lazy<
+        RwLock<HashMap<BuiltInFunctionType, FunctionSignatureMetadata>>,
+    > = Lazy::new(|| RwLock::new(HashMap::new()));
+}
 
 pub fn get_function_name(function: FunctionSignature) -> Option<FunctionSignatureMetadata> {
     #[cfg(feature = "sync")]
@@ -327,7 +345,10 @@ pub(crate) fn generate_function(
     func: &SteelVal,
     f: &Gc<BoxedDynFunction>,
 ) -> SteelVal {
-    static GENSYM: AtomicUsize = AtomicUsize::new(0);
+    steel_parser::process_state! {
+        #[state(Host)]
+        static GENSYM: AtomicUsize = AtomicUsize::new(0);
+    }
 
     fn fresh() -> String {
         format!("###ctx-func{}", GENSYM.fetch_add(1, Ordering::Relaxed))

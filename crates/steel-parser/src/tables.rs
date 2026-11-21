@@ -54,11 +54,31 @@ pub struct Relocation {
     pub sources: FxHashMap<u32, u32>,
 }
 
-std::thread_local! {
-    static RELOCATING: RefCell<Option<Relocation>> = const { RefCell::new(None) };
-    static COMPARING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
-    static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
+// What the runtime acts on in this file (see `process_state`)
+pub static PROCESS_STATE: &[&crate::process_state::Entry] = &[
+    &RELOCATING::STATE,
+    &COMPARING::STATE,
+    &WRITING::STATE,
+    &READING::STATE,
+];
+
+crate::process_state! {
+    #[state(PerCompile)]
+    thread_local! {
+        static RELOCATING: RefCell<Option<Relocation>> = const { RefCell::new(None) };
+    }
+    #[state(PerCompile)]
+    thread_local! {
+        static COMPARING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    #[state(PerCompile)]
+    thread_local! {
+        static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
+    }
+    #[state(PerCompile)]
+    thread_local! {
+        static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
+    }
 }
 
 /// Runs `write`, collecting the strings and scope sets it writes into tables

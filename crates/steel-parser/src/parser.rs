@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 use core::result;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,16 +27,12 @@ use crate::{
 
 use thin_vec::{thin_vec, ThinVec};
 
-static SOURCE_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
+use crate::process_tables::SOURCE_ID_COUNTER;
+pub use crate::process_tables::SYNTAX_OBJECT_ID;
 
 /// The number the next source gets
 pub fn source_id_counter() -> u32 {
     SOURCE_ID_COUNTER.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// Makes later sources number at least `n` (see `raise_scope_counter`)
-pub fn raise_source_id_counter(n: u32) {
-    SOURCE_ID_COUNTER.fetch_max(n, core::sync::atomic::Ordering::Relaxed);
 }
 
 pub const MAX_PREFIX_DEPTH: u32 = 512;
@@ -77,9 +73,6 @@ impl SourceId {
         SourceId(SOURCE_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
     }
 }
-
-// TODO: Fix the visibility here
-pub static SYNTAX_OBJECT_ID: AtomicUsize = AtomicUsize::new(0);
 
 // thread_local! {
 //     pub static TL_SYNTAX_OBJECT_ID: Cell<u32> = Cell::new(0);

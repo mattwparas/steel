@@ -765,10 +765,17 @@ const BASE_BITS: u32 = (1 << 17) - 1;
 /// Tags the nominal id of a host type. Struct ids are a program's own indices.
 const CUSTOM: u32 = 1 << 30;
 
-/// The host types named so far, by name. A name is kept for as long as the
-/// process runs, so each is stored once.
-static CUSTOM_TYPES: once_cell::sync::Lazy<parking_lot::Mutex<CustomTypes>> =
-    once_cell::sync::Lazy::new(Default::default);
+// What the runtime acts on in this file (see `process_state`)
+pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] =
+    &[&CUSTOM_TYPES::STATE, &NOMINAL_SETS::STATE];
+
+steel_parser::process_state! {
+    #[state(Cache)]
+    /// The host types named so far, by name. A name is kept for as long as the
+    /// process runs, so each is stored once.
+    static CUSTOM_TYPES: once_cell::sync::Lazy<parking_lot::Mutex<CustomTypes>> =
+        once_cell::sync::Lazy::new(Default::default);
+}
 
 #[derive(Default)]
 struct CustomTypes {
@@ -805,18 +812,21 @@ struct NominalSet(u32);
 
 const COMPLEMENT: u32 = 1 << 31;
 
-/// Every set of nominal ids ever made, each once, sorted. Struct ids are a
-/// program's own indices, which start at 0, so the table stays small.
-static NOMINAL_SETS: once_cell::sync::Lazy<parking_lot::Mutex<NominalSets>> =
-    once_cell::sync::Lazy::new(|| {
-        let empty: alloc::sync::Arc<[u32]> = alloc::sync::Arc::from(Vec::new());
-        let mut ids = rustc_hash::FxHashMap::default();
-        ids.insert(empty.clone(), 0);
-        parking_lot::Mutex::new(NominalSets {
-            sets: vec![empty],
-            ids,
-        })
-    });
+steel_parser::process_state! {
+    #[state(Cache)]
+    /// Every set of nominal ids ever made, each once, sorted. Struct ids are a
+    /// program's own indices, which start at 0, so the table stays small.
+    static NOMINAL_SETS: once_cell::sync::Lazy<parking_lot::Mutex<NominalSets>> =
+        once_cell::sync::Lazy::new(|| {
+            let empty: alloc::sync::Arc<[u32]> = alloc::sync::Arc::from(Vec::new());
+            let mut ids = rustc_hash::FxHashMap::default();
+            ids.insert(empty.clone(), 0);
+            parking_lot::Mutex::new(NominalSets {
+                sets: vec![empty],
+                ids,
+            })
+        });
+}
 
 struct NominalSets {
     sets: Vec<alloc::sync::Arc<[u32]>>,

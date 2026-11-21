@@ -78,29 +78,32 @@ fn call(vm: &mut VmCore, function: &SteelVal, mut args: Vec<SteelVal>) -> Result
     }
 }
 
-thread_local! {
-    // `(lambda (f args) (apply f args))`, with `apply` captured
-    static APPLIER: Gc<ByteCodeLambda> = {
-        let instruction = |op_code, payload: usize| DenseInstruction {
-            op_code,
-            payload_size: u24::from_usize(payload),
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // `(lambda (f args) (apply f args))`, with `apply` captured
+        static APPLIER: Gc<ByteCodeLambda> = {
+            let instruction = |op_code, payload: usize| DenseInstruction {
+                op_code,
+                payload_size: u24::from_usize(payload),
+            };
+            let mut captures = CaptureVec::new();
+            captures.push(SteelVal::BuiltIn(crate::steel_vm::vm::apply));
+            Gc::new(ByteCodeLambda::new(
+                fresh_function_id() as _,
+                InstructionPointer::from(vec![
+                    instruction(OpCode::MOVEREADLOCAL0, 0),
+                    instruction(OpCode::MOVEREADLOCAL1, 1),
+                    instruction(OpCode::READCAPTURED, 0),
+                    instruction(OpCode::TAILCALL, 2),
+                    instruction(OpCode::POPPURE, 0),
+                ]),
+                2,
+                false,
+                captures,
+            ))
         };
-        let mut captures = CaptureVec::new();
-        captures.push(SteelVal::BuiltIn(crate::steel_vm::vm::apply));
-        Gc::new(ByteCodeLambda::new(
-            fresh_function_id() as _,
-            InstructionPointer::from(vec![
-                instruction(OpCode::MOVEREADLOCAL0, 0),
-                instruction(OpCode::MOVEREADLOCAL1, 1),
-                instruction(OpCode::READCAPTURED, 0),
-                instruction(OpCode::TAILCALL, 2),
-                instruction(OpCode::POPPURE, 0),
-            ]),
-            2,
-            false,
-            captures,
-        ))
-    };
+    }
 }
 
 type RuntimeFn = dyn Fn(&mut Runtime, &[SteelVal]) -> Result<SteelVal> + Send + Sync + 'static;

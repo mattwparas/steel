@@ -610,10 +610,19 @@ impl MacroCase {
             Option<steel_parser::scopes::Scope>,
         ),
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
-        thread_local! {
-            static BINDINGS: RefCell<FxHashMap<InternedString, ExprKind>> = RefCell::new(FxHashMap::default());
-            static BINDINGS_KIND: RefCell<FxHashMap<InternedString, BindingKind>> = RefCell::new(FxHashMap::default());
-            static FALLBACK_BINDINGS: RefCell<FxHashMap<InternedString, ExprKind>> = RefCell::new(FxHashMap::default());
+        steel_parser::process_state! {
+            #[state(PerCompile, local)]
+            thread_local! {
+                static BINDINGS: RefCell<FxHashMap<InternedString, ExprKind>> = RefCell::new(FxHashMap::default());
+            }
+            #[state(PerCompile, local)]
+            thread_local! {
+                static BINDINGS_KIND: RefCell<FxHashMap<InternedString, BindingKind>> = RefCell::new(FxHashMap::default());
+            }
+            #[state(PerCompile, local)]
+            thread_local! {
+                static FALLBACK_BINDINGS: RefCell<FxHashMap<InternedString, ExprKind>> = RefCell::new(FxHashMap::default());
+            }
         }
 
         BINDINGS.with(|bindings| {

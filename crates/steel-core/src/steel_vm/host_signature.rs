@@ -258,8 +258,11 @@ fn without_context(signature: HostSignature) -> Option<HostSignature> {
 // The signatures of the closures that call host functions for programs: the
 // ones that pass a context function its context, and the ones that pass a
 // runtime function the runtime. By function id.
-static WRAPPERS: Lazy<Mutex<FxHashMap<u32, HostSignature>>> =
-    Lazy::new(|| Mutex::new(FxHashMap::default()));
+steel_parser::process_state! {
+    #[state(Remade)]
+    static WRAPPERS: Lazy<Mutex<FxHashMap<u32, HostSignature>>> =
+        Lazy::new(|| Mutex::new(FxHashMap::default()));
+}
 
 /// Records that the closure with id `wrapper` calls `function` with the context.
 pub(crate) fn note_context_wrapper(wrapper: u32, function: &BoxedDynFunction) {

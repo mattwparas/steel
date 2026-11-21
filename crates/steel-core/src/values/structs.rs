@@ -209,7 +209,10 @@ impl Custom for StructTypeDescriptor {
 }
 
 // How many struct types there are, which is one past the largest key.
-static STRUCT_TYPE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Remade)]
+    static STRUCT_TYPE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+}
 
 impl StructTypeDescriptor {
     /// The descriptor a `#%struct-type-key` result stands for.
@@ -1631,9 +1634,12 @@ struct SteelStructTypePayload {
     getter_prototypes: Vec<SteelVal>,
 }
 
-#[cfg(feature = "sync")]
-static STRUCT_MAP: Lazy<Mutex<FxHashMap<StructTypeDescriptor, SteelStructTypePayload>>> =
-    Lazy::new(|| Mutex::new(Default::default()));
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(feature = "sync")]
+    static STRUCT_MAP: Lazy<Mutex<FxHashMap<StructTypeDescriptor, SteelStructTypePayload>>> =
+        Lazy::new(|| Mutex::new(Default::default()));
+}
 
 #[cfg(feature = "sync")]
 pub fn fetch_from_type_map(
@@ -1651,10 +1657,13 @@ pub fn fetch_from_type_map(
     }
 }
 
-thread_local! {
-    #[cfg(not(feature = "sync"))]
-    static STRUCT_MAP: RefCell<FxHashMap<StructTypeDescriptor, SteelStructTypePayload>> =
-        RefCell::new(Default::default());
+steel_parser::process_state! {
+    #[state(Remade)]
+    thread_local! {
+        #[cfg(not(feature = "sync"))]
+        static STRUCT_MAP: RefCell<FxHashMap<StructTypeDescriptor, SteelStructTypePayload>> =
+            RefCell::new(Default::default());
+    }
 }
 
 #[cfg(not(feature = "sync"))]
@@ -2167,89 +2176,46 @@ impl VTable {
     // fn define_trait()
 }
 
-pub static OK_RESULT_LABEL: Lazy<InternedString> = Lazy::new(|| "Ok".into());
-pub static SOME_OPTION_LABEL: Lazy<InternedString> = Lazy::new(|| "Some".into());
-pub static ERR_RESULT_LABEL: Lazy<InternedString> = Lazy::new(|| "Err".into());
-pub static NONE_OPTION_LABEL: Lazy<InternedString> = Lazy::new(|| "None".into());
-pub static TYPE_ID: Lazy<InternedString> = Lazy::new(|| "TypeId".into());
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static OK_RESULT_LABEL: Lazy<InternedString> = Lazy::new(|| "Ok".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static SOME_OPTION_LABEL: Lazy<InternedString> = Lazy::new(|| "Some".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static ERR_RESULT_LABEL: Lazy<InternedString> = Lazy::new(|| "Err".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static NONE_OPTION_LABEL: Lazy<InternedString> = Lazy::new(|| "None".into());
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static TYPE_ID: Lazy<InternedString> = Lazy::new(|| "TypeId".into());
+}
 
-pub static STRUCT_DEFINITIONS: Lazy<Arc<std::sync::RwLock<SymbolMap>>> =
-    Lazy::new(|| Arc::new(std::sync::RwLock::new(SymbolMap::default())));
+steel_parser::process_state! {
+    #[state(Remade)]
+    pub static STRUCT_DEFINITIONS: Lazy<Arc<std::sync::RwLock<SymbolMap>>> =
+        Lazy::new(|| Arc::new(std::sync::RwLock::new(SymbolMap::default())));
+}
 
-#[cfg(feature = "sync")]
-pub static STATIC_VTABLE: Lazy<RwLock<VTable>> = Lazy::new(|| {
-    let mut map = rustc_hash::FxHashMap::default();
-
-    #[cfg(feature = "imbl")]
-    let result_options = Gc::new(steel_imbl::generic_hashmap! {
-        SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
-
-    #[cfg(not(feature = "imbl"))]
-    let result_options = Gc::new(im::hashmap! {
-        SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
-
-    map.insert("Ok".into(), result_options.clone());
-    map.insert("Err".into(), result_options.clone());
-    map.insert("Some".into(), result_options.clone());
-    map.insert("None".into(), result_options.clone());
-    map.insert("TypeId".into(), result_options.clone());
-
-    RwLock::new(VTable {
-        map,
-        traits: rustc_hash::FxHashMap::default(),
-        entries: Vec::new(),
-    })
-});
-
-#[cfg(feature = "sync")]
-pub static STATIC_TRANSPARENT_KEY: Lazy<SteelVal> =
-    Lazy::new(|| SteelVal::SymbolV("#:transparent".into()));
-#[cfg(feature = "sync")]
-pub static STATIC_MUTABLE_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:mutable".into()));
-#[cfg(feature = "sync")]
-pub static STATIC_FIELDS_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:fields".into()));
-#[cfg(feature = "sync")]
-pub static STATIC_EQUALITY_SKIP_KEY: Lazy<SteelVal> =
-    Lazy::new(|| SteelVal::SymbolV("#:equality-skip".into()));
-
-pub static STATIC_OK_DESCRIPTOR: Lazy<StructTypeDescriptor> =
-    Lazy::new(|| VTable::new_transparent_entry(*OK_RESULT_LABEL));
-pub static STATIC_ERR_DESCRIPTOR: Lazy<StructTypeDescriptor> =
-    Lazy::new(|| VTable::new_transparent_entry(*ERR_RESULT_LABEL));
-pub static STATIC_SOME_DESCRIPTOR: Lazy<StructTypeDescriptor> =
-    Lazy::new(|| VTable::new_transparent_entry(*SOME_OPTION_LABEL));
-pub static STATIC_NONE_DESCRIPTOR: Lazy<StructTypeDescriptor> =
-    Lazy::new(|| VTable::new_transparent_entry(*NONE_OPTION_LABEL));
-
-// TODO: Just make these Arc'd and lazy static instead of thread local.
-thread_local! {
-
-    pub static TRANSPARENT_KEY: SteelVal = SteelVal::SymbolV("#:transparent".into());
-    pub static MUTABLE_KEY: SteelVal = SteelVal::SymbolV("#:mutable".into());
-    pub static FIELDS_KEY: SteelVal = SteelVal::SymbolV("#:fields".into());
-    pub static EQUALITY_SKIP_KEY: SteelVal = SteelVal::SymbolV("#:equality-skip".into());
-
-    // Consult this to get values. It is possible, the vtable is _not_ populated for a given thread.
-    // The only way that can happen is if a struct is constructed on another thread?
-    // The value inside should explicitly be a thread safe value.
-    pub static VTABLE: Rc<RefCell<VTable>> = {
-
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_VTABLE: Lazy<RwLock<VTable>> = Lazy::new(|| {
         let mut map = rustc_hash::FxHashMap::default();
 
-        #[cfg(all(feature = "sync", not(feature = "imbl")))]
-        let result_options = Gc::new(im::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-        });
-
-        #[cfg(all(feature = "sync", feature = "imbl"))]
+        #[cfg(feature = "imbl")]
         let result_options = Gc::new(steel_imbl::generic_hashmap! {
             SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
         });
 
-        #[cfg(not(feature = "sync"))]
-        let result_options = Gc::new(im_rc::hashmap! {
+        #[cfg(not(feature = "imbl"))]
+        let result_options = Gc::new(im::hashmap! {
             SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
         });
 
@@ -2259,79 +2225,211 @@ thread_local! {
         map.insert("None".into(), result_options.clone());
         map.insert("TypeId".into(), result_options.clone());
 
-        Rc::new(RefCell::new(VTable {
+        RwLock::new(VTable {
             map,
             traits: rustc_hash::FxHashMap::default(),
             entries: Vec::new(),
-        }))
-    };
-
-    pub static DEFAULT_PROPERTIES: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(HashMap::new());
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        })
     });
+}
 
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_TRANSPARENT_KEY: Lazy<SteelVal> =
+        Lazy::new(|| SteelVal::SymbolV("#:transparent".into()));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_MUTABLE_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:mutable".into()));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_FIELDS_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:fields".into()));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static STATIC_EQUALITY_SKIP_KEY: Lazy<SteelVal> =
+        Lazy::new(|| SteelVal::SymbolV("#:equality-skip".into()));
+}
 
-    #[cfg(all(feature = "sync", feature = "imbl"))]
-    pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static STATIC_OK_DESCRIPTOR: Lazy<StructTypeDescriptor> =
+        Lazy::new(|| VTable::new_transparent_entry(*OK_RESULT_LABEL));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static STATIC_ERR_DESCRIPTOR: Lazy<StructTypeDescriptor> =
+        Lazy::new(|| VTable::new_transparent_entry(*ERR_RESULT_LABEL));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static STATIC_SOME_DESCRIPTOR: Lazy<StructTypeDescriptor> =
+        Lazy::new(|| VTable::new_transparent_entry(*SOME_OPTION_LABEL));
+}
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static STATIC_NONE_DESCRIPTOR: Lazy<StructTypeDescriptor> =
+        Lazy::new(|| VTable::new_transparent_entry(*NONE_OPTION_LABEL));
+}
 
-    #[cfg(not(feature = "sync"))]
-    pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
+// TODO: Just make these Arc'd and lazy static instead of thread local.
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        pub static TRANSPARENT_KEY: SteelVal = SteelVal::SymbolV("#:transparent".into());
+    }
+    #[state(Constant)]
+    thread_local! {
+        pub static MUTABLE_KEY: SteelVal = SteelVal::SymbolV("#:mutable".into());
+    }
+    #[state(Constant)]
+    thread_local! {
+        pub static FIELDS_KEY: SteelVal = SteelVal::SymbolV("#:fields".into());
+    }
+    #[state(Constant)]
+    thread_local! {
+        pub static EQUALITY_SKIP_KEY: SteelVal = SteelVal::SymbolV("#:equality-skip".into());
+    }
+    #[state(Remade)]
+    thread_local! {
+        // Consult this to get values. It is possible, the vtable is _not_ populated for a given thread.
+        // The only way that can happen is if a struct is constructed on another thread?
+        // The value inside should explicitly be a thread safe value.
+        pub static VTABLE: Rc<RefCell<VTable>> = {
 
-    pub static OK_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*OK_RESULT_LABEL, None, None);
-    pub static ERR_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*ERR_RESULT_LABEL, None, None);
-    pub static SOME_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*SOME_OPTION_LABEL, None, None);
-    pub static NONE_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*NONE_OPTION_LABEL, None, None);
+            let mut map = rustc_hash::FxHashMap::default();
 
+            #[cfg(all(feature = "sync", not(feature = "imbl")))]
+            let result_options = Gc::new(im::hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            });
 
-    pub static OK_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
+            #[cfg(all(feature = "sync", feature = "imbl"))]
+            let result_options = Gc::new(steel_imbl::generic_hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            });
+
+            #[cfg(not(feature = "sync"))]
+            let result_options = Gc::new(im_rc::hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            });
+
+            map.insert("Ok".into(), result_options.clone());
+            map.insert("Err".into(), result_options.clone());
+            map.insert("Some".into(), result_options.clone());
+            map.insert("None".into(), result_options.clone());
+            map.insert("TypeId".into(), result_options.clone());
+
+            Rc::new(RefCell::new(VTable {
+                map,
+                traits: rustc_hash::FxHashMap::default(),
+                entries: Vec::new(),
+            }))
+        };
+    }
+    #[state(Constant)]
+    thread_local! {
+        pub static DEFAULT_PROPERTIES: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(HashMap::new());
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(all(feature = "sync", not(feature = "imbl")))]
+        pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(all(feature = "sync", feature = "imbl"))]
+        pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(not(feature = "sync"))]
+        pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
+                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static OK_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*OK_RESULT_LABEL, None, None);
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static ERR_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*ERR_RESULT_LABEL, None, None);
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static SOME_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*SOME_OPTION_LABEL, None, None);
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static NONE_DESCRIPTOR: StructTypeDescriptor = VTable::new_entry(*NONE_OPTION_LABEL, None, None);
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static OK_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
+                Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
+                1,
+                OK_DESCRIPTOR.with(|x| *x),
+            )))
+        };
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static ERR_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
             Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
-            1,
-            OK_DESCRIPTOR.with(|x| *x),
-        )))
-    };
-
-    pub static ERR_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
-        Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
-            1,
-            ERR_DESCRIPTOR.with(|x| *x),
-        )))
-    };
-
-    #[cfg(not(feature = "sync"))]
-    pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
-        SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-        SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
-    pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
-        SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
-    });
-
-    pub static SOME_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
-        Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
-            1,
-            SOME_DESCRIPTOR.with(|x| *x),
-        )))
-    };
-
-    pub static NONE_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
-        Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
-            0,
-            NONE_DESCRIPTOR.with(|x| *x),
-        )))
-    };
+                1,
+                ERR_DESCRIPTOR.with(|x| *x),
+            )))
+        };
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(not(feature = "sync"))]
+        pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
+            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(all(feature = "sync", not(feature = "imbl")))]
+        pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
+            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Constant)]
+    thread_local! {
+        #[cfg(all(feature = "sync", feature = "imbl"))]
+        pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
+            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+        });
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static SOME_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
+            Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
+                1,
+                SOME_DESCRIPTOR.with(|x| *x),
+            )))
+        };
+    }
+    #[state(Remade)]
+    thread_local! {
+        pub static NONE_CONSTRUCTOR: Rc<Box<dyn Fn(&[SteelVal]) -> Result<SteelVal>>> = {
+            Rc::new(Box::new(UserDefinedStruct::constructor_thunk(
+                0,
+                NONE_DESCRIPTOR.with(|x| *x),
+            )))
+        };
+    }
 }
 
 pub(crate) fn build_type_id_module() -> BuiltInModule {

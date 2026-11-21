@@ -537,9 +537,9 @@ pub(crate) struct MapDelta<K, V> {
 }
 
 pub(crate) fn same_when_written<T: Serialize>(a: &T, b: &T) -> bool {
-    steel_parser::tables::comparing(|| {
-        matches!((bincode::serialize(a), bincode::serialize(b)), (Ok(a), Ok(b)) if a == b)
-    })
+    steel_parser::tables::comparing(
+        || matches!((bincode::serialize(a), bincode::serialize(b)), (Ok(a), Ok(b)) if a == b),
+    )
 }
 
 impl<K, V> MapDelta<K, V>
@@ -735,7 +735,8 @@ impl Compiler {
         self.redefined_builtins = redefined_builtins;
         self.top_level_variables = top_level_variables;
         self.template_imports = template_imports;
-        self.shadowed_variable_renamer.restore_issued_names(issued_names);
+        self.shadowed_variable_renamer
+            .restore_issued_names(issued_names);
     }
 
     /// Everything but the constants and the kernel, see `SavedCompiler`
@@ -1877,7 +1878,8 @@ impl Compiler {
                 let path = path.unwrap();
                 self.module_constants.extend(cached.learned.iter().cloned());
                 // What lowering it would have found out about its names for builtins
-                self.mangled_identifiers.extend(cached.builtins.iter().copied());
+                self.mangled_identifiers
+                    .extend(cached.builtins.iter().copied());
 
                 if let Some(m) = self.module_manager.modules_mut().get_mut(&path) {
                     let before = core::mem::replace(&mut m.compiled_ast, cached.snapshot.clone());
@@ -1896,10 +1898,10 @@ impl Compiler {
             let prefix = path
                 .clone()
                 .map(crate::compiler::modules::path_to_prefix_name);
-            let lowered_group = crate::compiler::passes::analysis::with_generated_name_suffix(
-                prefix,
-                || self.lower_expanded(group),
-            );
+            let lowered_group =
+                crate::compiler::passes::analysis::with_generated_name_suffix(prefix, || {
+                    self.lower_expanded(group)
+                });
             match lowered_group {
                 Ok(group) => {
                     lengths.push(LoweredGroup::Code(group.len(), path.clone()));
@@ -1965,7 +1967,10 @@ impl Compiler {
                 Some(Ok(object)) => object,
                 Some(Err(constant)) => {
                     if crate::config::config().module_cache_debug {
-                        eprintln!("module cache: not keeping {}: a constant isn't plain data: {constant}", path.display());
+                        eprintln!(
+                            "module cache: not keeping {}: a constant isn't plain data: {constant}",
+                            path.display()
+                        );
                     }
                     continue;
                 }
@@ -2008,7 +2013,6 @@ impl Compiler {
 
     // The passes after expansion, over `expanded_statements`
     fn lower_expanded(&mut self, expanded_statements: Vec<ExprKind>) -> Result<Vec<ExprKind>> {
-
         log::debug!(target: "expansion-phase", "Beginning constant folding");
 
         let expanded_statements =
@@ -2793,7 +2797,6 @@ fn module_groups(statements: Vec<ExprKind>) -> Vec<Vec<ExprKind>> {
     groups
 }
 
-
 // Each module block in `statements`, by its module's path
 fn module_blocks(statements: &[ExprKind]) -> Vec<(PathBuf, ExprKind)> {
     let module_context: InternedString = "#%prim.#%push-module-context".into();
@@ -2834,9 +2837,8 @@ impl ModuleObject {
         let mut functions = 0;
         crate::compiler::code_gen::with_local_function_ids(|| -> Result<()> {
             for expr in statements {
-                let (code, relocs) =
-                    super::code_gen::CodeGenerator::new(&mut constants, analysis)
-                        .top_level_compile_relocatable(expr)?;
+                let (code, relocs) = super::code_gen::CodeGenerator::new(&mut constants, analysis)
+                    .top_level_compile_relocatable(expr)?;
                 instructions.push(code);
                 relocations.push(relocs);
             }
@@ -2897,7 +2899,6 @@ impl ModuleObject {
     }
 }
 
-
 #[cfg(test)]
 mod separate_module_tests {
     use super::*;
@@ -2914,8 +2915,13 @@ mod separate_module_tests {
                 builtins: Vec::new(),
                 learned: Vec::new(),
                 non_mutable: Vec::new(),
-                object: crate::compiler::module_cache::SavedObject::new(Vec::new(), Vec::new(), &[], 0)
-                    .unwrap(),
+                object: crate::compiler::module_cache::SavedObject::new(
+                    Vec::new(),
+                    Vec::new(),
+                    &[],
+                    0,
+                )
+                .unwrap(),
             },
         ))];
         let statements = crate::parser::parser::Parser::parse("(+ 1 2)").unwrap();

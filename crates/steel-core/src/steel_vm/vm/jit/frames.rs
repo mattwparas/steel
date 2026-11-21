@@ -72,9 +72,12 @@ fn collect_rest_args(ctx: *mut VmCore, count: usize) {
 // unwinds, but the frames have to go on outermost first. So the records collect
 // here, and the framed copy that made the first frameless call (the boundary)
 // splices them onto `stack_frames` in reverse.
-thread_local! {
-    static FRAMELESS_PENDING: core::cell::RefCell<Vec<StackFrame>> =
-        const { core::cell::RefCell::new(Vec::new()) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static FRAMELESS_PENDING: core::cell::RefCell<Vec<StackFrame>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
 }
 
 // Record the frame a frameless call from a jitted caller would have pushed,

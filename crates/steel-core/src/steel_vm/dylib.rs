@@ -24,16 +24,25 @@ use crate::{
 use super::{builtin::BuiltInModule, ffi::FFIModule};
 
 // The new and improved loading of modules
-static LOADED_MODULES: Lazy<Arc<Mutex<Vec<(String, GenerateModule_Ref)>>>> =
-    Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
-
-thread_local! {
-    static BUILT_DYLIBS: Rc<RefCell<HashMap<String, BuiltInModule>>> = Rc::new(RefCell::new(HashMap::new()));
+steel_parser::process_state! {
+    #[state(Host)]
+    static LOADED_MODULES: Lazy<Arc<Mutex<Vec<(String, GenerateModule_Ref)>>>> =
+        Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
 }
 
-#[cfg(feature = "sync")]
-static STATIC_BUILT_DYLIBS: Lazy<Mutex<HashMap<String, BuiltInModule>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+steel_parser::process_state! {
+    #[state(Host)]
+    thread_local! {
+        static BUILT_DYLIBS: Rc<RefCell<HashMap<String, BuiltInModule>>> = Rc::new(RefCell::new(HashMap::new()));
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(feature = "sync")]
+    static STATIC_BUILT_DYLIBS: Lazy<Mutex<HashMap<String, BuiltInModule>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+}
 
 #[repr(C)]
 #[derive(StableAbi)]

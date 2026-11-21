@@ -2052,8 +2052,11 @@ pub fn value_into_iterator(val: SteelVal) -> Option<SteelVal> {
     .map(|iterator| BuiltInDataStructureIterator::into_boxed_iterator(iterator, root))
 }
 
-thread_local! {
-    pub static ITERATOR_FINISHED: SteelVal = SteelVal::SymbolV("done".into());
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        pub static ITERATOR_FINISHED: SteelVal = SteelVal::SymbolV("done".into());
+    }
 }
 
 pub fn iterator_next(args: &[SteelVal]) -> Result<SteelVal> {
@@ -2191,13 +2194,22 @@ const SHARED_HASH_AFTER: usize = 4096;
 // worklist, which data nested deeper than the stack has room for needs
 const HASH_RECURSION_LIMIT: u32 = 256;
 
-thread_local! {
-    // How many values that hold others the hash under way has gone through.
-    static HASH_VISITS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    // How many of them it's in
-    static HASH_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    static SHARED_HASHES: RefCell<rustc_hash::FxHashMap<(usize, usize), u64>> =
-        RefCell::new(rustc_hash::FxHashMap::default());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // How many values that hold others the hash under way has gone through.
+        static HASH_VISITS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        // How many of them it's in
+        static HASH_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        static SHARED_HASHES: RefCell<rustc_hash::FxHashMap<(usize, usize), u64>> =
+            RefCell::new(rustc_hash::FxHashMap::default());
+    }
 }
 
 #[cold]

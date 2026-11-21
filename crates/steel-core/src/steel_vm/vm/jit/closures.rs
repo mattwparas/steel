@@ -12,7 +12,10 @@ fn setup_closure_call_arity(
     // With `STEEL_STACK_DEBUG=1`, report how much native stack the jitted frames
     // are using when they hand off here.
     if crate::config::config().stack_debug {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        steel_parser::process_state! {
+            #[state(Runtime)]
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        }
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200000 == 0 {
             let here = 0u8;
             let sp = &here as *const u8 as usize;

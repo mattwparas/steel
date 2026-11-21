@@ -133,7 +133,10 @@ mod with_std {
 
     pub(super) type Key = Spur;
 
-    static INTERNER: OnceCell<Arc<ThreadedRodeo<Spur, FxBuildHasher>>> = OnceCell::new();
+    crate::process_state! {
+        #[state(ByValue)]
+        static INTERNER: OnceCell<Arc<ThreadedRodeo<Spur, FxBuildHasher>>> = OnceCell::new();
+    }
 
     fn interner() -> &'static Arc<ThreadedRodeo<Spur, FxBuildHasher>> {
         INTERNER.get_or_init(|| Arc::new(ThreadedRodeo::with_hasher(FxBuildHasher)))
@@ -226,10 +229,13 @@ mod without_std {
         strings: Vec<&'static str>,
     }
 
-    static INTERNER: Mutex<Interner> = Mutex::new(Interner {
-        keys: HashMap::with_hasher(FxBuildHasher),
-        strings: Vec::new(),
-    });
+    crate::process_state! {
+        #[state(ByValue)]
+        static INTERNER: Mutex<Interner> = Mutex::new(Interner {
+            keys: HashMap::with_hasher(FxBuildHasher),
+            strings: Vec::new(),
+        });
+    }
 
     // Note: strings are leaked so that `resolve` can work properly
     fn intern_with(ident: &str, keep: impl FnOnce() -> &'static str) -> Key {

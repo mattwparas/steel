@@ -226,74 +226,246 @@ define_modules! {
     STEEL_HASH_MODULE => hashes_module,
 }
 
-#[cfg(all(feature = "dylibs", feature = "sync"))]
-pub static STEEL_FFI_MODULE: once_cell::sync::Lazy<BuiltInModule> =
-    once_cell::sync::Lazy::new(ffi_module);
-
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    pub static MAP_MODULE: BuiltInModule = hashmap_module();
-    pub static SET_MODULE: BuiltInModule = hashset_module();
-    pub static LIST_MODULE: BuiltInModule = list_module();
-    pub static STRING_MODULE: BuiltInModule = string_module();
-    pub static VECTOR_MODULE: BuiltInModule = vector_module();
-
-    pub static IMMUTABLE_VECTOR_MODULE: BuiltInModule = immutable_vectors_module();
-
-    pub static BYTEVECTOR_MODULE: BuiltInModule = bytevector_module();
-
-    pub static STREAM_MODULE: BuiltInModule = stream_module();
-    pub static IDENTITY_MODULE: BuiltInModule = identity_module();
-    pub static NUMBER_MODULE: BuiltInModule = number_module();
-    pub static EQUALITY_MODULE: BuiltInModule = equality_module();
-    pub static ORD_MODULE: BuiltInModule = ord_module();
-    pub static TRANSDUCER_MODULE: BuiltInModule = transducer_module();
-    pub static SYMBOL_MODULE: BuiltInModule = symbol_module();
-    pub static IO_MODULE: BuiltInModule = io_module();
-    pub static FS_MODULE: BuiltInModule = fs_module();
-    pub static FS_MODULE_SB: BuiltInModule = fs_module_sandbox();
-    pub static PROCESS_MODULE_SB: BuiltInModule = process_module_sandbox();
-    pub static GIT_MODULE_SB: BuiltInModule = git_module_sandbox();
-    pub static PORT_MODULE: BuiltInModule = port_module();
-    pub static PORT_MODULE_WITHOUT_FILESYSTEM: BuiltInModule = port_module_without_filesystem();
-    pub static META_MODULE: BuiltInModule = meta_module();
-    pub static JSON_MODULE: BuiltInModule = json_module();
-    pub static CONSTANTS_MODULE: BuiltInModule = constants_module();
-    pub static SYNTAX_MODULE: BuiltInModule = syntax_module();
-    pub static SANDBOXED_META_MODULE: BuiltInModule = sandboxed_meta_module();
-    pub static PROCESS_MODULE: BuiltInModule = process_module();
-    pub static RANDOM_MODULE: BuiltInModule = random_module();
-    pub static RESULT_MODULE: BuiltInModule = build_result_structs();
-    pub static TYPE_ID_MODULE: BuiltInModule = build_type_id_module();
-    pub static OPTION_MODULE: BuiltInModule = build_option_structs();
-    pub static TCP_MODULE: BuiltInModule = tcp_module();
-    pub static HTTP_MODULE: BuiltInModule = http_module();
-    pub static POLLING_MODULE: BuiltInModule = polling_module();
-
-    #[cfg(feature = "dylibs")]
-    pub static FFI_MODULE: BuiltInModule = ffi_module();
-
-    pub static PRELUDE_MODULE: BuiltInModule = prelude();
-    pub static SB_PRELUDE: BuiltInModule = sandboxed_prelude();
-
-    pub static TIME_MODULE: BuiltInModule = time_module();
-    pub static THREADING_MODULE: BuiltInModule = threading_module();
-
-    pub static MUTABLE_VECTOR_MODULE: BuiltInModule = mutable_vector_module();
-    pub static PRIVATE_READER_MODULE: BuiltInModule = reader_module();
-
-    pub static GIT_MODULE: BuiltInModule = git_module();
-    pub static HASHES_MODULE: BuiltInModule = hashes_module();
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(all(feature = "dylibs", feature = "sync"))]
+    pub static STEEL_FFI_MODULE: once_cell::sync::Lazy<BuiltInModule> =
+        once_cell::sync::Lazy::new(ffi_module);
 }
 
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    pub(crate) static PRELUDE_INTERNED_STRINGS: FxHashSet<InternedString> = PRELUDE_MODULE.with(|x| x.names().into_iter().map(|x| x.into()).collect());
+steel_parser::process_state! {
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static MAP_MODULE: BuiltInModule = hashmap_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static SET_MODULE: BuiltInModule = hashset_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static LIST_MODULE: BuiltInModule = list_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static STRING_MODULE: BuiltInModule = string_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static VECTOR_MODULE: BuiltInModule = vector_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static IMMUTABLE_VECTOR_MODULE: BuiltInModule = immutable_vectors_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static BYTEVECTOR_MODULE: BuiltInModule = bytevector_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static STREAM_MODULE: BuiltInModule = stream_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static IDENTITY_MODULE: BuiltInModule = identity_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static NUMBER_MODULE: BuiltInModule = number_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static EQUALITY_MODULE: BuiltInModule = equality_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static ORD_MODULE: BuiltInModule = ord_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static TRANSDUCER_MODULE: BuiltInModule = transducer_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static SYMBOL_MODULE: BuiltInModule = symbol_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static IO_MODULE: BuiltInModule = io_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static FS_MODULE: BuiltInModule = fs_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static FS_MODULE_SB: BuiltInModule = fs_module_sandbox();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PROCESS_MODULE_SB: BuiltInModule = process_module_sandbox();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static GIT_MODULE_SB: BuiltInModule = git_module_sandbox();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PORT_MODULE: BuiltInModule = port_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PORT_MODULE_WITHOUT_FILESYSTEM: BuiltInModule = port_module_without_filesystem();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static META_MODULE: BuiltInModule = meta_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static JSON_MODULE: BuiltInModule = json_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static CONSTANTS_MODULE: BuiltInModule = constants_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static SYNTAX_MODULE: BuiltInModule = syntax_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static SANDBOXED_META_MODULE: BuiltInModule = sandboxed_meta_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PROCESS_MODULE: BuiltInModule = process_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static RANDOM_MODULE: BuiltInModule = random_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static RESULT_MODULE: BuiltInModule = build_result_structs();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static TYPE_ID_MODULE: BuiltInModule = build_type_id_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static OPTION_MODULE: BuiltInModule = build_option_structs();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static TCP_MODULE: BuiltInModule = tcp_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static HTTP_MODULE: BuiltInModule = http_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static POLLING_MODULE: BuiltInModule = polling_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        #[cfg(feature = "dylibs")]
+        pub static FFI_MODULE: BuiltInModule = ffi_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PRELUDE_MODULE: BuiltInModule = prelude();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static SB_PRELUDE: BuiltInModule = sandboxed_prelude();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static TIME_MODULE: BuiltInModule = time_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static THREADING_MODULE: BuiltInModule = threading_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static MUTABLE_VECTOR_MODULE: BuiltInModule = mutable_vector_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static PRIVATE_READER_MODULE: BuiltInModule = reader_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static GIT_MODULE: BuiltInModule = git_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static HASHES_MODULE: BuiltInModule = hashes_module();
+    }
 }
 
-#[cfg(feature = "sync")]
-thread_local! {
-    pub(crate) static PRELUDE_INTERNED_STRINGS: FxHashSet<InternedString> = STEEL_PRELUDE_MODULE.names().into_iter().map(|x| x.into()).collect();
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub(crate) static PRELUDE_INTERNED_STRINGS: FxHashSet<InternedString> = PRELUDE_MODULE.with(|x| x.names().into_iter().map(|x| x.into()).collect());
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    thread_local! {
+        pub(crate) static PRELUDE_INTERNED_STRINGS: FxHashSet<InternedString> = STEEL_PRELUDE_MODULE.names().into_iter().map(|x| x.into()).collect();
+    }
 }
 
 pub fn prelude() -> BuiltInModule {
@@ -701,51 +873,57 @@ pub fn register_builtin_modules(engine: &mut Engine, sandbox: bool) {
     }
 }
 
-pub static MODULE_IDENTIFIERS: Lazy<rustc_hash::FxHashSet<InternedString>> = Lazy::new(|| {
-    let mut set = rustc_hash::FxHashSet::default();
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub static MODULE_IDENTIFIERS: Lazy<rustc_hash::FxHashSet<InternedString>> = Lazy::new(|| {
+        let mut set = rustc_hash::FxHashSet::default();
 
-    // TODO: Consolidate the prefixes and module names into one spot
-    set.insert("%-builtin-module-steel/hash".into());
-    set.insert("%-builtin-module-steel/sets".into());
-    set.insert("%-builtin-module-steel/lists".into());
-    set.insert("%-builtin-module-steel/strings".into());
-    set.insert("%-builtin-module-steel/vectors".into());
-    set.insert("%-builtin-module-steel/immutable-vectors".into());
-    set.insert("%-builtin-module-steel/streams".into());
-    set.insert("%-builtin-module-steel/identity".into());
-    set.insert("%-builtin-module-steel/numbers".into());
-    set.insert("%-builtin-module-steel/equality".into());
-    set.insert("%-builtin-module-steel/ord".into());
-    set.insert("%-builtin-module-steel/transducers".into());
-    set.insert("%-builtin-module-steel/io".into());
-    set.insert("%-builtin-module-steel/filesystem".into());
-    set.insert("%-builtin-module-steel/ports".into());
-    set.insert("%-builtin-module-steel/meta".into());
-    set.insert("%-builtin-module-steel/constants".into());
-    set.insert("%-builtin-module-steel/syntax".into());
-    set.insert("%-builtin-module-steel/process".into());
-    set.insert("%-builtin-module-steel/core/result".into());
-    set.insert("%-builtin-module-steel/core/option".into());
-    set.insert("%-builtin-module-steel/threads".into());
-    set.insert("%-builtin-module-steel/bytevectors".into());
-    set.insert("%-builtin-module-steel/base".into());
+        // TODO: Consolidate the prefixes and module names into one spot
+        set.insert("%-builtin-module-steel/hash".into());
+        set.insert("%-builtin-module-steel/sets".into());
+        set.insert("%-builtin-module-steel/lists".into());
+        set.insert("%-builtin-module-steel/strings".into());
+        set.insert("%-builtin-module-steel/vectors".into());
+        set.insert("%-builtin-module-steel/immutable-vectors".into());
+        set.insert("%-builtin-module-steel/streams".into());
+        set.insert("%-builtin-module-steel/identity".into());
+        set.insert("%-builtin-module-steel/numbers".into());
+        set.insert("%-builtin-module-steel/equality".into());
+        set.insert("%-builtin-module-steel/ord".into());
+        set.insert("%-builtin-module-steel/transducers".into());
+        set.insert("%-builtin-module-steel/io".into());
+        set.insert("%-builtin-module-steel/filesystem".into());
+        set.insert("%-builtin-module-steel/ports".into());
+        set.insert("%-builtin-module-steel/meta".into());
+        set.insert("%-builtin-module-steel/constants".into());
+        set.insert("%-builtin-module-steel/syntax".into());
+        set.insert("%-builtin-module-steel/process".into());
+        set.insert("%-builtin-module-steel/core/result".into());
+        set.insert("%-builtin-module-steel/core/option".into());
+        set.insert("%-builtin-module-steel/threads".into());
+        set.insert("%-builtin-module-steel/bytevectors".into());
+        set.insert("%-builtin-module-steel/base".into());
 
-    set
-});
-
-pub(crate) static PRELUDE_TO_RESERVED_MAP: Lazy<FxHashMap<String, InternedString>> =
-    Lazy::new(|| {
-        PRELUDE_INTERNED_STRINGS.with(|x| {
-            x.iter()
-                .map(|x| {
-                    (
-                        x.resolve().to_string(),
-                        (CompactString::new("#%prim.") + x.resolve()).into(),
-                    )
-                })
-                .collect()
-        })
+        set
     });
+}
+
+steel_parser::process_state! {
+    #[state(Constant)]
+    pub(crate) static PRELUDE_TO_RESERVED_MAP: Lazy<FxHashMap<String, InternedString>> =
+        Lazy::new(|| {
+            PRELUDE_INTERNED_STRINGS.with(|x| {
+                x.iter()
+                    .map(|x| {
+                        (
+                            x.resolve().to_string(),
+                            (CompactString::new("#%prim.") + x.resolve()).into(),
+                        )
+                    })
+                    .collect()
+            })
+        });
+}
 
 pub fn builtin_to_reserved(ident: &str) -> InternedString {
     if let Some(value) = PRELUDE_TO_RESERVED_MAP.get(ident) {
@@ -770,17 +948,22 @@ pub(crate) fn constant_primitives(
     }
 }
 
-#[cfg(feature = "sync")]
-pub static CONSTANT_PRIMITIVES: Lazy<
-    crate::values::HashMap<InternedString, SteelVal, FxBuildHasher>,
-> = Lazy::new(|| STEEL_PRELUDE_MODULE.constant_funcs());
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static CONSTANT_PRIMITIVES: Lazy<
+        crate::values::HashMap<InternedString, SteelVal, FxBuildHasher>,
+    > = Lazy::new(|| STEEL_PRELUDE_MODULE.constant_funcs());
+}
 
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    pub static CONSTANT_PRIMITIVES: crate::values::HashMap<InternedString, SteelVal, FxBuildHasher> = {
-        PRELUDE_MODULE.with(|x| x.constant_funcs())
-    };
-
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static CONSTANT_PRIMITIVES: crate::values::HashMap<InternedString, SteelVal, FxBuildHasher> = {
+            PRELUDE_MODULE.with(|x| x.constant_funcs())
+        };
+    }
 }
 
 // TODO: Make the prelude string generation lazy - so that
@@ -2597,7 +2780,6 @@ fn raw_syntax_to_datum(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<Ste
         false,
     ))
 }
-
 
 enum Outcome {
     Parsed(ExprKind, usize),

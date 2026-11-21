@@ -32,10 +32,7 @@ fn globals_are_per_engine() {
 
     last(&mut b, "(define shared-name 'b)");
     last(&mut a, "(define shared-name 'a)");
-    assert_eq!(
-        last(&mut b, "shared-name"),
-        SteelVal::SymbolV("b".into())
-    );
+    assert_eq!(last(&mut b, "shared-name"), SteelVal::SymbolV("b".into()));
 }
 
 #[test]
@@ -84,10 +81,7 @@ fn procedural_macros_are_per_engine() {
         &mut b,
         "(define-syntax (twice stx) (syntax-case stx () [(_ e) #'(list e e e)]))",
     );
-    assert_eq!(
-        last(&mut b, "(length (twice 1))"),
-        int(3)
-    );
+    assert_eq!(last(&mut b, "(length (twice 1))"), int(3));
     last(&mut a, "(twice (set! n (+ n 1)))");
     assert_eq!(last(&mut a, "n"), int(4));
 }
@@ -117,11 +111,17 @@ fn mutable_state_from_the_prelude_is_per_engine() {
 
     // A box defined at the top level of the stdlib
     last(&mut a, "(set-box! #%will-executor-running 'changed-in-a)");
-    assert_eq!(last(&mut b, "(unbox #%will-executor-running)"), SteelVal::BoolV(false));
+    assert_eq!(
+        last(&mut b, "(unbox #%will-executor-running)"),
+        SteelVal::BoolV(false)
+    );
 
     // A parameter defined by a stdlib module: a's output goes to a string port,
     // b's still to its own port
-    last(&mut a, "(current-output-port (open-output-string)) (display \"in a\")");
+    last(
+        &mut a,
+        "(current-output-port (open-output-string)) (display \"in a\")",
+    );
     assert_eq!(
         last(&mut a, "(get-output-string (current-output-port))"),
         SteelVal::StringV("in a".into())
@@ -155,7 +155,8 @@ fn hot_stdlib_code_in_each_engine_uses_its_own_values() {
     // Compiled code is specialized on the globals of the engine that compiled it;
     // two engines running the same stdlib functions until the jit compiles them
     // must each see their own.
-    let program = "(define (go n acc) (if (= n 0) acc (go (- n 1) (+ acc (length (map add1 (list 1 2 3)))))))
+    let program =
+        "(define (go n acc) (if (= n 0) acc (go (- n 1) (+ acc (length (map add1 (list 1 2 3)))))))
                    (go 2000 0)";
     let mut a = Engine::new();
     let mut b = Engine::new();

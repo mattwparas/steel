@@ -44,7 +44,9 @@ impl CodeCacheStore {
     // Looked up each time: the program can say where the cache goes after the
     // first compile
     pub(crate) fn open() -> Option<Self> {
-        Some(CodeCacheStore(crate::steel_vm::engine::boot_image::cache_dir()?.join("jit")))
+        Some(CodeCacheStore(
+            crate::steel_vm::engine::boot_image::cache_dir()?.join("jit"),
+        ))
     }
 
     fn file(&self, key: &[u8]) -> PathBuf {
@@ -63,7 +65,10 @@ impl cranelift_codegen::incremental_cache::CacheKvStore for CodeCacheStore {
     }
 
     fn insert(&mut self, key: &[u8], value: Vec<u8>) {
-        static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        steel_parser::process_state! {
+            #[state(Host)]
+            static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        }
         if std::fs::create_dir_all(&self.0).is_err() {
             return;
         }
@@ -73,7 +78,10 @@ impl cranelift_codegen::incremental_cache::CacheKvStore for CodeCacheStore {
             std::process::id(),
             WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        if std::fs::write(&temporary, value).and_then(|()| std::fs::rename(&temporary, &file)).is_err() {
+        if std::fs::write(&temporary, value)
+            .and_then(|()| std::fs::rename(&temporary, &file))
+            .is_err()
+        {
             let _ = std::fs::remove_file(&temporary);
         }
         let interval = Duration::from_secs(crate::config::config().jit_code_cache_cleanup_secs);
@@ -95,7 +103,10 @@ fn modified(path: &Path) -> Option<SystemTime> {
 // last one finished, here or in another process. One at a time in a process;
 // the lock in `clean` keeps processes apart.
 fn maybe_clean(dir: &Path, interval: Duration, limits: Limits) {
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    steel_parser::process_state! {
+        #[state(PerCompile, local)]
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    }
     let marker = dir.join(LAST_CLEANUP);
     let due = modified(&marker).is_none_or(|last| last.elapsed().is_ok_and(|e| e >= interval));
     if !due || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -128,9 +139,13 @@ fn stale(lock: &Path) -> bool {
     if at.elapsed().is_ok_and(|e| e >= STALE_LOCK) {
         return true;
     }
-    let holder = std::fs::read_to_string(lock).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let holder = std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
     match holder {
-        Some(pid) if Path::new("/proc/self").exists() => !Path::new("/proc").join(pid.to_string()).exists(),
+        Some(pid) if Path::new("/proc/self").exists() => {
+            !Path::new("/proc").join(pid.to_string()).exists()
+        }
         _ => false,
     }
 }
@@ -146,7 +161,11 @@ fn lock(dir: &Path) -> bool {
             let _ = std::fs::remove_file(&aside);
         }
     }
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+    {
         Ok(mut f) => {
             use std::io::Write;
             let _ = write!(f, "{}", std::process::id());
@@ -188,7 +207,10 @@ pub(crate) fn clean(dir: &Path, limits: Limits) -> Option<usize> {
         entries.push((time, meta.len(), path));
     }
 
-    let (mut files, mut bytes) = (entries.len() as u64, entries.iter().map(|e| e.1).sum::<u64>());
+    let (mut files, mut bytes) = (
+        entries.len() as u64,
+        entries.iter().map(|e| e.1).sum::<u64>(),
+    );
     if files > limits.files || bytes > limits.bytes {
         let keep = |limit: u64| (limit as u128 * KEEP_PERCENT as u128 / 100) as u64;
         let (keep_files, keep_bytes) = (keep(limits.files), keep(limits.bytes));
@@ -216,8 +238,12 @@ mod tests {
     fn entry(dir: &Path, name: &str, size: usize, age_secs: u64) {
         let path = dir.join(name);
         std::fs::write(&path, vec![0u8; size]).unwrap();
-        let f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        f.set_modified(SystemTime::now() - Duration::from_secs(age_secs)).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+            .unwrap();
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -232,7 +258,8 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("steel-jit-cache-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("steel-jit-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -245,12 +272,27 @@ mod tests {
         for i in 0..10 {
             entry(&dir, &format!("e{i}"), 10, 100 - i);
         }
-        let removed = clean(&dir, Limits { files: 8, bytes: u64::MAX });
+        let removed = clean(
+            &dir,
+            Limits {
+                files: 8,
+                bytes: u64::MAX,
+            },
+        );
         // 10 files, limit 8: down to 70% of 8 = 5
         assert_eq!(removed, Some(5));
         assert_eq!(names(&dir), ["e5", "e6", "e7", "e8", "e9"]);
         // Under the limits nothing goes
-        assert_eq!(clean(&dir, Limits { files: 8, bytes: u64::MAX }), Some(0));
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: 8,
+                    bytes: u64::MAX
+                }
+            ),
+            Some(0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -261,7 +303,16 @@ mod tests {
             entry(&dir, &format!("e{i}"), 100, 100 - i);
         }
         // 400 bytes, limit 300: down to 210
-        assert_eq!(clean(&dir, Limits { files: u64::MAX, bytes: 300 }), Some(2));
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: u64::MAX,
+                    bytes: 300
+                }
+            ),
+            Some(2)
+        );
         assert_eq!(names(&dir), ["e2", "e3"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -274,14 +325,30 @@ mod tests {
         let store = CodeCacheStore(dir.clone());
         let used = store.file(b"used");
         std::fs::write(&used, b"code").unwrap();
-        let f = std::fs::OpenOptions::new().append(true).open(&used).unwrap();
-        f.set_modified(SystemTime::now() - Duration::from_secs(1000)).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&used)
+            .unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(1000))
+            .unwrap();
         entry(&dir, "a", 4, 10);
         entry(&dir, "b", 4, 10);
         assert!(store.get(b"used").is_some());
         // 3 files, limit 2: down to 1
-        assert_eq!(clean(&dir, Limits { files: 2, bytes: u64::MAX }), Some(2));
-        assert_eq!(names(&dir), [used.file_name().unwrap().to_string_lossy().into_owned()]);
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: 2,
+                    bytes: u64::MAX
+                }
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            names(&dir),
+            [used.file_name().unwrap().to_string_lossy().into_owned()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -292,15 +359,43 @@ mod tests {
         entry(&dir, "x.1.2.tmp", 10, 3600);
         entry(&dir, "y.1.3.tmp", 10, 1);
         entry(&dir, "keep", 10, 1);
-        assert_eq!(clean(&dir, Limits { files: 100, bytes: u64::MAX }), Some(1));
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: 100,
+                    bytes: u64::MAX
+                }
+            ),
+            Some(1)
+        );
         assert_eq!(names(&dir), ["keep", "y.1.3.tmp"]);
         // Held by this (running) process: not taken
         std::fs::write(dir.join(CLEANING), std::process::id().to_string()).unwrap();
         entry(&dir, "z.1.4.tmp", 10, 3600);
-        assert_eq!(clean(&dir, Limits { files: 100, bytes: u64::MAX }), None, "another cleanup is running");
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: 100,
+                    bytes: u64::MAX
+                }
+            ),
+            None,
+            "another cleanup is running"
+        );
         // Held by a process that's gone: taken over
         std::fs::write(dir.join(CLEANING), "4294967295").unwrap();
-        assert_eq!(clean(&dir, Limits { files: 100, bytes: u64::MAX }), Some(1));
+        assert_eq!(
+            clean(
+                &dir,
+                Limits {
+                    files: 100,
+                    bytes: u64::MAX
+                }
+            ),
+            Some(1)
+        );
         assert!(!dir.join(CLEANING).exists(), "the lock is let go");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -312,7 +407,10 @@ mod tests {
         for i in 0..4 {
             entry(&dir, &format!("e{i}"), 10, 100 - i);
         }
-        let limits = Limits { files: 2, bytes: u64::MAX };
+        let limits = Limits {
+            files: 2,
+            bytes: u64::MAX,
+        };
         // Just cleaned: not due
         std::fs::write(dir.join(LAST_CLEANUP), b"").unwrap();
         maybe_clean(&dir, Duration::from_secs(3600), limits);
@@ -329,7 +427,9 @@ mod tests {
         assert_eq!(names(&dir), ["e3"]);
         // Done: the marker says when it finished
         for _ in 0..50 {
-            if modified(&dir.join(LAST_CLEANUP)).is_some_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 5)) {
+            if modified(&dir.join(LAST_CLEANUP))
+                .is_some_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 5))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

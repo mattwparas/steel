@@ -16,16 +16,22 @@ use crate::{stop, throw};
 
 use steel_derive::{function, native};
 
-#[cfg(not(feature = "sync"))]
-thread_local! {
-    static EOF_OBJECT: once_cell::unsync::Lazy<(SteelVal, StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
-        make_struct_singleton("eof")
-    });
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        static EOF_OBJECT: once_cell::unsync::Lazy<(SteelVal, StructTypeDescriptor)>= once_cell::unsync::Lazy::new(|| {
+            make_struct_singleton("eof")
+        });
+    }
 }
 
-#[cfg(feature = "sync")]
-pub static EOF_OBJECT: once_cell::sync::Lazy<(SteelVal, StructTypeDescriptor)> =
-    once_cell::sync::Lazy::new(|| make_struct_singleton("eof"));
+steel_parser::process_state! {
+    #[state(Constant)]
+    #[cfg(feature = "sync")]
+    pub static EOF_OBJECT: once_cell::sync::Lazy<(SteelVal, StructTypeDescriptor)> =
+        once_cell::sync::Lazy::new(|| make_struct_singleton("eof"));
+}
 
 pub fn port_module() -> BuiltInModule {
     let mut module = BuiltInModule::new("steel/ports");
@@ -246,16 +252,22 @@ pub fn open_input_output_file(args: &[SteelVal]) -> Result<SteelVal> {
 }
 
 pub fn create_open_options(args: &[SteelVal], default: &str) -> Result<OpenOptions> {
-    #[cfg(feature = "sync")]
-    static EXISTS_FLAG: once_cell::sync::Lazy<SteelVal> =
-        once_cell::sync::Lazy::new(|| crate::rvals::keyword_argument("#:exists"));
+    steel_parser::process_state! {
+        #[state(Constant)]
+        #[cfg(feature = "sync")]
+        static EXISTS_FLAG: once_cell::sync::Lazy<SteelVal> =
+            once_cell::sync::Lazy::new(|| crate::rvals::keyword_argument("#:exists"));
+    }
 
     #[cfg(feature = "sync")]
     let exists_flag = plist_get_impl(args.iter(), &EXISTS_FLAG).ok();
 
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
-        static EXISTS_FLAG: SteelVal = crate::rvals::keyword_argument("#:exists");
+    steel_parser::process_state! {
+        #[state(Constant)]
+        #[cfg(not(feature = "sync"))]
+        thread_local! {
+            static EXISTS_FLAG: SteelVal = crate::rvals::keyword_argument("#:exists");
+        }
     }
 
     #[cfg(not(feature = "sync"))]

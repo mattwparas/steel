@@ -446,7 +446,11 @@ impl SyntaxBridge {
             }
             // A core form when its head names one and a pass wrote it: the
             // program's own heads are tokens, not symbols
-            _ if items.iter().next().is_some_and(|head| self.names_core_form(head)) => {
+            _ if items
+                .iter()
+                .next()
+                .is_some_and(|head| self.names_core_form(head)) =>
+            {
                 self.decode_core(s, items, None)
             }
             Some(Form::List { improper }) => {
@@ -763,7 +767,11 @@ pub(crate) fn first_difference(a: &[ExprKind], b: &[ExprKind]) -> Option<String>
 /// are compared. Identifiers `input` doesn't have are names the passes made
 /// up: they only have to correspond one to one (`##%car-hoist7` in one,
 /// `##%car-hoist912` in the other).
-pub(crate) fn shape_difference(input: &[ExprKind], a: &[ExprKind], b: &[ExprKind]) -> Option<String> {
+pub(crate) fn shape_difference(
+    input: &[ExprKind],
+    a: &[ExprKind],
+    b: &[ExprKind],
+) -> Option<String> {
     program_difference(a, b, &Compare::shape(identifier_names(input)))
 }
 
@@ -1141,7 +1149,10 @@ mod tests {
         let SteelVal::SyntaxObject(form) = forms.iter().next().unwrap() else {
             unreachable!()
         };
-        assert_eq!(form.syntax_datum().to_string(), "(define x (let ((a 1)) a))");
+        assert_eq!(
+            form.syntax_datum().to_string(),
+            "(define x (let ((a 1)) a))"
+        );
         let back = bridge.decode_program(&syntax).unwrap();
         assert_eq!(first_difference(&exprs, &back), None);
     }

@@ -454,7 +454,10 @@ steel_config! {
     gc_mark_threads: usize = 1, "STEEL_GC_MARK_THREADS";
 }
 
-static CONFIG: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::from_env);
+steel_parser::process_state! {
+    #[state(Host)]
+    static CONFIG: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::from_env);
+}
 
 /// The settings, read from the environment the first time this is called.
 #[inline]

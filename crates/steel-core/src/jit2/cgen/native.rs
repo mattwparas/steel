@@ -109,18 +109,21 @@ impl ByteElement {
             ByteElement::S8 => signed(ctx, i8::MIN as i64, i8::MAX as i64),
             ByteElement::S16 => signed(ctx, i16::MIN as i64, i16::MAX as i64),
             ByteElement::S32 => signed(ctx, i32::MIN as i64, i32::MAX as i64),
-            ByteElement::U16 => ctx
-                .builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u16::MAX as i64),
-            ByteElement::U32 => ctx
-                .builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u32::MAX as i64),
-            ByteElement::U64 => ctx
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0),
+            ByteElement::U16 => {
+                ctx.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u16::MAX as i64)
+            }
+            ByteElement::U32 => {
+                ctx.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u32::MAX as i64)
+            }
+            ByteElement::U64 => {
+                ctx.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0)
+            }
             ByteElement::S64 | ByteElement::F32 | ByteElement::F64 => {
                 let one = ctx.builder.ins().iconst(types::I8, 1);
                 one
@@ -132,8 +135,8 @@ impl ByteElement {
 // A strong box is `Gc<SpinLock<SteelVal>>`: the lock word, then the value, in
 // the BiasedRc box's data.
 const fn strong_box_lock_offset() -> i64 {
-    (steel_rc::BiasedRc::<SpinLock<SteelVal>>::data_offset()
-        + SpinLock::<SteelVal>::lock_offset()) as i64
+    (steel_rc::BiasedRc::<SpinLock<SteelVal>>::data_offset() + SpinLock::<SteelVal>::lock_offset())
+        as i64
 }
 
 const fn heap_box_lock_offset() -> i64 {
@@ -3343,10 +3346,10 @@ impl<'a> FunctionTranslator<'a> {
                 let value = ctx.builder.use_var(bits);
                 let mut ok = ctx.builder.ins().icmp_imm_s(IntCC::Equal, read, 1);
                 if kind == ByteElement::U64 {
-                    let fixnum = ctx
-                        .builder
-                        .ins()
-                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, value, 0);
+                    let fixnum =
+                        ctx.builder
+                            .ins()
+                            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, value, 0);
                     ok = ctx.builder.ins().band(ok, fixnum);
                 }
 

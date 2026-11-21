@@ -1,3 +1,5 @@
+use crate::compiler::process_tables::{MODULE_PREFIXES, PHASE1_INSTANCES, TEMPLATE_PREFIXES};
+use crate::compiler::session::{MODULE_TEMPLATE_PREFIXES, REQUIRE_CONTEXTS};
 use crate::rvals::{Result, SteelVal};
 use crate::{
     compiler::{
@@ -199,12 +201,15 @@ pub(crate) fn fully_qualified_to_relative(
     Ok(path)
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub static STEEL_SEARCH_PATHS: Lazy<Option<Vec<PathBuf>>> = Lazy::new(|| {
-    std::env::var("STEEL_SEARCH_PATHS")
-        .ok()
-        .map(|x| std::env::split_paths(x.as_str()).collect::<Vec<_>>())
-});
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(not(target_family = "wasm"))]
+    pub static STEEL_SEARCH_PATHS: Lazy<Option<Vec<PathBuf>>> = Lazy::new(|| {
+        std::env::var("STEEL_SEARCH_PATHS")
+            .ok()
+            .map(|x| std::env::split_paths(x.as_str()).collect::<Vec<_>>())
+    });
+}
 
 pub fn steel_search_dirs() -> Vec<PathBuf> {
     #[cfg(not(target_family = "wasm"))]
@@ -214,59 +219,65 @@ pub fn steel_search_dirs() -> Vec<PathBuf> {
     return Vec::new();
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub static STEEL_HOME: Lazy<Option<String>> = Lazy::new(|| {
-    std::env::var("STEEL_HOME").ok().or_else(|| {
-        let home = env_home::env_home_dir().map(|x| x.join(".steel"));
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(not(target_family = "wasm"))]
+    pub static STEEL_HOME: Lazy<Option<String>> = Lazy::new(|| {
+        std::env::var("STEEL_HOME").ok().or_else(|| {
+            let home = env_home::env_home_dir().map(|x| x.join(".steel"));
 
-        if let Some(home) = home {
-            if home.exists() {
-                return Some(home.into_os_string().into_string().unwrap());
+            if let Some(home) = home {
+                if home.exists() {
+                    return Some(home.into_os_string().into_string().unwrap());
+                }
+
+                #[cfg(target_os = "windows")]
+                {
+                    if let Err(e) = std::fs::create_dir(&home) {
+                        eprintln!("Unable to create steel home directory {:?}: {}", home, e)
+                    }
+
+                    return Some(home.into_os_string().into_string().unwrap());
+                }
+            }
+
+            // No XDG directories on Hermit: STEEL_HOME, or ~/.steel if it exists
+            #[cfg(target_os = "hermit")]
+            return None;
+
+            #[cfg(not(any(target_os = "windows", target_os = "hermit")))]
+            {
+                let bd = xdg::BaseDirectories::new();
+                let home = bd.data_home;
+
+                home.map(|mut x: PathBuf| {
+                    x.push("steel");
+
+                    // Just go ahead and initialize the directory, even though
+                    // this is probably not the best place to do this. This almost
+                    // assuredly could be lifted out of this check since failing here
+                    // could cause some annoyance.
+                    if !x.exists() {
+                        if let Err(e) = std::fs::create_dir(&x) {
+                            eprintln!("Unable to create steel home directory {:?}: {}", x, e)
+                        }
+                    }
+
+                    x.into_os_string().into_string().unwrap()
+                })
             }
 
             #[cfg(target_os = "windows")]
-            {
-                if let Err(e) = std::fs::create_dir(&home) {
-                    eprintln!("Unable to create steel home directory {:?}: {}", home, e)
-                }
+            None
+        })
+    });
+}
 
-                return Some(home.into_os_string().into_string().unwrap());
-            }
-        }
-
-        // No XDG directories on Hermit: STEEL_HOME, or ~/.steel if it exists
-        #[cfg(target_os = "hermit")]
-        return None;
-
-        #[cfg(not(any(target_os = "windows", target_os = "hermit")))]
-        {
-            let bd = xdg::BaseDirectories::new();
-            let home = bd.data_home;
-
-            home.map(|mut x: PathBuf| {
-                x.push("steel");
-
-                // Just go ahead and initialize the directory, even though
-                // this is probably not the best place to do this. This almost
-                // assuredly could be lifted out of this check since failing here
-                // could cause some annoyance.
-                if !x.exists() {
-                    if let Err(e) = std::fs::create_dir(&x) {
-                        eprintln!("Unable to create steel home directory {:?}: {}", x, e)
-                    }
-                }
-
-                x.into_os_string().into_string().unwrap()
-            })
-        }
-
-        #[cfg(target_os = "windows")]
-        None
-    })
-});
-
-#[cfg(target_family = "wasm")]
-pub static STEEL_HOME: Lazy<Option<String>> = Lazy::new(|| None);
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(target_family = "wasm")]
+    pub static STEEL_HOME: Lazy<Option<String>> = Lazy::new(|| None);
+}
 
 pub fn steel_home() -> Option<String> {
     STEEL_HOME.clone()
@@ -495,7 +506,9 @@ impl ModuleManager {
             self.compiled_modules.deferred.remove(&path);
         }
         for (path, code) in changed {
-            self.compiled_modules.deferred.insert(path, DeferredCode(code));
+            self.compiled_modules
+                .deferred
+                .insert(path, DeferredCode(code));
         }
         self.late_require = late_require;
         self.template_imports = template_imports;
@@ -522,7 +535,9 @@ impl SavedModuleManager {
     }
 
     pub(crate) fn with_delta(mut self, delta: SavedModuleManagerDelta) -> SavedModuleManager {
-        delta.compiled_modules.apply_to_pairs(&mut self.compiled_modules);
+        delta
+            .compiled_modules
+            .apply_to_pairs(&mut self.compiled_modules);
         delta.deferred.apply_to_pairs(&mut self.deferred);
         SavedModuleManager {
             compiled_modules: self.compiled_modules,
@@ -1828,11 +1843,6 @@ impl RequireContext {
     }
 }
 
-thread_local! {
-    static REQUIRE_CONTEXTS: core::cell::RefCell<Vec<RequireContext>> =
-        const { core::cell::RefCell::new(Vec::new()) };
-}
-
 pub(crate) struct RequireContextGuard;
 
 impl RequireContextGuard {
@@ -2196,15 +2206,6 @@ fn template_path(spec: &ExprKind) -> Option<ScopeSetId> {
     }
 }
 
-pub(crate) static TEMPLATE_PREFIXES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-std::thread_local! {
-    // How many template prefixes each module being compiled has made
-    static MODULE_TEMPLATE_PREFIXES: core::cell::RefCell<FxHashMap<PathBuf, usize>> =
-        core::cell::RefCell::new(FxHashMap::default());
-}
-
 // The prefix for the names a template's require imports. A module's are numbered
 // within it and name it, so they're the same whichever process compiles it.
 fn template_prefix(module: &Path, main: bool) -> String {
@@ -2218,7 +2219,10 @@ fn template_prefix(module: &Path, main: bool) -> String {
         *n += 1;
         *n
     });
-    format!("#%template{n}@{}:", path_to_prefix_name(module.to_path_buf()))
+    format!(
+        "#%template{n}@{}:",
+        path_to_prefix_name(module.to_path_buf())
+    )
 }
 
 // A module compile starts its template prefixes over
@@ -2597,13 +2601,6 @@ fn push_prefix_id(base: &mut CompactString, name: &Path) {
     base.push_str(&prefix_number(prefix_path(name)).to_string());
     base.push_str(MANGLER_SEPARATOR);
 }
-
-// Module prefixes are numbered in the order modules first need one, per process.
-// (Not the interner's numbers, which depend on what a process interned first: a
-// boot image's modules keep the numbers they had, `restore_module_prefixes`.)
-static MODULE_PREFIXES: once_cell::sync::Lazy<
-    std::sync::Mutex<(FxHashMap<String, u32>, Vec<String>)>,
-> = once_cell::sync::Lazy::new(Default::default);
 
 /// The number in the prefix of the module with this prefix path
 pub(crate) fn prefix_number(path: &str) -> u32 {
@@ -3424,7 +3421,6 @@ impl DependencyGraph {
 }
 */
 
-
 // Where a require of the string `s` in the module `name` finds the module: a
 // builtin or registered module, else a file beside it, in STEEL_HOME, or in a
 // search directory
@@ -3445,80 +3441,80 @@ fn resolve_require_spec<'b>(
         }
     }
     let s = Spec(s);
-                // Try this?
-                if let Some(lib) = BUILT_INS.iter().cloned().find(|x| x.0 == s.resolve()) {
-                    return Ok((PathOrBuiltIn::BuiltIn(lib.0.into()), None));
-                }
+    // Try this?
+    if let Some(lib) = BUILT_INS.iter().cloned().find(|x| x.0 == s.resolve()) {
+        return Ok((PathOrBuiltIn::BuiltIn(lib.0.into()), None));
+    }
 
-                if custom_builtins.contains_key(s.resolve()) {
-                    return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
-                }
+    if custom_builtins.contains_key(s.resolve()) {
+        return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
+    }
 
-                if module_resolvers.iter().any(|x| x.exists(s.resolve())) {
-                    return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
-                }
+    if module_resolvers.iter().any(|x| x.exists(s.resolve())) {
+        return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
+    }
 
-                if cfg!(target_family = "wasm") {
-                    stop!(Generic => "requiring modules is not supported for wasm");
-                }
+    if cfg!(target_family = "wasm") {
+        stop!(Generic => "requiring modules is not supported for wasm");
+    }
 
-                let mut current = name.to_path_buf();
-                if current.is_file() {
-                    current.pop();
-                }
-                current.push(PathBuf::from(s.resolve()));
+    let mut current = name.to_path_buf();
+    if current.is_file() {
+        current.pop();
+    }
+    current.push(PathBuf::from(s.resolve()));
 
-                let mut found = Found::Beside;
+    let mut found = Found::Beside;
 
-                // // If the path exists on its own, we can continue
-                // // But theres the case where we're searching for a module on the STEEL_HOME
-                if !current.exists() {
-                    if let Some(home_dir) = home.as_ref() {
-                        let mut home = home_dir.clone();
-                        home.push(PathBuf::from(s.resolve()));
-                        current = home;
-                        found = Found::Home(home_dir);
+    // // If the path exists on its own, we can continue
+    // // But theres the case where we're searching for a module on the STEEL_HOME
+    if !current.exists() {
+        if let Some(home_dir) = home.as_ref() {
+            let mut home = home_dir.clone();
+            home.push(PathBuf::from(s.resolve()));
+            current = home;
+            found = Found::Home(home_dir);
 
-                        log::info!("Searching STEEL_HOME for {:?}", current);
+            log::info!("Searching STEEL_HOME for {:?}", current);
 
-                        if !current.exists() {
-                            for search_dir in search_dirs {
-                                let mut dir = search_dir.clone();
-                                dir.push(s.resolve());
+            if !current.exists() {
+                for search_dir in search_dirs {
+                    let mut dir = search_dir.clone();
+                    dir.push(s.resolve());
 
-                                if dir.exists() {
-                                    current = dir;
-                                    found = Found::Search(search_dir);
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        // TODO: Check if this module exists in STEEL_HOME first. If it does, we'll take that as our candidate
-                        // and then continue on to the final module resolution part.
-                        //
-                        // If it doesn't exist, we should iterate through the search directories and attempt to find
-                        // a matching path there.
-                        for dir in search_dirs {
-                            let mut dir = dir.clone();
-                            dir.push(s.resolve());
-
-                            if dir.exists() {
-                                current = dir;
-                                break;
-                            }
-                        }
-
-                        stop!(Generic => format!("Module not found: {:?} with STEEL_HOME: {:?}", current, home); span)
+                    if dir.exists() {
+                        current = dir;
+                        found = Found::Search(search_dir);
+                        break;
                     }
                 }
+            }
+        } else {
+            // TODO: Check if this module exists in STEEL_HOME first. If it does, we'll take that as our candidate
+            // and then continue on to the final module resolution part.
+            //
+            // If it doesn't exist, we should iterate through the search directories and attempt to find
+            // a matching path there.
+            for dir in search_dirs {
+                let mut dir = dir.clone();
+                dir.push(s.resolve());
 
-                // Get the absolute path and store that
-                // self.requires.push(current)
+                if dir.exists() {
+                    current = dir;
+                    break;
+                }
+            }
 
-                let current = try_canonicalize(current);
+            stop!(Generic => format!("Module not found: {:?} with STEEL_HOME: {:?}", current, home); span)
+        }
+    }
 
-                Ok((PathOrBuiltIn::Path(current), Some(found)))
+    // Get the absolute path and store that
+    // self.requires.push(current)
+
+    let current = try_canonicalize(current);
+
+    Ok((PathOrBuiltIn::Path(current), Some(found)))
 }
 
 #[derive(Clone)]
@@ -3606,47 +3602,50 @@ impl CompiledModuleCache {
     // effect too place and make sure to not include those in the cache.
     fn read_cached_module(&mut self, path: &PathBuf, sources: &mut Sources) -> Option<()> {
         // Load the module in the background from the cache
-        static BACKGROUND_DESERIALIZING: Lazy<(
-            Mutex<HashMap<PathBuf, Option<CompiledModule>>>,
-            Sender<PathBuf>,
-        )> = Lazy::new(|| {
-            let (sender, receiver) = crossbeam_channel::unbounded();
+        steel_parser::process_state! {
+            #[state(Cache, local)]
+            static BACKGROUND_DESERIALIZING: Lazy<(
+                Mutex<HashMap<PathBuf, Option<CompiledModule>>>,
+                Sender<PathBuf>,
+            )> = Lazy::new(|| {
+                let (sender, receiver) = crossbeam_channel::unbounded();
 
-            std::thread::spawn(move || {
-                for key in receiver {
-                    log::info!("Background thread received: {:?}", key);
-                    let guard = BACKGROUND_DESERIALIZING.0.lock();
-                    if !guard.contains_key(&key) {
-                        drop(guard);
-                        if let Ok(contents) = std::fs::read(&key) {
-                            let value: bincode::Result<CompiledModule> =
-                                bincode::deserialize(&contents);
-                            match value {
-                                Ok(mut value) => {
-                                    value.emitted = false;
-                                    value.cached_prefix =
-                                        path_to_prefix_name(value.name.to_path_buf()).into();
+                std::thread::spawn(move || {
+                    for key in receiver {
+                        log::info!("Background thread received: {:?}", key);
+                        let guard = BACKGROUND_DESERIALIZING.0.lock();
+                        if !guard.contains_key(&key) {
+                            drop(guard);
+                            if let Ok(contents) = std::fs::read(&key) {
+                                let value: bincode::Result<CompiledModule> =
+                                    bincode::deserialize(&contents);
+                                match value {
+                                    Ok(mut value) => {
+                                        value.emitted = false;
+                                        value.cached_prefix =
+                                            path_to_prefix_name(value.name.to_path_buf()).into();
 
-                                    log::info!(
-                                        "Successfully read cached module in background -> {:?}",
-                                        key
-                                    );
+                                        log::info!(
+                                            "Successfully read cached module in background -> {:?}",
+                                            key
+                                        );
 
-                                    BACKGROUND_DESERIALIZING.0.lock().insert(key, Some(value));
-                                }
-                                Err(e) => {
-                                    log::info!("Error: {:?}", e);
+                                        BACKGROUND_DESERIALIZING.0.lock().insert(key, Some(value));
+                                    }
+                                    Err(e) => {
+                                        log::info!("Error: {:?}", e);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                log::info!("Thread finished");
+                    log::info!("Thread finished");
+                });
+
+                (Mutex::new(HashMap::new()), sender)
             });
-
-            (Mutex::new(HashMap::new()), sender)
-        });
+        }
 
         fn drain_module(key: &PathBuf) -> Option<CompiledModule> {
             BACKGROUND_DESERIALIZING
@@ -4321,8 +4320,6 @@ fn provided_phase1_bindings(
         .map(|(local, name)| Phase1Import::for_syntax_binding(local, environment, name))
         .collect()
 }
-
-pub(crate) static PHASE1_INSTANCES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // The prelude and Steel's builtin modules have a single phase 1 instance, shared by all
 // transformer code
@@ -5479,7 +5476,10 @@ impl<'a> ModuleBuilder<'a> {
         });
         if !same {
             if debug {
-                eprintln!("module cache: what {} requires is somewhere else now", path.display());
+                eprintln!(
+                    "module cache: what {} requires is somewhere else now",
+                    path.display()
+                );
             }
             return Ok((Vec::new(), false));
         }
@@ -5501,7 +5501,11 @@ impl<'a> ModuleBuilder<'a> {
                             "module cache: not reading {}: {} {}",
                             path.display(),
                             required.display(),
-                            if found.is_some() { "can't be kept" } else { "wasn't loaded" }
+                            if found.is_some() {
+                                "can't be kept"
+                            } else {
+                                "wasn't loaded"
+                            }
                         );
                     }
                     return Ok((code, false));
@@ -5603,7 +5607,9 @@ impl<'a> ModuleBuilder<'a> {
                 path,
                 module_cache::Compiled {
                     key,
-                    source: module_cache::source_hash(source_text.as_deref().map(|s| &**s).unwrap_or("")),
+                    source: module_cache::source_hash(
+                        source_text.as_deref().map(|s| &**s).unwrap_or(""),
+                    ),
                     requires,
                     expander: crate::parser::expand_visitor::ThreadExpanderState::capture(
                         [module],
@@ -5886,7 +5892,12 @@ impl<'a> ModuleBuilder<'a> {
 
         let loaded_syntax_transformers =
             ast.iter().any(|x| crate::parser::kernel::is_phase1_form(x));
-        if loaded_syntax_transformers || self.kernel.as_ref().is_some_and(|k| k.has_procedural_macros(self.name.to_str().unwrap_or_default())) {
+        if loaded_syntax_transformers
+            || self
+                .kernel
+                .as_ref()
+                .is_some_and(|k| k.has_procedural_macros(self.name.to_str().unwrap_or_default()))
+        {
             self.compiled_modules.disk.refused.insert(self.name.clone());
         }
 
@@ -7496,22 +7507,35 @@ impl<'a> ModuleBuilder<'a> {
 }
 
 #[cfg(test)]
-pub(crate) fn thread_state_for_tests() -> Vec<(&'static str, String)> {
-    vec![("REQUIRE_CONTEXTS", REQUIRE_CONTEXTS.with(|x| x.borrow().len()).to_string())]
-}
-
-#[cfg(test)]
 impl ModuleManager {
     /// What `save` leaves out, and each compiled module's require templates
     pub(crate) fn unsaved_state(&self) -> Vec<(String, String)> {
         let mut out = vec![
-            ("file_metadata".to_string(), self.file_metadata.len().to_string()),
+            (
+                "file_metadata".to_string(),
+                self.file_metadata.len().to_string(),
+            ),
             // `visited` is left out: every compile clears it on entry
-            ("rollback_metadata".to_string(), self.rollback_metadata.len().to_string()),
-            ("rollback_deferred".to_string(), self.rollback_deferred.len().to_string()),
-            ("custom_builtins".to_string(), self.custom_builtins.len().to_string()),
-            ("module_resolvers".to_string(), self.module_resolvers.len().to_string()),
-            ("cache_dir".to_string(), self.compiled_modules.cache_dir.is_some().to_string()),
+            (
+                "rollback_metadata".to_string(),
+                self.rollback_metadata.len().to_string(),
+            ),
+            (
+                "rollback_deferred".to_string(),
+                self.rollback_deferred.len().to_string(),
+            ),
+            (
+                "custom_builtins".to_string(),
+                self.custom_builtins.len().to_string(),
+            ),
+            (
+                "module_resolvers".to_string(),
+                self.module_resolvers.len().to_string(),
+            ),
+            (
+                "cache_dir".to_string(),
+                self.compiled_modules.cache_dir.is_some().to_string(),
+            ),
         ];
         let mut modules: Vec<_> = self.compiled_modules.compiled_modules.iter().collect();
         modules.sort_by(|a, b| a.0.cmp(b.0));

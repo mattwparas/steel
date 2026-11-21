@@ -128,8 +128,11 @@ mod number_interner {
         key: AtomicU32,
     }
 
-    static NUMBER_INTERNER: LazyLock<NumberLiteralInterner> =
-        LazyLock::new(NumberLiteralInterner::default);
+    crate::process_state! {
+        #[state(ByValue)]
+        static NUMBER_INTERNER: LazyLock<NumberLiteralInterner> =
+            LazyLock::new(NumberLiteralInterner::default);
+    }
 
     pub fn add(n: NumberLiteral) -> u32 {
         if let Some(value) = NUMBER_INTERNER.keys.get(&n) {
@@ -160,10 +163,13 @@ mod number_interner {
         values: Vec<NumberLiteral>,
     }
 
-    static NUMBER_INTERNER: Mutex<NumberLiteralInterner> = Mutex::new(NumberLiteralInterner {
-        keys: HashMap::with_hasher(FxBuildHasher),
-        values: Vec::new(),
-    });
+    crate::process_state! {
+        #[state(ByValue)]
+        static NUMBER_INTERNER: Mutex<NumberLiteralInterner> = Mutex::new(NumberLiteralInterner {
+            keys: HashMap::with_hasher(FxBuildHasher),
+            values: Vec::new(),
+        });
+    }
 
     pub fn add(n: NumberLiteral) -> u32 {
         let mut interner = NUMBER_INTERNER.lock();

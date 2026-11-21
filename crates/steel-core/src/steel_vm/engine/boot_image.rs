@@ -101,8 +101,10 @@ fn save_constants(
     globals: &[SteelVal],
     untouched: &[(usize, Gc<ByteCodeLambda>)],
 ) -> Result<SavedValues> {
-    let untouched: FxHashMap<usize, &Gc<ByteCodeLambda>> =
-        untouched.iter().map(|(index, closure)| (*index, closure)).collect();
+    let untouched: FxHashMap<usize, &Gc<ByteCodeLambda>> = untouched
+        .iter()
+        .map(|(index, closure)| (*index, closure))
+        .collect();
     let map = &compiler.constant_map;
     let values = (0..map.len())
         .map(|index| match untouched.get(&index) {
@@ -135,8 +137,10 @@ impl ConstantsAfter {
         let from = (0..base.len().min(map.len()))
             .take_while(|&index| same(&base.get(index), &map.get(index)))
             .count();
-        let untouched: FxHashMap<usize, &Gc<ByteCodeLambda>> =
-            untouched.iter().map(|(index, closure)| (*index, closure)).collect();
+        let untouched: FxHashMap<usize, &Gc<ByteCodeLambda>> = untouched
+            .iter()
+            .map(|(index, closure)| (*index, closure))
+            .collect();
         let values = (from..map.len())
             .map(|index| match untouched.get(&index) {
                 Some(closure) => SteelVal::Closure((*closure).clone()),
@@ -198,7 +202,12 @@ impl PlainGlobals {
     }
 
     fn values(&self, engine: &mut Engine) -> Result<Vec<(usize, SteelVal)>> {
-        Ok(self.slots.iter().copied().zip(self.values.restore(engine)?).collect())
+        Ok(self
+            .slots
+            .iter()
+            .copied()
+            .zip(self.values.restore(engine)?)
+            .collect())
     }
 
     fn restore(&self, engine: &mut Engine) -> Result<()> {
@@ -287,17 +296,22 @@ struct SavedEngine {
 /// What making the image changed outside any engine: counters names and ids
 /// come from, which a process reading the image continues past, and tables the
 /// compiler reads. A process reading it has to give modules the same scopes.
+/// `save` and `restore` name every field of `ProcessTables`, so a new one has
+/// to be saved here or say where it is.
 #[derive(Serialize, Deserialize)]
 struct SavedProcess {
-    scope_counter: u32,
-    module_scopes: Vec<(String, steel_parser::scopes::Scope)>,
-    source_ids: u32,
-    syntax_object_ids: usize,
+    parser: steel_parser::process_tables::ParserImage,
     function_ids: usize,
-    // `analysis`'s binder names, `set!` values and hoisted cars, template
-    // prefixes, phase 1 instances, local macro names
-    name_counters: [usize; 6],
-    struct_info: Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    template_prefixes: usize,
+    phase1_instances: usize,
+    set_box_values: usize,
+    car_hoists: usize,
+    freshened: usize,
+    local_macro_names: usize,
+    struct_info: Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
     procedural: Vec<InternedString>,
     prelude_macros: Vec<(bool, FxHashMap<InternedString, SteelMacro>)>,
     prelude_aliases: bool,
@@ -305,41 +319,52 @@ struct SavedProcess {
     module_prefixes: Vec<String>,
 }
 
-fn name_counters() -> [&'static core::sync::atomic::AtomicUsize; 6] {
-    use crate::compiler::passes::analysis;
-    [
-        &analysis::FRESHEN_COUNTER,
-        &analysis::SET_BOX_VALUE_COUNTER,
-        &analysis::CAR_HOIST_COUNTER,
-        &crate::compiler::modules::TEMPLATE_PREFIXES,
-        &crate::compiler::modules::PHASE1_INSTANCES,
-        &crate::parser::expand_visitor::LOCAL_MACRO_NAMES,
-    ]
-}
-
 impl SavedProcess {
     fn save() -> Self {
         use core::sync::atomic::Ordering::Relaxed;
+        let crate::compiler::process_tables::ProcessTables {
+            function_ids,
+            template_prefixes,
+            phase1_instances,
+            set_box_values,
+            car_hoists,
+            freshened,
+            local_macro_names,
+            module_prefixes: _,
+            struct_info: _,
+            registered_procedural: _,
+            prelude_aliases: _,
+            // In the image's sources
+            source_paths: _,
+            prelude_macros: _,
+            prelude_macros_sandbox: _,
+        } = &crate::compiler::process_tables::TABLES;
+
         // Copied before the counters are read: copying syntax gives it new ids
         let (struct_info, procedural) = crate::parser::expand_visitor::recorded_globally();
         let prelude_macros = [false, true]
             .into_iter()
             .filter_map(|sandbox| Some((sandbox, (*prelude_macros_for(sandbox)?).clone())))
             .collect();
+        let parser = steel_parser::process_tables::save();
         crate::compiler::module_cache::note_image_counters(
-            steel_parser::scopes::scope_counter(),
-            steel_parser::parser::SYNTAX_OBJECT_ID.load(Relaxed) as u32,
-            steel_parser::parser::source_id_counter(),
+            parser.scope_counter,
+            parser.syntax_object_ids as u32,
+            parser.source_ids,
         );
         SavedProcess {
-            scope_counter: steel_parser::scopes::scope_counter(),
-            module_scopes: steel_parser::scopes::module_scopes(),
-            source_ids: steel_parser::parser::source_id_counter(),
-            syntax_object_ids: steel_parser::parser::SYNTAX_OBJECT_ID.load(Relaxed),
-            function_ids: crate::compiler::code_gen::FUNCTION_ID.load(Relaxed),
-            name_counters: name_counters().map(|counter| counter.load(Relaxed)),
+            parser,
+            function_ids: function_ids.load(Relaxed),
+            template_prefixes: template_prefixes.load(Relaxed),
+            phase1_instances: phase1_instances.load(Relaxed),
+            set_box_values: set_box_values.load(Relaxed),
+            car_hoists: car_hoists.load(Relaxed),
+            freshened: freshened.load(Relaxed),
+            local_macro_names: local_macro_names.load(Relaxed),
+            // `struct_info`, `registered_procedural`
             struct_info,
             procedural,
+            // `prelude_macros`, `prelude_macros_sandbox`
             prelude_macros,
             prelude_aliases: crate::parser::expand_visitor::prelude_aliases(),
             module_prefixes: crate::compiler::modules::module_prefixes(),
@@ -349,28 +374,54 @@ impl SavedProcess {
     // Before anything else is read from the image
     fn restore(self) -> Result<()> {
         use core::sync::atomic::Ordering::Relaxed;
-        if !steel_parser::scopes::restore_module_scopes(&self.module_scopes) {
+        let crate::compiler::process_tables::ProcessTables {
+            function_ids,
+            template_prefixes,
+            phase1_instances,
+            set_box_values,
+            car_hoists,
+            freshened,
+            local_macro_names,
+            module_prefixes: _,
+            struct_info: _,
+            registered_procedural: _,
+            prelude_aliases: _,
+            // Registered as the image's sources are read
+            source_paths: _,
+            prelude_macros: _,
+            prelude_macros_sandbox: _,
+        } = &crate::compiler::process_tables::TABLES;
+
+        if !steel_parser::process_tables::restore(&self.parser) {
             stop!(Generic => "a module has another scope here than in the boot image");
         }
+        // `module_prefixes`
         if !crate::compiler::modules::restore_module_prefixes(&self.module_prefixes) {
             stop!(Generic => "a module has another prefix number here than in the boot image");
         }
-        steel_parser::scopes::raise_scope_counter(self.scope_counter);
-        steel_parser::parser::raise_source_id_counter(self.source_ids);
-        steel_parser::parser::SYNTAX_OBJECT_ID.fetch_max(self.syntax_object_ids, Relaxed);
-        crate::compiler::code_gen::FUNCTION_ID.fetch_max(self.function_ids, Relaxed);
-        for (counter, saved) in name_counters().into_iter().zip(self.name_counters) {
+        // Later ones number past the image's
+        for (counter, saved) in [
+            (function_ids, self.function_ids),
+            (template_prefixes, self.template_prefixes),
+            (phase1_instances, self.phase1_instances),
+            (set_box_values, self.set_box_values),
+            (car_hoists, self.car_hoists),
+            (freshened, self.freshened),
+            (local_macro_names, self.local_macro_names),
+        ] {
             counter.fetch_max(saved, Relaxed);
         }
+        // `struct_info`, `registered_procedural`
         crate::parser::expand_visitor::restore_recorded_globally(self.struct_info, self.procedural);
+        // `prelude_macros`, `prelude_macros_sandbox`
         for (sandbox, macros) in self.prelude_macros {
             set_default_prelude_macros(macros, sandbox);
         }
         crate::parser::expand_visitor::restore_prelude_aliases(self.prelude_aliases);
         crate::compiler::module_cache::note_image_counters(
-            self.scope_counter,
-            self.syntax_object_ids as u32,
-            self.source_ids,
+            self.parser.scope_counter,
+            self.parser.syntax_object_ids as u32,
+            self.parser.source_ids,
         );
         Ok(())
     }
@@ -438,7 +489,13 @@ impl SavedBootImage {
         let saved = SavedBootImage {
             main: SavedEngine {
                 sandbox,
-                builtins: image.builtins.virtual_machine.compiler.read().symbol_map.clone(),
+                builtins: image
+                    .builtins
+                    .virtual_machine
+                    .compiler
+                    .read()
+                    .symbol_map
+                    .clone(),
                 programs: image
                     .programs
                     .iter()
@@ -554,7 +611,10 @@ impl SavedBootImage {
 // number (`steel_parser::tables`)
 fn to_tabled_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let error = |e: bincode::Error| {
-        crate::SteelErr::new(crate::rerrs::ErrorKind::Generic, format!("saving a boot image: {e}"))
+        crate::SteelErr::new(
+            crate::rerrs::ErrorKind::Generic,
+            format!("saving a boot image: {e}"),
+        )
     };
     let (body, tables) = steel_parser::tables::writing_tables(|| bincode::serialize(value));
     let body = body.map_err(error)?;
@@ -568,10 +628,17 @@ fn to_tabled_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 
 fn from_tabled_bytes<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let error = |e: bincode::Error| {
-        crate::SteelErr::new(crate::rerrs::ErrorKind::Generic, format!("reading a boot image: {e}"))
+        crate::SteelErr::new(
+            crate::rerrs::ErrorKind::Generic,
+            format!("reading a boot image: {e}"),
+        )
     };
-    let malformed =
-        || crate::SteelErr::new(crate::rerrs::ErrorKind::Generic, "a malformed boot image".into());
+    let malformed = || {
+        crate::SteelErr::new(
+            crate::rerrs::ErrorKind::Generic,
+            "a malformed boot image".into(),
+        )
+    };
     let (length, rest) = bytes.split_at_checked(8).ok_or_else(malformed)?;
     let length = u64::from_le_bytes(length.try_into().map_err(|_| malformed())?) as usize;
     let (tables, body) = rest.split_at_checked(length).ok_or_else(malformed)?;
@@ -652,7 +719,9 @@ impl SavedDerivedImage {
                 &base_compiler.constant_map,
             )?,
             kernel: kernel.save(),
-            kernel_compiler: kernel_compiler.save().delta_from(&base_kernel_compiler.save()),
+            kernel_compiler: kernel_compiler
+                .save()
+                .delta_from(&base_kernel_compiler.save()),
             kernel_constants: ConstantsAfter::save(
                 &kernel_compiler,
                 kernel.engine.virtual_machine.global_env.roots(),
@@ -730,7 +799,12 @@ impl SavedDerivedImage {
         let mut scratch = base.builtins.deep_clone();
         let constants = constants.restore(&base_compiler.constant_map, &mut scratch)?;
         let kernel_constants = kernel_constants.restore(
-            &base_kernel.engine.virtual_machine.compiler.read().constant_map,
+            &base_kernel
+                .engine
+                .virtual_machine
+                .compiler
+                .read()
+                .constant_map,
             &mut scratch,
         )?;
         drop(base_compiler);
@@ -808,9 +882,9 @@ impl DerivedDelta {
                 kernel_compiler.sources.register_paths_globally();
             }
             let scratch = engine.clone();
-            if let Err(e) =
-                replay_steps(engine, &self.kernel_steps, &|name| scratch.extract_value(name))
-            {
+            if let Err(e) = replay_steps(engine, &self.kernel_steps, &|name| {
+                scratch.extract_value(name)
+            }) {
                 failed = Some(e);
             }
         });
@@ -818,7 +892,10 @@ impl DerivedDelta {
             return Err(e);
         }
         for (slot, value) in &self.kernel_plain_globals {
-            kernel.engine.virtual_machine.insert_binding(*slot, value.clone());
+            kernel
+                .engine
+                .virtual_machine
+                .insert_binding(*slot, value.clone());
         }
         for slot in &self.kernel_undefined {
             kernel
@@ -873,7 +950,10 @@ pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
         (None, _) => Some(
             std::env::var_os("XDG_CACHE_HOME")
                 .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))?
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| std::path::PathBuf::from(home).join(".cache"))
+                })?
                 .join("steel"),
         ),
     }
@@ -965,14 +1045,23 @@ impl BootImageCache {
 
     /// An image made from `base`, if it is there, matches and loads
     pub(crate) fn load_derived(&self, base: &BootImage) -> Option<BootImage> {
-        SavedDerivedImage::from_bytes(&self.read()?.0).ok()?.load(base).ok()
+        SavedDerivedImage::from_bytes(&self.read()?.0)
+            .ok()?
+            .load(base)
+            .ok()
     }
 
     /// Keeps a built image. A failure to write leaves the cache as it was
     /// Keeps a built image, and gives the checksum it's kept under
-    pub(crate) fn store(&self, image: &BootImage, sandbox: bool, kernel_sandbox: bool) -> Option<u64> {
-        let bytes =
-            SavedBootImage::save(image, sandbox, kernel_sandbox).and_then(|saved| saved.to_bytes()).ok()?;
+    pub(crate) fn store(
+        &self,
+        image: &BootImage,
+        sandbox: bool,
+        kernel_sandbox: bool,
+    ) -> Option<u64> {
+        let bytes = SavedBootImage::save(image, sandbox, kernel_sandbox)
+            .and_then(|saved| saved.to_bytes())
+            .ok()?;
         self.write(&bytes);
         Some(checksum(&bytes))
     }
@@ -993,7 +1082,11 @@ impl BootImageCache {
         }
 
         // Written whole, then renamed, so a reader never sees part of one
-        let temporary = dir.join(format!(".boot-{:016x}.{}.tmp", self.key, std::process::id()));
+        let temporary = dir.join(format!(
+            ".boot-{:016x}.{}.tmp",
+            self.key,
+            std::process::id()
+        ));
         let mut contents = Vec::with_capacity(MAGIC.len() + 16 + bytes.len());
         contents.extend_from_slice(MAGIC);
         contents.extend_from_slice(&self.key.to_le_bytes());
@@ -1036,7 +1129,11 @@ fn builtins_engine(sandbox: bool, layout: &SymbolMap) -> Engine {
     let values: Vec<SteelVal> = layout
         .values()
         .iter()
-        .map(|name| fresh.extract_value(name.resolve()).unwrap_or(SteelVal::Void))
+        .map(|name| {
+            fresh
+                .extract_value(name.resolve())
+                .unwrap_or(SteelVal::Void)
+        })
         .collect();
 
     fresh.virtual_machine.compiler.write().symbol_map = layout.clone();
@@ -1133,9 +1230,12 @@ mod tests {
         let values: Vec<SteelVal> = values.iter().cloned().collect();
 
         let compiler = engine.virtual_machine.compiler.read().clone();
-        let saved =
-            SavedValues::save(values.clone(), &compiler, engine.virtual_machine.global_env.roots())
-                .unwrap();
+        let saved = SavedValues::save(
+            values.clone(),
+            &compiler,
+            engine.virtual_machine.global_env.roots(),
+        )
+        .unwrap();
         let bytes = bincode::serialize(&saved).unwrap();
         let saved: SavedValues = bincode::deserialize(&bytes).unwrap();
         let restored = saved.restore(&mut engine).unwrap();
@@ -1146,8 +1246,11 @@ mod tests {
                     assert_eq!(a.id, b.id);
                     assert_eq!(a.captures().len(), b.captures().len());
                     let code = |l: &ByteCodeLambda| {
-                        let mut body: Vec<_> =
-                            l.body_exp().iter().map(|i| (i.op_code, i.payload_size)).collect();
+                        let mut body: Vec<_> = l
+                            .body_exp()
+                            .iter()
+                            .map(|i| (i.op_code, i.payload_size))
+                            .collect();
                         if let (Some(header), Some(first)) = (l.header, body.first_mut()) {
                             first.0 = header;
                         }
@@ -1169,7 +1272,12 @@ mod tests {
 
         // Mutable values aren't saved
         let boxed = last(&mut engine, "(box 1)");
-        assert!(SavedValues::save(vec![boxed], &compiler, engine.virtual_machine.global_env.roots()).is_err());
+        assert!(SavedValues::save(
+            vec![boxed],
+            &compiler,
+            engine.virtual_machine.global_env.roots()
+        )
+        .is_err());
     }
 
     // A program that doesn't ask keeps no boot images (this crate's tests don't)
@@ -1184,7 +1292,8 @@ mod tests {
     #[test]
     fn the_cache_keeps_images_and_refuses_changed_ones() {
         let kernel_sandbox = Kernel::default_sandbox();
-        let dir = std::env::temp_dir().join(format!("steel-boot-cache-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("steel-boot-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("boot-0000000000000001.img");
         let cache = BootImageCache::at(path.clone(), 1);
@@ -1193,7 +1302,10 @@ mod tests {
         cache.store(&image, false, kernel_sandbox);
         let loaded = cache.load().expect("a stored image loads");
         let mut engine = Engine::from_boot_image(&loaded);
-        assert_eq!(last(&mut engine, "(apply + (map add1 (list 1 2)))"), SteelVal::IntV(5));
+        assert_eq!(
+            last(&mut engine, "(apply + (map add1 (list 1 2)))"),
+            SteelVal::IntV(5)
+        );
 
         // Another key is another image
         assert!(BootImageCache::at(path.clone(), 2).load().is_none());
@@ -1240,7 +1352,10 @@ mod tests {
                 ("(+ 1 2)", "3"),
                 ("(map add1 (list 1 2 3))", "(2 3 4)"),
                 ("(match (list 1 2 3) [(list a b c) (+ a b c)])", "6"),
-                ("(define/contract (f x) (->/c int? int?) (+ x 1)) (f 41)", "42"),
+                (
+                    "(define/contract (f x) (->/c int? int?) (+ x 1)) (f 41)",
+                    "42",
+                ),
                 (
                     "(define-syntax (twice stx) (syntax-case stx () [(_ e) #'(begin e e)]))
                      (define n 0) (twice (set! n (+ n 1))) n",
@@ -1256,7 +1371,11 @@ mod tests {
             ];
             for (program, expected) in checks {
                 let value = last(&mut engine, program);
-                assert_eq!(format!("{value:?}").trim_start_matches("'"), *expected, "{program}");
+                assert_eq!(
+                    format!("{value:?}").trim_start_matches("'"),
+                    *expected,
+                    "{program}"
+                );
             }
         }
     }
@@ -1268,22 +1387,37 @@ mod tests {
         let kernel_sandbox = Kernel::default_sandbox();
         let base = Engine::build_boot_image(false, kernel_sandbox);
         let derived = Engine::derive_pass_image(&base).unwrap();
-        let bytes = SavedDerivedImage::save(&derived, &base).unwrap().to_bytes().unwrap();
+        let bytes = SavedDerivedImage::save(&derived, &base)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
         eprintln!("pass engine image: {} bytes", bytes.len());
-        let loaded = SavedDerivedImage::from_bytes(&bytes).unwrap().load(&base).unwrap();
+        let loaded = SavedDerivedImage::from_bytes(&bytes)
+            .unwrap()
+            .load(&base)
+            .unwrap();
 
         // Only over the image it was made from: another process's may lay its
         // kernel out otherwise
         let mut other = Engine::build_boot_image(false, kernel_sandbox);
         other.stored_as = Some(1);
-        assert!(SavedDerivedImage::from_bytes(&bytes).unwrap().load(&other).is_err());
+        assert!(SavedDerivedImage::from_bytes(&bytes)
+            .unwrap()
+            .load(&other)
+            .is_err());
 
         for image in [&derived, &loaded] {
             let (mut a, results) = Engine::replay_boot_image(image);
             let passes_at = results.last().cloned().expect("the program's value");
-            for (point, name) in [("anonymous-lets", "anonymous-lets"), ("lower-rest", "lower-rest")] {
+            for (point, name) in [
+                ("anonymous-lets", "anonymous-lets"),
+                ("lower-rest", "lower-rest"),
+            ] {
                 let found = a
-                    .call_function_with_args(passes_at.clone(), vec![SteelVal::SymbolV(point.into())])
+                    .call_function_with_args(
+                        passes_at.clone(),
+                        vec![SteelVal::SymbolV(point.into())],
+                    )
                     .unwrap();
                 assert!(format!("{found}").contains(name), "{point}: {found}");
             }
@@ -1291,7 +1425,9 @@ mod tests {
 
             let (mut b, _) = Engine::replay_boot_image(image);
             last(&mut a, "(define only-in-a 1)");
-            assert!(b.compile_and_run_raw_program("only-in-a".to_string()).is_err());
+            assert!(b
+                .compile_and_run_raw_program("only-in-a".to_string())
+                .is_err());
         }
     }
 
@@ -1334,7 +1470,10 @@ mod tests {
 
         // Modules the programs require
         const MODULES: &[(&str, &str)] = &[
-            ("boot-check/helper", "(provide helper) (define (helper x) (* x 10))"),
+            (
+                "boot-check/helper",
+                "(provide helper) (define (helper x) (* x 10))",
+            ),
             (
                 "boot-check/macros",
                 "(provide import-helper import-prefixed)
@@ -1366,8 +1505,7 @@ mod tests {
         }
 
         fn json(out: &mut String, section: &str, value: &impl Serialize) {
-            let value = serde_json::to_value(value)
-                .unwrap_or_else(|e| panic!("{section}: {e}"));
+            let value = serde_json::to_value(value).unwrap_or_else(|e| panic!("{section}: {e}"));
             out.push_str(&format!(
                 "== {section}\n{}\n",
                 serde_json::to_string_pretty(&canonical(value)).unwrap()
@@ -1385,7 +1523,12 @@ mod tests {
         fn describe(value: &SteelVal) -> String {
             match value {
                 SteelVal::Closure(c) => {
-                    format!("closure {} arity {}: {}", c.id, c.arity(), code(&c.body_exp()))
+                    format!(
+                        "closure {} arity {}: {}",
+                        c.id,
+                        c.arity(),
+                        code(&c.body_exp())
+                    )
                 }
                 SteelVal::IntV(_)
                 | SteelVal::NumV(_)
@@ -1408,7 +1551,13 @@ mod tests {
 
         fn globals(out: &mut String, section: &str, engine: &Engine) {
             out.push_str(&format!("== {section}\n"));
-            let names = engine.virtual_machine.compiler.read().symbol_map.values().clone();
+            let names = engine
+                .virtual_machine
+                .compiler
+                .read()
+                .symbol_map
+                .values()
+                .clone();
             let roots = engine.virtual_machine.global_env.roots();
             for (slot, name) in names.iter().enumerate() {
                 // A struct type's key is its index in the process's table of
@@ -1432,7 +1581,10 @@ mod tests {
             json(out, &format!("{section} compiler"), &compiler.save());
             out.push_str(&format!("== {section} constants\n"));
             for index in 0..compiler.constant_map.len() {
-                out.push_str(&format!("{index}: {}\n", describe(&compiler.constant_map.get(index))));
+                out.push_str(&format!(
+                    "{index}: {}\n",
+                    describe(&compiler.constant_map.get(index))
+                ));
             }
             if let Some(kernel) = compiler.kernel.as_ref() {
                 json(out, &format!("{section} kernel"), &kernel.save());
@@ -1461,13 +1613,23 @@ mod tests {
             let mut start = 0;
             let mut i = 0;
             while i < bytes.len() {
-                let Some(marker) = MARKERS.iter().find(|m| bytes[i..].starts_with(m.as_bytes()))
+                let Some(marker) = MARKERS
+                    .iter()
+                    .find(|m| bytes[i..].starts_with(m.as_bytes()))
                 else {
                     i += 1;
                     continue;
                 };
-                let end = i + marker.len();
-                let digits = bytes[end..].iter().take_while(|b| b.is_ascii_digit()).count();
+                let marker_end = i + marker.len();
+                let end = marker_end
+                    + bytes[marker_end..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_whitespace())
+                        .count();
+                let digits = bytes[end..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
                 out.push_str(&text[start..end]);
                 if digits > 0 {
                     out.push('N');
@@ -1499,17 +1661,19 @@ mod tests {
                 .filter_map(|path| path.to_str())
                 .map(InternedString::from)
                 .collect();
-            json(&mut out, "expander", &ThreadExpanderState::capture(modules, &Default::default()));
+            json(
+                &mut out,
+                "expander",
+                &ThreadExpanderState::capture(modules, &Default::default()),
+            );
             out.push_str("== thread state\n");
-            for (key, value) in crate::parser::expand_visitor::thread_state_for_tests()
-                .into_iter()
-                .chain(crate::parser::spec_requests::thread_state_for_tests())
-                .chain(crate::compiler::passes::pass_queries::thread_state_for_tests())
-                .chain(crate::compiler::modules::thread_state_for_tests())
-                .chain(crate::parser::kernel::thread_state_for_tests())
-            {
+            for (key, _, value) in crate::compiler::session::describe() {
                 out.push_str(&format!("{key}: {value}\n"));
             }
+            out.push_str(&format!(
+                "PRELUDE_ALIASES: {}\n",
+                crate::parser::expand_visitor::prelude_aliases()
+            ));
             globals(&mut out, "engine globals", &engine);
             compiler(&mut out, "engine", &engine);
 
@@ -1547,7 +1711,11 @@ mod tests {
             for (key, value) in engine.virtual_machine.compiler.read().unsaved_state() {
                 out.push_str(&format!("{key}: {value}\n"));
             }
-            json(&mut out, "process after the programs", &SavedProcess::save());
+            json(
+                &mut out,
+                "process after the programs",
+                &SavedProcess::save(),
+            );
             out
         }
     }
@@ -1559,10 +1727,12 @@ mod tests {
     // reads them.
     #[test]
     fn a_loaded_boot_image_is_the_built_one() {
-        const TEST: &str = "steel_vm::engine::boot_image::tests::a_loaded_boot_image_is_the_built_one";
+        const TEST: &str =
+            "steel_vm::engine::boot_image::tests::a_loaded_boot_image_is_the_built_one";
         if let Some(out) = std::env::var_os("BOOT_CHECK_OUT") {
             let text = fingerprint::take();
-            let read = crate::steel_vm::engine::IMAGES_READ.load(core::sync::atomic::Ordering::Relaxed);
+            let read =
+                crate::steel_vm::engine::IMAGES_READ.load(core::sync::atomic::Ordering::Relaxed);
             std::fs::write(&out, format!("read {read}\n{text}")).unwrap();
             return;
         }
@@ -1586,14 +1756,20 @@ mod tests {
             assert!(status.success(), "the {role} process failed");
             let text = std::fs::read_to_string(&out).unwrap();
             let (read, rest) = text.split_once('\n').unwrap();
-            (read.trim_start_matches("read ").parse().unwrap(), rest.to_string())
+            (
+                read.trim_start_matches("read ").parse().unwrap(),
+                rest.to_string(),
+            )
         };
 
         let (built_read, built) = run("built");
         // The image files, not the other caches kept beside them
         let images = std::fs::read_dir(dir.join("cache"))
             .unwrap()
-            .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "img")))
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "img"))
+            })
             .count();
         let (loaded_read, loaded) = run("loaded");
         assert_eq!(built_read, 0, "the first process builds the images");

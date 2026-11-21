@@ -4,19 +4,19 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
 use crate::interner::Lazy;
 
 // The maps here are private, so the same map type works with and without std
-type FxHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
+pub(crate) type FxHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
 
 #[cfg(feature = "std")]
-type Mutex<T> = std::sync::Mutex<T>;
+pub(crate) type Mutex<T> = std::sync::Mutex<T>;
 #[cfg(not(feature = "std"))]
-type Mutex<T> = spin::Mutex<T>;
+pub(crate) type Mutex<T> = spin::Mutex<T>;
 
 #[cfg(feature = "std")]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -49,22 +49,14 @@ impl<'de> Deserialize<'de> for Scope {
     }
 }
 
-static SCOPE_COUNTER: AtomicU32 = AtomicU32::new(1);
+// What the runtime acts on in this file (see `process_state`)
+pub static PROCESS_STATE: &[&crate::process_state::Entry] = &[&MEMO::STATE, &SERIAL::STATE];
 
-// Maps module names to scopes and back
-#[allow(clippy::type_complexity)]
-static MODULES: Lazy<Mutex<(FxHashMap<String, Scope>, FxHashMap<Scope, String>)>> =
-    Lazy::new(Default::default);
+use crate::process_tables::{MODULES, SCOPE_COUNTER};
 
 /// The number the next scope gets
 pub fn scope_counter() -> u32 {
     SCOPE_COUNTER.load(Ordering::Relaxed)
-}
-
-/// Makes later scopes number at least `n`, so they differ from scopes saved
-/// elsewhere (a boot image)
-pub fn raise_scope_counter(n: u32) {
-    SCOPE_COUNTER.fetch_max(n, Ordering::Relaxed);
 }
 
 /// Every module's scope
@@ -261,12 +253,18 @@ impl core::fmt::Debug for ScopeSetId {
     }
 }
 
-#[cfg(target_has_atomic = "64")]
-static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+crate::process_state! {
+    #[state(Cache)]
+    #[cfg(target_has_atomic = "64")]
+    static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+}
 
 // Targets without 64-bit atomics count with a pointer-sized counter, widened to a serial
-#[cfg(not(target_has_atomic = "64"))]
-static SERIAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+crate::process_state! {
+    #[state(Cache)]
+    #[cfg(not(target_has_atomic = "64"))]
+    static SERIAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+}
 
 fn next_serial() -> u64 {
     SERIAL.fetch_add(1, Ordering::Relaxed) as u64
@@ -336,7 +334,10 @@ impl Interner {
     }
 }
 
-static INTERNER: Lazy<Mutex<Interner>> = Lazy::new(Default::default);
+crate::process_state! {
+    #[state(ByValue)]
+    static INTERNER: Lazy<Mutex<Interner>> = Lazy::new(Default::default);
+}
 
 fn intern(scopes: &[Scope]) -> ScopeSetId {
     if scopes.is_empty() {
@@ -363,15 +364,21 @@ impl Held {
     }
 }
 
-#[cfg(feature = "std")]
-std::thread_local! {
-    // This thread's memoised set operations, keyed by the operands' serials
-    static MEMO: core::cell::RefCell<Memo> = core::cell::RefCell::new(Memo::default());
+crate::process_state! {
+    #[state(Cache)]
+    #[cfg(feature = "std")]
+    thread_local! {
+        // This thread's memoised set operations, keyed by the operands' serials
+        static MEMO: core::cell::RefCell<Memo> = core::cell::RefCell::new(Memo::default());
+    }
 }
 
 // Without std there are no thread locals, so the memoised operations are shared
-#[cfg(not(feature = "std"))]
-static MEMO: Lazy<Mutex<Memo>> = Lazy::new(Default::default);
+crate::process_state! {
+    #[state(Cache)]
+    #[cfg(not(feature = "std"))]
+    static MEMO: Lazy<Mutex<Memo>> = Lazy::new(Default::default);
+}
 
 // Runs `f` on the memoised operations. `f` must not use them again
 #[cfg(feature = "std")]

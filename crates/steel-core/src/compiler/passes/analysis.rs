@@ -1,3 +1,5 @@
+use crate::compiler::process_tables::{CAR_HOIST_COUNTER, FRESHEN_COUNTER, SET_BOX_VALUE_COUNTER};
+use crate::compiler::session::GENERATED_NAME_SUFFIX;
 use compact_str::CompactString;
 use core::ops::ControlFlow;
 use std::{
@@ -2656,13 +2658,6 @@ struct FreshenBinders {
 }
 
 // Names the boxing pass gives the value a `set!` stores
-pub(crate) static SET_BOX_VALUE_COUNTER: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-// Names `HoistCarBeforeCdr` binds
-pub(crate) static CAR_HOIST_COUNTER: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-pub(crate) static FRESHEN_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl FreshenBinders {
     fn run(l: &mut LambdaFunction) {
@@ -4044,9 +4039,12 @@ pub(crate) fn is_a_builtin_module_get(def: &Define) -> bool {
     if let ExprKind::List(l) = &def.body {
         if let Some(func) = l.first_ident() {
             if *func == *UNREADABLE_MODULE_GET || *func == *STANDARD_MODULE_GET {
-                thread_local! {
-                    static BUILTIN: core::cell::RefCell<HashMap<InternedString, bool>> =
-                        core::cell::RefCell::new(HashMap::default());
+                steel_parser::process_state! {
+                    #[state(Cache, local)]
+                    thread_local! {
+                        static BUILTIN: core::cell::RefCell<HashMap<InternedString, bool>> =
+                            core::cell::RefCell::new(HashMap::default());
+                    }
                 }
                 return l.second_ident().is_some_and(|module| {
                     BUILTIN.with(|x| {
@@ -5571,7 +5569,12 @@ impl<'a> LiftClosuresToGlobalScope<'a> {
 
                                                 if original_func_name == *name {
                                                     let name = generated_name(
-                                                        |name, id| format!("##{}-closure-lifting-{}", name, id),
+                                                        |name, id| {
+                                                            format!(
+                                                                "##{}-closure-lifting-{}",
+                                                                name, id
+                                                            )
+                                                        },
                                                         name.resolve(),
                                                         id,
                                                     );
@@ -5738,13 +5741,6 @@ impl<'a> LiftPureFunctionsToGlobalScope<'a> {
     }
 }
 
-std::thread_local! {
-    // While a module is lowered on its own: its prefix, which the names of the
-    // globals the passes make for it end with, and how many it has made
-    static GENERATED_NAME_SUFFIX: core::cell::RefCell<(String, usize)> =
-        const { core::cell::RefCell::new((String::new(), 0)) };
-}
-
 /// Runs `f` with the globals the passes make named for the module with this
 /// prefix, and numbered within it: a module's names are then the same whichever
 /// process compiles it, so code inlined from it elsewhere keeps finding them
@@ -5758,7 +5754,11 @@ pub(crate) fn with_generated_name_suffix<T>(prefix: Option<String>, f: impl FnOn
 
 // A global's name: `make(name, id)` outside a module; in one, the name without
 // the renamer's marks and a number within the module, then the module
-fn generated_name(make: impl Fn(&str, String) -> String, name: &str, id: impl core::fmt::Display) -> String {
+fn generated_name(
+    make: impl Fn(&str, String) -> String,
+    name: &str,
+    id: impl core::fmt::Display,
+) -> String {
     GENERATED_NAME_SUFFIX.with(|s| {
         let mut s = s.borrow_mut();
         if s.0.is_empty() {
@@ -8887,8 +8887,9 @@ impl<'a> SemanticAnalysis<'a> {
         let handle = |this: &Self,
                       funcs: &mut HashMap<InternedString, Box<dyn Fn(&Analysis, &mut List)>>,
                       d: &Box<Define>| {
-            let _ = this
-                .inline_handle_define(&estimator, threshold, funcs, d, &assigned, &changed, &known, false);
+            let _ = this.inline_handle_define(
+                &estimator, threshold, funcs, d, &assigned, &changed, &known, false,
+            );
         };
 
         for (_, module) in module_map {
@@ -9440,7 +9441,11 @@ impl<'a> SemanticAnalysis<'a> {
             // So it is judged by the size of the clause the call selects.
             if !size.is_some_and(|count| count < threshold) {
                 if let Some(dispatch) = ArityDispatch::of(l, estimator) {
-                    let original_id = if from_other_module { 0 } else { l.syntax_object_id };
+                    let original_id = if from_other_module {
+                        0
+                    } else {
+                        l.syntax_object_id
+                    };
                     let l = l.clone();
                     let changed = Rc::clone(changed);
 
@@ -9473,7 +9478,11 @@ impl<'a> SemanticAnalysis<'a> {
             if !size.is_some_and(|count| count < threshold) && known_function_args_enabled() {
                 let called = CalledParams::of(l);
                 if called.called.iter().any(|c| *c) && called.size < known_function_args_size() {
-                    let original_id = if from_other_module { 0 } else { l.syntax_object_id };
+                    let original_id = if from_other_module {
+                        0
+                    } else {
+                        l.syntax_object_id
+                    };
                     let params = l.args.len();
                     let rest = l.rest;
                     let l = l.clone();
@@ -9521,7 +9530,11 @@ impl<'a> SemanticAnalysis<'a> {
 
             if let Some(count) = size {
                 if count < threshold {
-                    let original_id = if from_other_module { 0 } else { l.syntax_object_id };
+                    let original_id = if from_other_module {
+                        0
+                    } else {
+                        l.syntax_object_id
+                    };
                     let l = l.clone();
 
                     let changed = Rc::clone(changed);
@@ -10679,8 +10692,10 @@ impl<'a> SemanticAnalysis<'a> {
         // passes them on, and keyword arguments expand to the plist ones
         fn takes_keyword(name: &str) -> bool {
             let name = name.trim_start_matches("#%prim.");
-            matches!(name, "open-output-file" | "open-input-output-file" | "apply")
-                || name.starts_with("plist-")
+            matches!(
+                name,
+                "open-output-file" | "open-input-output-file" | "apply"
+            ) || name.starts_with("plist-")
         }
 
         for expr in defines {
@@ -10962,7 +10977,6 @@ impl<'a> SemanticAnalysis<'a> {
             for expr in exprs.iter_mut() {
                 rewrites.visit(expr);
             }
-
         }
 
         if lift_dead_captures_enabled() {
@@ -11292,12 +11306,19 @@ mod analysis_pass_tests {
         let lowered = engine
             .emit_expanded_ast("(require \"inline-check/user\") (g 1)", None)
             .unwrap();
-        let text: String = lowered.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+        let text: String = lowered
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         let g = text
             .split("(define ")
             .find(|d| d.contains("__g "))
             .unwrap_or_else(|| panic!("no g:\n{text}"));
-        assert!(g.contains("tiny-add"), "tiny-add was inlined into g:\n{text}");
+        assert!(
+            g.contains("tiny-add"),
+            "tiny-add was inlined into g:\n{text}"
+        );
     }
 
     // Inside a module lowered on its own, a lifted function's definition and
@@ -11315,7 +11336,11 @@ mod analysis_pass_tests {
             let mut analysis = SemanticAnalysis::new(&mut exprs);
             analysis.lift_pure_local_functions();
         });
-        let text: String = exprs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+        let text: String = exprs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         let names: std::collections::BTreeSet<&str> = text
             .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
             .filter(|w| w.starts_with("##lambda-lifting##"))

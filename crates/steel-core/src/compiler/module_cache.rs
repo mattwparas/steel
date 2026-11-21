@@ -17,6 +17,7 @@
 //! aren't kept, nor what requires them.
 
 use crate::compiler::modules::CompiledModule;
+use crate::compiler::session::{GENERATING, PAUSED};
 use crate::core::instructions::Instruction;
 use crate::core::labels::Reloc;
 use crate::parser::ast::ExprKind;
@@ -31,17 +32,26 @@ use steel_parser::scopes::Scope;
 
 const MAGIC: &[u8; 8] = b"STLMODC1";
 
-#[cfg(test)]
-static KEPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static READ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(test)]
+    static KEPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+}
+steel_parser::process_state! {
+    #[state(Host)]
+    #[cfg(test)]
+    static READ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+}
 
 // The counters of the boot images this process started from: numbers below them
 // are the same in every process that starts from the same images
-static IMAGE_COUNTERS: std::sync::Mutex<Counters> = std::sync::Mutex::new(Counters {
-    noted: None,
-    fixed: false,
-});
+steel_parser::process_state! {
+    #[state(Host)]
+    static IMAGE_COUNTERS: std::sync::Mutex<Counters> = std::sync::Mutex::new(Counters {
+        noted: None,
+        fixed: false,
+    });
+}
 
 // The highest counters of the images made or read, until the cache first uses
 // them. After that an image read later (a sandbox's) doesn't move them: numbers
@@ -96,11 +106,6 @@ fn image_counters() -> Option<ImageCounters> {
     IMAGE_COUNTERS.lock().unwrap().used()
 }
 
-std::thread_local! {
-    static PAUSED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    static GENERATING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
 /// Runs a compile that makes code: only its modules are read from the cache,
 /// since a module read is only code once the compile links it. A compile that
 /// stops after expanding (`emit_expanded_ast`, `expand`) compiles them.
@@ -149,7 +154,10 @@ fn dir() -> Option<PathBuf> {
 // The build and settings: an entry from another is never used
 fn build_key() -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    static KEY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    steel_parser::process_state! {
+        #[state(Constant)]
+        static KEY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    }
     let key = (*KEY.get_or_init(|| {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         env!("CARGO_PKG_VERSION").hash(&mut hasher);
@@ -181,7 +189,10 @@ fn entry_file(path: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Some(dir()?.join(format!("{stem}-{:016x}.mod", hasher.finish())))
 }
 
@@ -241,25 +252,38 @@ impl PlainValue {
             PlainValue::BigNum(s) => {
                 SteelVal::BigNum(crate::gc::Gc::new(s.parse::<num_bigint::BigInt>().ok()?))
             }
-            PlainValue::List(l) => {
-                SteelVal::ListV(l.iter().map(Self::value).collect::<Option<Vec<_>>>()?.into())
-            }
+            PlainValue::List(l) => SteelVal::ListV(
+                l.iter()
+                    .map(Self::value)
+                    .collect::<Option<Vec<_>>>()?
+                    .into(),
+            ),
             PlainValue::Pair(car, cdr) => SteelVal::Pair(crate::gc::Gc::new(
                 crate::values::lists::Pair::cons(car.value()?, cdr.value()?),
             )),
             PlainValue::Vector(v) => SteelVal::VectorV(
-                v.iter().map(Self::value).collect::<Option<Vec<_>>>()?.into_iter().collect(),
+                v.iter()
+                    .map(Self::value)
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .collect(),
             ),
         })
     }
 }
 
 fn plain_pairs(pairs: &[(InternedString, SteelVal)]) -> Option<Vec<(InternedString, PlainValue)>> {
-    pairs.iter().map(|(name, value)| Some((*name, PlainValue::of(value)?))).collect()
+    pairs
+        .iter()
+        .map(|(name, value)| Some((*name, PlainValue::of(value)?)))
+        .collect()
 }
 
 fn value_pairs(pairs: &[(InternedString, PlainValue)]) -> Option<Vec<(InternedString, SteelVal)>> {
-    pairs.iter().map(|(name, value)| Some((*name, value.value()?))).collect()
+    pairs
+        .iter()
+        .map(|(name, value)| Some((*name, value.value()?)))
+        .collect()
 }
 
 /// A module's code before it's linked (`ModuleObject`), as kept
@@ -316,7 +340,10 @@ pub(crate) struct Compiled {
     pub(crate) source: u64,
     pub(crate) requires: Vec<PathBuf>,
     pub(crate) expander: ThreadExpanderState,
-    pub(crate) structs: Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    pub(crate) structs: Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
 }
 
 /// This process's cache state, kept with the module manager
@@ -369,7 +396,10 @@ struct Body {
     non_mutable: Vec<InternedString>,
     object: SavedObject,
     expander: ThreadExpanderState,
-    structs: Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    structs: Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
 }
 
 /// Everything kept for a module
@@ -508,7 +538,10 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
         let mut module_scopes = Vec::new();
         for scope in &tables.scopes {
             if scope.is_module() && scope.time() >= counters.scopes {
-                module_scopes.push((*scope, scope.module_name().ok_or("a module scope with no module")?));
+                module_scopes.push((
+                    *scope,
+                    scope.module_name().ok_or("a module scope with no module")?,
+                ));
             }
         }
         let numbering = Numbering {
@@ -532,7 +565,10 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // Written whole, then renamed, so a reader never sees part of one. The
         // name is this write's alone, so two writers don't share one.
-        static WRITES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        steel_parser::process_state! {
+            #[state(Host)]
+            static WRITES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        }
         let temporary = file.with_extension(format!(
             "{}.{}.tmp",
             std::process::id(),
@@ -588,18 +624,25 @@ pub(crate) struct Read {
     pub(crate) module: CompiledModule,
     pub(crate) cached: CachedModule,
     pub(crate) expander: ThreadExpanderState,
-    pub(crate) structs: Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    pub(crate) structs: Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
 }
 
 // This process's id for a source an entry refers to: the file's (read now if
 // nothing has yet; a registered module's is replaced when it's loaded), or one
 // empty source for all that had no file
 fn source_here(sources: &mut Sources, file: Option<&PathBuf>) -> steel_parser::parser::SourceId {
-    let path = file.cloned().unwrap_or_else(|| PathBuf::from("#%no-source"));
+    let path = file
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("#%no-source"));
     if let Some(here) = sources.get_source_id(&path) {
         return here;
     }
-    let text = file.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let text = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_default();
     sources.add_source(text, Some(path))
 }
 
@@ -658,11 +701,15 @@ pub(crate) fn read(path: &Path, bytes: &[u8], sources: &mut Sources) -> Option<R
         if !fresh.is_empty() {
             let start = Scope::reserve(fresh.len() as u32);
             for (i, scope) in fresh.iter().enumerate() {
-                relocation.scopes.insert(*scope, scope.with_time(start + i as u32));
+                relocation
+                    .scopes
+                    .insert(*scope, scope.with_time(start + i as u32));
             }
         }
         for (id, file) in &numbering.sources {
-            relocation.sources.insert(*id, source_here(sources, file.as_ref()).0);
+            relocation
+                .sources
+                .insert(*id, source_here(sources, file.as_ref()).0);
         }
 
         let mut body: Body = steel_parser::tables::relocating(relocation, || {
@@ -750,7 +797,10 @@ mod tests {
 
     #[test]
     fn numbered_names_are_found() {
-        let renamed = numbered_names("##mm12__%#__foo@##mm3__%#__ #%template7@##mm4__%#__:x ##mm5x", |n| n + 100);
+        let renamed = numbered_names(
+            "##mm12__%#__foo@##mm3__%#__ #%template7@##mm4__%#__:x ##mm5x",
+            |n| n + 100,
+        );
         assert_eq!(
             renamed.as_deref(),
             Some("##mm112__%#__foo@##mm103__%#__ #%template7@##mm104__%#__:x ##mm5x")
@@ -851,7 +901,9 @@ mod tests {
 "#
                 .to_string(),
             );
-            shifter.run(r#"(require "cache/first") (first-macro (first-fn 3))"#).unwrap();
+            shifter
+                .run(r#"(require "cache/first") (first-macro (first-fn 3))"#)
+                .unwrap();
         }
 
         // A compile that only expands has the modules' code, read or not
@@ -860,7 +912,10 @@ mod tests {
             register_modules(&mut engine);
             let expanded = engine.emit_expanded_ast(PROGRAM, None).unwrap();
             let text: String = expanded.iter().map(|e| e.to_string()).collect();
-            out.push_str(&format!("expanded has the module code: {}\n", text.contains("not a number")));
+            out.push_str(&format!(
+                "expanded has the module code: {}\n",
+                text.contains("not a number")
+            ));
         }
         let mut engine = crate::steel_vm::engine::Engine::new();
         register_modules(&mut engine);
@@ -973,7 +1028,12 @@ mod tests {
         // Every module prefix anywhere in the modules, by the module it names:
         // the same whether a module was read or compiled
         let compiler = engine.virtual_machine.compiler.read();
-        for name in ["cache/constants", "cache/uses", "cache/third", "cache/helper"] {
+        for name in [
+            "cache/constants",
+            "cache/uses",
+            "cache/third",
+            "cache/helper",
+        ] {
             let module = &compiler.module_manager.modules()[&PathBuf::from(name)];
             let text = format!("{module:?}");
             let mut named: Vec<String> = Vec::new();
@@ -1044,28 +1104,47 @@ mod tests {
             let text = std::fs::read_to_string(&out).unwrap();
             let (counts, rest) = text.split_once('\n').unwrap();
             let (kept, read) = counts.split_once(' ').unwrap();
-            (kept.parse().unwrap(), read.parse().unwrap(), rest.to_string())
+            (
+                kept.parse().unwrap(),
+                read.parse().unwrap(),
+                rest.to_string(),
+            )
         };
 
         let (_, _, compiled) = run("compiled", false, "");
         let (kept, read, cold) = run("cold", true, "");
         assert_eq!((kept, read), (5, 0), "the first process keeps the modules");
         let (kept, read, warm) = run("warm", true, "");
-        assert_eq!((kept, read), (1, 5), "the second reads them (and keeps the one it compiles first)");
+        assert_eq!(
+            (kept, read),
+            (1, 5),
+            "the second reads them (and keeps the one it compiles first)"
+        );
         assert!(compiled.contains("TypeMismatch"), "{compiled}");
-        assert!(compiled.contains("not a number"), "the error shows the module's source:\n{compiled}");
+        assert!(
+            compiled.contains("not a number"),
+            "the error shows the module's source:\n{compiled}"
+        );
         assert_eq!(compiled, cold);
         assert_eq!(compiled, warm);
 
         // An entry for an older version isn't used, nor what it required
         let (_, _, dropped_compiled) = run("dropped-compiled", false, "dropped");
         let (kept, read, dropped) = run("dropped", true, "dropped");
-        assert_eq!((kept, read), (2, 2), "the changed module and what requires it are compiled again");
+        assert_eq!(
+            (kept, read),
+            (2, 2),
+            "the changed module and what requires it are compiled again"
+        );
         assert_eq!(dropped, dropped_compiled);
 
         let (_, _, changed_compiled) = run("changed-compiled", false, "changed");
         let (kept, read, changed) = run("changed", true, "changed");
-        assert_eq!((kept, read), (3, 2), "a changed module and what requires it are compiled again");
+        assert_eq!(
+            (kept, read),
+            (3, 2),
+            "a changed module and what requires it are compiled again"
+        );
         assert_eq!(changed, changed_compiled);
         assert_ne!(changed, compiled);
 
@@ -1085,9 +1164,14 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "the host-dir process failed");
-            let kept = std::fs::read_dir(dir.join("host").join("modules")).map(|d| d.count()).unwrap_or(0);
+            let kept = std::fs::read_dir(dir.join("host").join("modules"))
+                .map(|d| d.count())
+                .unwrap_or(0);
             assert!(kept >= 5, "modules kept in the asked-for directory: {kept}");
-            assert!(!dir.join("home").exists(), "nothing goes to the user's cache directory");
+            assert!(
+                !dir.join("home").exists(),
+                "nothing goes to the user's cache directory"
+            );
         }
 
         // What requires a module the cache knows nothing about isn't kept
@@ -1108,7 +1192,11 @@ mod tests {
                 "(require \"b.scm\") (provide a) (define (a) (b))",
             )
             .unwrap();
-            std::fs::write(files.join("search/b.scm"), "(provide b) (define (b) 'from-search)").unwrap();
+            std::fs::write(
+                files.join("search/b.scm"),
+                "(provide b) (define (b) 'from-search)",
+            )
+            .unwrap();
             let run_files = |role: &str| -> (usize, String) {
                 let out = dir.join(format!("{role}.txt"));
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1126,17 +1214,26 @@ mod tests {
                 assert!(status.success(), "the {role} process failed");
                 let text = std::fs::read_to_string(&out).unwrap();
                 let (counts, rest) = text.split_once('\n').unwrap();
-                (counts.split_once(' ').unwrap().1.parse().unwrap(), rest.to_string())
+                (
+                    counts.split_once(' ').unwrap().1.parse().unwrap(),
+                    rest.to_string(),
+                )
             };
             let (_, found) = run_files("files-search");
             assert!(found.contains("from-search"), "{found}");
             let (read, found) = run_files("files-search-again");
             assert_eq!(read, 2, "both are read");
             assert!(found.contains("from-search"), "{found}");
-            std::fs::write(files.join("project/b.scm"), "(provide b) (define (b) 'from-project)")
-                .unwrap();
+            std::fs::write(
+                files.join("project/b.scm"),
+                "(provide b) (define (b) 'from-project)",
+            )
+            .unwrap();
             let (_, found) = run_files("files-project");
-            assert!(found.contains("from-project"), "the file found first now is used: {found}");
+            assert!(
+                found.contains("from-project"),
+                "the file found first now is used: {found}"
+            );
         }
 
         // A newer version read replaces what an older one recorded here

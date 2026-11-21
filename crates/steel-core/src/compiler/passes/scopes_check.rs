@@ -12,8 +12,11 @@ use crate::parser::{
 // Whether to check the hygiene pass's renaming against resolving by scopes like Racket.
 // `STEEL_SCOPES_CHECK=1` reports each reference where they differ
 pub fn comparing() -> bool {
-    static COMPARING: once_cell::sync::Lazy<bool> =
-        once_cell::sync::Lazy::new(|| std::env::var_os("STEEL_SCOPES_CHECK").is_some());
+    steel_parser::process_state! {
+        #[state(Host)]
+        static COMPARING: once_cell::sync::Lazy<bool> =
+            once_cell::sync::Lazy::new(|| std::env::var_os("STEEL_SCOPES_CHECK").is_some());
+    }
     *COMPARING
 }
 

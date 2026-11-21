@@ -10,7 +10,10 @@ use crate::{
 impl Custom for Poller {}
 impl Custom for Events {}
 
-static KEY_ID: AtomicUsize = AtomicUsize::new(0);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static KEY_ID: AtomicUsize = AtomicUsize::new(0);
+}
 
 #[steel_derive::function(
     name = "fresh-event-id",
@@ -66,8 +69,11 @@ pub fn add_all(poller: &SteelVal, socket: &SteelVal, key: usize) -> Result<Steel
 }
 
 // Probably, just need to have a thread local events?
-thread_local! {
-    pub static EVENTS: RefCell<Events> = RefCell::new(Events::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        pub static EVENTS: RefCell<Events> = RefCell::new(Events::new());
+    }
 }
 
 #[steel_derive::function(name = "events-clear!", args(), raises = Never)]

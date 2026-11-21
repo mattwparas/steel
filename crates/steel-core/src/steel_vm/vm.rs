@@ -238,8 +238,11 @@ fn check_sizes() {
     );
 }
 
-thread_local! {
-    static THE_EMPTY_INSTRUCTION_SET: InstructionPointer<[DenseInstruction]> = InstructionPointer::from(vec![]);
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        static THE_EMPTY_INSTRUCTION_SET: InstructionPointer<[DenseInstruction]> = InstructionPointer::from(vec![]);
+    }
 }
 
 impl StackFrame {
@@ -332,8 +335,11 @@ impl StackFrame {
     }
 }
 
-thread_local! {
-    pub(crate) static DEFAULT_CONSTANT_MAP: ConstantMap = ConstantMap::new();
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        pub(crate) static DEFAULT_CONSTANT_MAP: ConstantMap = ConstantMap::new();
+    }
 }
 
 /// The thread execution context
@@ -1868,7 +1874,10 @@ fn escape_in_flight() -> SteelErr {
 }
 
 fn next_native_entry_prefix() -> u64 {
-    static THREADS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static THREADS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    }
     THREADS_MADE.fetch_add(1, AtomicOrdering::Relaxed) << 40
 }
 
@@ -3415,8 +3424,11 @@ impl<'a> VmCore<'a> {
                     //
                     // Is this right? Maybe we just need to check the is native part?
                     let trace = crate::config::config().jit_trace;
-                    static TN: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
+                    steel_parser::process_state! {
+                        #[state(Runtime)]
+                        static TN: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                    }
                     let n = if trace {
                         TN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     } else {

@@ -36,7 +36,10 @@ mod imp {
         }
     }
 
-    static TIME_PROVIDER: ProviderCell = ProviderCell::new();
+    steel_parser::process_state! {
+        #[state(Host)]
+        static TIME_PROVIDER: ProviderCell = ProviderCell::new();
+    }
 
     fn now_fn() -> NowFn {
         unsafe { *TIME_PROVIDER.func.get() }

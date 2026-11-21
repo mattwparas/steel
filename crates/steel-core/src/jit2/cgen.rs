@@ -26,9 +26,9 @@ use crate::{
         bytevectors::{steel_bytes_ref, steel_bytes_set},
         lists::{steel_is_empty, steel_list_contains, steel_memq, steel_pair, steel_reverse},
         numbers::{
-            arithmetic_shift, bitwise_and, bitwise_ior, bitwise_xor, floor_quotient, floor_remainder, modulo,
-            quotient, remainder, steel_ceiling, steel_exact, steel_floor, steel_round,
-            steel_truncate, truncate_quotient, truncate_remainder,
+            arithmetic_shift, bitwise_and, bitwise_ior, bitwise_xor, floor_quotient,
+            floor_remainder, modulo, quotient, remainder, steel_ceiling, steel_exact, steel_floor,
+            steel_round, steel_truncate, truncate_quotient, truncate_remainder,
         },
         ports::{eof_objectp_jit, steel_eof_objectp},
         strings::steel_char_equals,
@@ -350,10 +350,16 @@ pub(crate) mod atomic_load_watch {
     use std::cell::Cell;
     use std::sync::Mutex;
 
-    pub(crate) static SEEN: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        pub(crate) static SEEN: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+    }
 
-    thread_local! {
-        pub(super) static BEFORE: Cell<usize> = const { Cell::new(0) };
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            pub(super) static BEFORE: Cell<usize> = const { Cell::new(0) };
+        }
     }
 }
 
@@ -363,7 +369,10 @@ pub(crate) mod atomic_load_watch {
 pub(crate) mod strip_mine_watch {
     use std::sync::Mutex;
 
-    pub(crate) static APPLIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        pub(crate) static APPLIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    }
 }
 
 mod helpers;
@@ -386,13 +395,19 @@ fn speculation_deopt_limit() -> u64 {
     crate::config::config().jit_deopt_limit
 }
 
-/// Exit counts per jitted function, and the set that no longer speculates.
-/// Shared across threads because the jit and its code cache are.
-static SPECULATION_DEOPTS: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
-    std::sync::Mutex::new(None);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    /// Exit counts per jitted function, and the set that no longer speculates.
+    /// Shared across threads because the jit and its code cache are.
+    static SPECULATION_DEOPTS: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
+        std::sync::Mutex::new(None);
+}
 
-static SPECULATION_DISABLED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
-    std::sync::Mutex::new(None);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static SPECULATION_DISABLED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+        std::sync::Mutex::new(None);
+}
 
 /// Whether this function should still be compiled with speculation.
 fn should_speculate_for(function_index: Option<usize>) -> bool {
@@ -1914,9 +1929,12 @@ impl DeferredLeak {
     }
 }
 
-std::thread_local! {
-    static DEFERRED_LEAKS: core::cell::RefCell<Option<Vec<DeferredLeak>>> =
-        const { core::cell::RefCell::new(None) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static DEFERRED_LEAKS: core::cell::RefCell<Option<Vec<DeferredLeak>>> =
+            const { core::cell::RefCell::new(None) };
+    }
 }
 
 /// Compiles on this thread from now on owe their leaks to another thread.
@@ -2009,15 +2027,23 @@ fn name_addresses(
     // The mapped ranges (sorted, as the file lists them), read again for each
     // function: the heap grows. Linux only.
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| eprintln!("STEEL_JIT_NAMED_ADDRESSES needs /proc/self/maps; doing nothing"));
+        steel_parser::process_state! {
+            #[state(Host)]
+            static WARNED: std::sync::Once = std::sync::Once::new();
+        }
+        WARNED.call_once(|| {
+            eprintln!("STEEL_JIT_NAMED_ADDRESSES needs /proc/self/maps; doing nothing")
+        });
         return Ok(());
     };
     let mapped: Vec<(u64, u64)> = maps
         .lines()
         .filter_map(|line| {
             let (start, end) = line.split_whitespace().next()?.split_once('-')?;
-            Some((u64::from_str_radix(start, 16).ok()?, u64::from_str_radix(end, 16).ok()?))
+            Some((
+                u64::from_str_radix(start, 16).ok()?,
+                u64::from_str_radix(end, 16).ok()?,
+            ))
         })
         .collect();
     let is_address = |value: u64| {
@@ -2045,7 +2071,12 @@ fn name_addresses(
         let global = match named.get(&value) {
             Some(global) => *global,
             None => {
-                let data = module.declare_data(&format!("addr:{value:x}"), Linkage::Import, false, false)?;
+                let data = module.declare_data(
+                    &format!("addr:{value:x}"),
+                    Linkage::Import,
+                    false,
+                    false,
+                )?;
                 let global = module.declare_data_in_func(data, func);
                 named.insert(value, global);
                 global
@@ -2991,7 +3022,8 @@ impl JIT {
                     Ok(()) => match {
                         self.dump_clif_if_asked(&spec_name);
                         self.watch_before_define();
-                        let defined = define_function_cached(&mut self.module, spec_id, &mut self.ctx);
+                        let defined =
+                            define_function_cached(&mut self.module, spec_id, &mut self.ctx);
                         self.dump_asm_if_asked(&spec_name);
                         defined
                     } {
@@ -3413,7 +3445,8 @@ impl JIT {
         // The specialized copy shares the generic copy's id; callers only ever
         // reach the generic copy, so its exits are the ones that describe a call.
         if !matches!(spec_mode, SpecMode::Specialized { .. }) {
-            self.function_return_types.insert((id, self.current_env), exit_types);
+            self.function_return_types
+                .insert((id, self.current_env), exit_types);
         }
 
         if frameless_bail {
@@ -5174,7 +5207,8 @@ impl FunctionTranslator<'_> {
                 }
 
                 OpCode::ADD | OpCode::SUB | OpCode::MUL
-                    if (matches!(payload, 2 | 3) || (op == OpCode::ADD && (4..=8).contains(&payload)))
+                    if (matches!(payload, 2 | 3)
+                        || (op == OpCode::ADD && (4..=8).contains(&payload)))
                         && generic_inline_enabled()
                         && float_inline_enabled() =>
                 {
@@ -6094,7 +6128,8 @@ impl FunctionTranslator<'_> {
             return Some(self.unbox_strong_checked(value, owned));
         }
 
-        if target == crate::steel_vm::primitives::steel_set_box as *const () as usize && arity == 2 {
+        if target == crate::steel_vm::primitives::steel_set_box as *const () as usize && arity == 2
+        {
             // A box in a register stays alive in its slot, and a captured one
             // in its closure, so neither is cloned for the write
             if let Some(MaybeStackValue::Register(r)) =
@@ -7375,24 +7410,22 @@ impl FunctionTranslator<'_> {
         op: BitwiseOp,
         function: FunctionSignature,
     ) -> Value {
-        self.guarded_op::<N>()
-            .require([SteelVal::INT_TAG; N])
-            .emit(
-                |ctx, args| {
-                    let mut acc = ctx.unbox_value_to_pointer(args[0]);
-                    for &arg in &args[1..] {
-                        let r = ctx.unbox_value_to_pointer(arg);
-                        acc = match op {
-                            BitwiseOp::And => ctx.builder.ins().band(acc, r),
-                            BitwiseOp::Ior => ctx.builder.ins().bor(acc, r),
-                            BitwiseOp::Xor => ctx.builder.ins().bxor(acc, r),
-                        };
-                    }
-                    ctx.encode_value(SteelVal::INT_TAG as _, acc)
-                },
-                |ctx, args| ctx.call_primitive_fallback(function, &args),
-                types::I128,
-            )
+        self.guarded_op::<N>().require([SteelVal::INT_TAG; N]).emit(
+            |ctx, args| {
+                let mut acc = ctx.unbox_value_to_pointer(args[0]);
+                for &arg in &args[1..] {
+                    let r = ctx.unbox_value_to_pointer(arg);
+                    acc = match op {
+                        BitwiseOp::And => ctx.builder.ins().band(acc, r),
+                        BitwiseOp::Ior => ctx.builder.ins().bor(acc, r),
+                        BitwiseOp::Xor => ctx.builder.ins().bxor(acc, r),
+                    };
+                }
+                ctx.encode_value(SteelVal::INT_TAG as _, acc)
+            },
+            |ctx, args| ctx.call_primitive_fallback(function, &args),
+            types::I128,
+        )
     }
 
     /// Calls `function` on `args` as the generic path does, for an inline fast

@@ -4,7 +4,9 @@ use crate::steel_vm::engine::Engine;
 use crate::SteelVal;
 
 fn run(engine: &mut Engine, program: &str) -> Result<Vec<SteelVal>, String> {
-    engine.run(program.to_owned()).map_err(|err| err.to_string())
+    engine
+        .run(program.to_owned())
+        .map_err(|err| err.to_string())
 }
 
 fn string(engine: &mut Engine, program: &str) -> String {
@@ -35,7 +37,10 @@ fn help_works_at_the_top_level() {
 fn help_needs_the_top_level() {
     let mut engine = Engine::new();
     let err = run(&mut engine, "(define (show) (help car)) (show)").unwrap_err();
-    assert!(err.contains("require is only allowed at the top level"), "{err}");
+    assert!(
+        err.contains("require is only allowed at the top level"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -54,9 +59,7 @@ mod rendering {
         let mut engine = Engine::new();
         string(
             &mut engine,
-            &format!(
-                "(require \"steel/markdown\") (render-markdown {markdown:?} {columns} #f)"
-            ),
+            &format!("(require \"steel/markdown\") (render-markdown {markdown:?} {columns} #f)"),
         )
     }
 
@@ -113,6 +116,9 @@ mod rendering {
     fn wide_characters_wrap_by_columns() {
         // 6 + 1 + 6 + 1 + 6 = 20 columns, and the last column is left free
         assert_eq!(render("日本語 日本語 日本語", 21), "日本語 日本語 日本語");
-        assert_eq!(render("日本語 日本語 日本語 日本語", 21), "日本語 日本語 日本語\n日本語");
+        assert_eq!(
+            render("日本語 日本語 日本語 日本語", 21),
+            "日本語 日本語 日本語\n日本語"
+        );
     }
 }

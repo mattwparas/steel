@@ -1,4 +1,5 @@
 use crate::compiler::passes::VisitorMutUnitRef;
+use crate::compiler::process_tables::GLOBAL_SOURCE_MAPPING;
 use crate::primitives::numbers::make_polar;
 use crate::rvals::{IntoSteelVal, SteelComplex, SteelString};
 use crate::HashSet;
@@ -49,9 +50,6 @@ struct GcMetadata {
 
     threshold: usize,
 }
-
-static GLOBAL_SOURCE_MAPPING: Lazy<Mutex<FxHashMap<SourceId, PathBuf>>> =
-    Lazy::new(|| Mutex::new(FxHashMap::default()));
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct InterierSources {
@@ -259,8 +257,11 @@ impl Sources {
     }
 }
 
-thread_local! {
-    static LAMBDA_SYMBOL: SteelString = "lambda".into();
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        static LAMBDA_SYMBOL: SteelString = "lambda".into();
+    }
 }
 
 fn real_literal_to_steelval(r: RealLiteral) -> Result<SteelVal, SteelErr> {

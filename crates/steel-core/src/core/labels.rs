@@ -7,7 +7,13 @@ use crate::parser::parser::SyntaxObject;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(crate) static LABEL_ID: AtomicUsize = AtomicUsize::new(0);
+// What the runtime acts on in this file (see `process_state`)
+pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] = &[&LABEL_ID::STATE];
+
+steel_parser::process_state! {
+    #[state(PerCompile)]
+    pub(crate) static LABEL_ID: AtomicUsize = AtomicUsize::new(0);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Eq)]
 pub struct Label(usize);

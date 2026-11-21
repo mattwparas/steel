@@ -11,7 +11,6 @@ mod continuations_from_host;
 mod counted_loops;
 mod cross_module_macros;
 mod engine_isolation;
-mod process_state_census;
 #[cfg(feature = "sync")]
 mod engines_side_by_side;
 #[cfg(feature = "sync")]
@@ -23,10 +22,11 @@ mod markdown;
 mod module_contracts;
 mod module_template_names;
 mod phase1_bindings;
+mod process_state_census;
 mod runtime_functions;
-mod steel_passes;
 #[cfg(feature = "sync")]
 mod serialization;
+mod steel_passes;
 
 fn generate_asserting_machine() -> Engine {
     // Background compilation is on by default, so a test program could finish

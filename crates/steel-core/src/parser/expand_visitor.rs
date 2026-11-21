@@ -1,3 +1,10 @@
+use crate::compiler::process_tables::{
+    LOCAL_MACRO_NAMES, PRELUDE_ALIASES, REGISTERED_PROCEDURAL, STRUCT_INFO,
+};
+use crate::compiler::session::{
+    BINDER_TABLES, BODY_USE_SITES, COMPILES, CURRENT_MODULE, FORM_SCOPES, LAST_USE_SITE,
+    LITERAL_MODULE, LITERAL_SCOPES, PATHS, PROCEDURAL_HEADS, SUFFIXES, USE_CHAIN,
+};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
 
@@ -915,21 +922,22 @@ struct LocalMacro {
     scopes: steel_parser::scopes::ScopeSetId,
 }
 
-thread_local! {
-    // How many compiles are running on this thread. They nest when transformer code evaluates
-    // code. What the outermost compile recorded can be dropped once it finishes.
-    static COMPILES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+// What the runtime acts on in this file (see `process_state`)
+pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] = &[
+    &FOREIGN_EXPANSIONS::STATE,
+    &MODULE_BINDINGS::STATE,
+    &DEFINED_NAMES::STATE,
+];
 
-    // Introduction scopes of expansions of required modules' macros. Names those expansions
-    // wrote resolve where the macros are defined.
-    // In the order they were recorded, so a compile's are the last ones
-    static FOREIGN_EXPANSIONS: core::cell::RefCell<ForeignExpansions> =
-        core::cell::RefCell::new(ForeignExpansions::default());
-
-    // Procedural macros the code being expanded can use. Their uses get their arguments as
-    // written
-    static PROCEDURAL_HEADS: core::cell::RefCell<FxHashSet<InternedString>> =
-        core::cell::RefCell::new(FxHashSet::default());
+steel_parser::process_state! {
+    #[state(Saved)]
+    thread_local! {
+        // Introduction scopes of expansions of required modules' macros. Names those expansions
+        // wrote resolve where the macros are defined.
+        // In the order they were recorded, so a compile's are the last ones
+        static FOREIGN_EXPANSIONS: core::cell::RefCell<ForeignExpansions> =
+            core::cell::RefCell::new(ForeignExpansions::default());
+    }
 }
 
 // A procedural macro definition, or a begin with one
@@ -941,10 +949,6 @@ fn procedural_definition(expr: &ExprKind) -> bool {
         expr => kernel_local_macro_entry(expr).is_some(),
     }
 }
-
-// The kernel's name for a macro defined inside a function
-pub(crate) static LOCAL_MACRO_NAMES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
 fn fresh_local_macro_name(name: InternedString) -> InternedString {
     let n = LOCAL_MACRO_NAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1005,35 +1009,6 @@ pub(crate) struct ScopeChain {
     template_top_level: FxHashMap<InternedString, Vec<steel_parser::scopes::ScopeSetId>>,
 }
 
-thread_local! {
-    // Each binding form's scope, keyed by its keyword's syntax object
-    static FORM_SCOPES: core::cell::RefCell<
-        FxHashMap<(usize, u8), steel_parser::scopes::Scope>,
-    > = core::cell::RefCell::new(FxHashMap::default());
-}
-
-thread_local! {
-    // Use-site scope of the last expansion, for the body that form is in
-    static LAST_USE_SITE: core::cell::Cell<Option<steel_parser::scopes::Scope>> =
-        const { core::cell::Cell::new(None) };
-}
-
-thread_local! {
-    // For each body, the use-site scopes of the macro uses among its forms. The body's
-    // definitions drop these from their names. Keyed by the body's scope, since a body keeps
-    // the same scope in every pass that expands it.
-    static BODY_USE_SITES: core::cell::RefCell<
-        FxHashMap<steel_parser::scopes::Scope, Vec<steel_parser::scopes::Scope>>,
-    > = core::cell::RefCell::new(FxHashMap::default());
-}
-
-thread_local! {
-    // Variable binders visible at each procedural macro call in progress, innermost last
-    static BINDER_TABLES: core::cell::RefCell<
-        Vec<FxHashMap<InternedString, Vec<steel_parser::scopes::ScopeSetId>>>,
-    > = const { core::cell::RefCell::new(Vec::new()) };
-}
-
 // The local variable (as its binder's scopes) that an identifier passed to the current
 // procedural macro refers to, found the same way `meaning` does. None for a global or free name.
 pub(crate) fn local_binding(
@@ -1059,14 +1034,12 @@ pub(crate) struct ModuleBindings {
     pub(crate) imports: FxHashMap<InternedString, (InternedString, InternedString)>,
 }
 
-thread_local! {
-    static MODULE_BINDINGS: core::cell::RefCell<FxHashMap<InternedString, ModuleBindings>> =
-        core::cell::RefCell::new(FxHashMap::default());
-    // The module being compiled, and the module of the macro whose patterns are being matched
-    static CURRENT_MODULE: core::cell::Cell<Option<InternedString>> =
-        const { core::cell::Cell::new(None) };
-    static LITERAL_MODULE: core::cell::Cell<Option<InternedString>> =
-        const { core::cell::Cell::new(None) };
+steel_parser::process_state! {
+    #[state(Saved)]
+    thread_local! {
+        static MODULE_BINDINGS: core::cell::RefCell<FxHashMap<InternedString, ModuleBindings>> =
+            core::cell::RefCell::new(FxHashMap::default());
+    }
 }
 
 // Added to what's known, since the top level is compiled a piece at a time
@@ -1077,12 +1050,6 @@ pub(crate) fn record_module_bindings(module: InternedString, bindings: ModuleBin
         entry.own.extend(bindings.own);
         entry.imports.extend(bindings.imports);
     })
-}
-
-thread_local! {
-    // The scope chain where the syntax-rules macro being expanded is used
-    static USE_CHAIN: core::cell::Cell<*const ScopeChain> =
-        const { core::cell::Cell::new(core::ptr::null()) };
 }
 
 // Makes the scope chain at a macro use visible to its matching until it's dropped
@@ -1098,12 +1065,6 @@ impl Drop for UseBinders {
     fn drop(&mut self) {
         USE_CHAIN.with(|x| x.set(self.0));
     }
-}
-
-thread_local! {
-    // The scopes of a local macro's definition, which its literals have
-    static LITERAL_SCOPES: core::cell::RefCell<Option<steel_parser::scopes::ScopeSetId>> =
-        const { core::cell::RefCell::new(None) };
 }
 
 // The local an identifier with these scopes refers to where the macro is used
@@ -1358,10 +1319,13 @@ pub(crate) fn imported_from(path: &str) -> Option<Vec<InternedString>> {
     })
 }
 
-thread_local! {
-    // What each module's forms define, once they're expanded
-    static DEFINED_NAMES: core::cell::RefCell<FxHashMap<InternedString, Vec<InternedString>>> =
-        core::cell::RefCell::new(FxHashMap::default());
+steel_parser::process_state! {
+    #[state(Saved)]
+    thread_local! {
+        // What each module's forms define, once they're expanded
+        static DEFINED_NAMES: core::cell::RefCell<FxHashMap<InternedString, Vec<InternedString>>> =
+            core::cell::RefCell::new(FxHashMap::default());
+    }
 }
 
 pub(crate) fn record_defined_names(module: InternedString, names: Vec<InternedString>) {
@@ -1401,12 +1365,6 @@ pub(crate) fn import_origin(
     })
 }
 
-// The fields of each struct and whether it's mutable, by the module that defines it and its
-// name. The struct macro records them as it's expanded, like Racket's static struct info.
-static STRUCT_INFO: once_cell::sync::Lazy<
-    std::sync::RwLock<FxHashMap<(InternedString, InternedString), (Vec<InternedString>, bool)>>,
-> = once_cell::sync::Lazy::new(Default::default);
-
 pub(crate) fn record_struct_info(name: InternedString, fields: Vec<InternedString>, mutable: bool) {
     let module = current_module().unwrap_or_else(|| InternedString::from_static("top-level"));
     STRUCT_INFO
@@ -1431,14 +1389,12 @@ pub(crate) fn same_global_binding(
     Some(global_binding(a.0, a.1)? == global_binding(b.0, b.1)?)
 }
 
-// Every name a procedural macro was registered under, in any environment. A pass without the
-// kernel leaves forms headed by these to the kernel's pass.
-static REGISTERED_PROCEDURAL: once_cell::sync::Lazy<std::sync::RwLock<FxHashSet<InternedString>>> =
-    once_cell::sync::Lazy::new(Default::default);
-
 /// The struct info and procedural macro names recorded so far, for a boot image
 pub(crate) fn recorded_globally() -> (
-    Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
     Vec<InternedString>,
 ) {
     (
@@ -1448,7 +1404,12 @@ pub(crate) fn recorded_globally() -> (
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect(),
-        REGISTERED_PROCEDURAL.read().unwrap().iter().copied().collect(),
+        REGISTERED_PROCEDURAL
+            .read()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect(),
     )
 }
 
@@ -1458,13 +1419,19 @@ pub(crate) fn recorded_globally() -> (
 pub(crate) fn forget_module(module: InternedString) {
     forget_module_bindings(module);
     DEFINED_NAMES.with(|x| x.borrow_mut().remove(&module));
-    STRUCT_INFO.write().unwrap().retain(|(m, _), _| *m != module);
+    STRUCT_INFO
+        .write()
+        .unwrap()
+        .retain(|(m, _), _| *m != module);
 }
 
 /// The struct info recorded for the structs `module` defines
 pub(crate) fn struct_info_of(
     module: InternedString,
-) -> Vec<((InternedString, InternedString), (Vec<InternedString>, bool))> {
+) -> Vec<(
+    (InternedString, InternedString),
+    (Vec<InternedString>, bool),
+)> {
     STRUCT_INFO
         .read()
         .unwrap()
@@ -1475,7 +1442,10 @@ pub(crate) fn struct_info_of(
 }
 
 pub(crate) fn restore_recorded_globally(
-    struct_info: Vec<((InternedString, InternedString), (Vec<InternedString>, bool))>,
+    struct_info: Vec<(
+        (InternedString, InternedString),
+        (Vec<InternedString>, bool),
+    )>,
     procedural: Vec<InternedString>,
 ) {
     let mut info = STRUCT_INFO.write().unwrap();
@@ -1802,30 +1772,36 @@ pub(crate) fn use_input(l: &mut List, identifier: bool) -> ExprKind {
     }
 }
 
-thread_local! {
-    static BINDING_FORMS: FxHashSet<InternedString> = [
-        "provide",
-        "require",
-        "for-syntax",
-        "only-in",
-        "except-in",
-        "prefix-in",
-        "rename-in",
-        "struct-out",
-        "all-from-out",
-        "prefix-out",
-        "rename-out",
-        "except-out",
-        "combine-out",
-        "#%provide-as",
-        "#%provide-specs",
-        "#%require-spec",
-        "#%require-dylib",
-    ]
-    .into_iter()
-    .map(InternedString::from)
-    .collect();
-    static IDENTIFIER_SYNTAX: InternedString = "identifier-syntax".into();
+steel_parser::process_state! {
+    #[state(Constant)]
+    thread_local! {
+        static BINDING_FORMS: FxHashSet<InternedString> = [
+            "provide",
+            "require",
+            "for-syntax",
+            "only-in",
+            "except-in",
+            "prefix-in",
+            "rename-in",
+            "struct-out",
+            "all-from-out",
+            "prefix-out",
+            "rename-out",
+            "except-out",
+            "combine-out",
+            "#%provide-as",
+            "#%provide-specs",
+            "#%require-spec",
+            "#%require-dylib",
+        ]
+        .into_iter()
+        .map(InternedString::from)
+        .collect();
+    }
+    #[state(Constant)]
+    thread_local! {
+        static IDENTIFIER_SYNTAX: InternedString = "identifier-syntax".into();
+    }
 }
 
 // Forms whose identifiers name what they provide or require, rather than being uses
@@ -1918,7 +1894,11 @@ impl ThreadExpanderState {
                     .collect()
             }),
             foreign_expansions: FOREIGN_EXPANSIONS.with(|x| {
-                x.borrow().order.get(before.0..).unwrap_or_default().to_vec()
+                x.borrow()
+                    .order
+                    .get(before.0..)
+                    .unwrap_or_default()
+                    .to_vec()
             }),
         }
     }
@@ -1971,42 +1951,24 @@ pub(crate) fn is_foreign(scopes: &steel_parser::scopes::ScopeSetId) -> bool {
     })
 }
 
-thread_local! {
-    static PATHS: core::cell::RefCell<FxHashMap<(u32, steel_parser::scopes::Scope), u32>> =
-        core::cell::RefCell::new(FxHashMap::default());
-}
-thread_local! {
-    static SUFFIXES: core::cell::RefCell<
-        FxHashMap<(u32, u32), steel_parser::scopes::ScopeSetId>,
-    > = core::cell::RefCell::new(FxHashMap::default());
-}
-
-pub(crate) struct CompileScope;
+// The outermost one empties the session's tables when it ends (see `compiler::session`)
+pub(crate) struct CompileScope(Option<crate::compiler::session::Entered>);
 
 impl CompileScope {
     pub(crate) fn enter() -> Self {
-        COMPILES.with(|x| x.set(x.get() + 1));
-        CompileScope
+        let outermost = COMPILES.get() == 0;
+        let entered = outermost.then(crate::compiler::session::entered);
+        COMPILES.set(COMPILES.get() + 1);
+        CompileScope(entered)
     }
 }
 
 impl Drop for CompileScope {
     fn drop(&mut self) {
-        let outermost = COMPILES.with(|x| {
-            x.set(x.get() - 1);
-            x.get() == 0
-        });
-
-        // Clear the per-compile state its passes share. Foreign expansions stay, since what
-        // they wrote can be expanded in a later compile
-        if outermost {
-            FORM_SCOPES.with(|x| x.borrow_mut().clear());
-            PATHS.with(|x| x.borrow_mut().clear());
-            SUFFIXES.with(|x| x.borrow_mut().clear());
-            BODY_USE_SITES.with(|x| x.borrow_mut().clear());
-            // An expansion no body took, which the next compile's first body
-            // would otherwise take
-            LAST_USE_SITE.with(|x| x.set(None));
+        COMPILES.set(COMPILES.get() - 1);
+        // Foreign expansions stay, since what they wrote can be expanded in a later compile
+        if let Some(entered) = self.0.take() {
+            crate::compiler::session::left(entered);
             steel_parser::scopes::trim_caches();
         }
     }
@@ -2095,9 +2057,12 @@ impl MacroRedefinitions {
 
 // The name a prelude macro is kept under when a definition replaces it
 pub(crate) fn prelude_macro_alias(name: &InternedString) -> InternedString {
-    thread_local! {
-        static ALIASES: core::cell::RefCell<FxHashMap<InternedString, InternedString>> =
-            core::cell::RefCell::new(FxHashMap::default());
+    steel_parser::process_state! {
+        #[state(Cache, local)]
+        thread_local! {
+            static ALIASES: core::cell::RefCell<FxHashMap<InternedString, InternedString>> =
+                core::cell::RefCell::new(FxHashMap::default());
+        }
     }
     ALIASES.with(|aliases| {
         *aliases
@@ -2136,9 +2101,6 @@ pub(crate) fn define_macro(
         }
     }
 }
-
-// Whether any definition has replaced a prelude macro
-static PRELUDE_ALIASES: AtomicBool = AtomicBool::new(false);
 
 /// Whether some prelude macro is kept under an alias (`prelude_macro_alias`),
 /// for a boot image
@@ -2840,8 +2802,11 @@ impl MacroMap<'_> {
     }
 }
 
-static NO_EXCLUSIONS: once_cell::sync::Lazy<HashSet<InternedString>> =
-    once_cell::sync::Lazy::new(HashSet::new);
+steel_parser::process_state! {
+    #[state(Constant)]
+    static NO_EXCLUSIONS: once_cell::sync::Lazy<HashSet<InternedString>> =
+        once_cell::sync::Lazy::new(HashSet::new);
+}
 
 impl<'a> Expander<'a> {
     pub fn many(
@@ -6197,27 +6162,4 @@ fn duplicate_binder<'a>(binders: impl Iterator<Item = &'a ExprKind>, message: &s
         seen.push(syn);
     }
     Ok(())
-}
-
-/// This thread's expander state, as text, for comparing two processes in tests
-#[cfg(test)]
-pub(crate) fn thread_state_for_tests() -> Vec<(&'static str, String)> {
-    let mut procedural: Vec<String> =
-        PROCEDURAL_HEADS.with(|x| x.borrow().iter().map(|x| x.resolve().to_string()).collect());
-    procedural.sort();
-    vec![
-        ("COMPILES", COMPILES.with(|x| x.get()).to_string()),
-        ("PROCEDURAL_HEADS", format!("{procedural:?}")),
-        ("FORM_SCOPES", FORM_SCOPES.with(|x| x.borrow().len()).to_string()),
-        ("LAST_USE_SITE", LAST_USE_SITE.with(|x| x.get().is_some()).to_string()),
-        ("BODY_USE_SITES", BODY_USE_SITES.with(|x| x.borrow().len()).to_string()),
-        ("BINDER_TABLES", BINDER_TABLES.with(|x| x.borrow().len()).to_string()),
-        ("CURRENT_MODULE", format!("{:?}", CURRENT_MODULE.with(|x| x.get()))),
-        ("LITERAL_MODULE", format!("{:?}", LITERAL_MODULE.with(|x| x.get()))),
-        ("USE_CHAIN", USE_CHAIN.with(|x| x.get().is_null()).to_string()),
-        ("LITERAL_SCOPES", LITERAL_SCOPES.with(|x| x.borrow().is_some()).to_string()),
-        ("PATHS", PATHS.with(|x| x.borrow().len()).to_string()),
-        ("SUFFIXES", SUFFIXES.with(|x| x.borrow().len()).to_string()),
-        ("PRELUDE_ALIASES", prelude_aliases().to_string()),
-    ]
 }

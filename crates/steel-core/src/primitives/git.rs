@@ -108,7 +108,10 @@ mod libgit {
         ObjectId, Repository,
     };
 
-    static INTERRUPT: AtomicBool = AtomicBool::new(false);
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static INTERRUPT: AtomicBool = AtomicBool::new(false);
+    }
 
     pub fn git_clone(
         repo_url: String,

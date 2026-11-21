@@ -141,7 +141,10 @@ pub struct NativeRefSpec {
 pub(crate) fn process_origin() -> u64 {
     use std::hash::{BuildHasher, Hasher};
 
-    static ORIGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    steel_parser::process_state! {
+        #[state(Host)]
+        static ORIGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    }
     *ORIGIN.get_or_init(|| {
         // Seeded at random for each process.
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -513,8 +516,11 @@ impl<'a> HeapSerializer<'a> {
                     },
                 }
             } else {
-                static APART: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
+                steel_parser::process_state! {
+                    #[state(Runtime)]
+                    static APART: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                }
 
                 let apart = InternedString::from_string(match identity {
                     Some(identity) => format!("##sent-{:016x}-{}", self.origin, identity),

@@ -66,8 +66,11 @@ type DropHandlerChoice = im_lists::handler::DefaultDropHandler;
 #[cfg(not(feature = "without-drop-protection"))]
 type DropHandlerChoice = list_drop_handler::ListDropHandler;
 
-thread_local! {
-    pub static DEPTH: Cell<usize> = const { Cell::new(0) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        pub static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
 }
 
 pub struct GcPointerType;

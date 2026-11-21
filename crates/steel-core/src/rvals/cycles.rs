@@ -853,12 +853,21 @@ pub(crate) mod drop_impls {
 
     use super::*;
 
-    thread_local! {
-        pub static DROP_BUFFER: RefCell<VecDeque<SteelVal>> = RefCell::new(VecDeque::with_capacity(128));
-        /// Values handed over by drops that ran while `DROP_BUFFER` was
-        /// borrowed; the running `IterativeDropHandler` drains them.
-        pub static PENDING: RefCell<Vec<SteelVal>> = const { RefCell::new(Vec::new()) };
-        pub static FORMAT_BUFFER: RefCell<VecDeque<SteelVal>> = RefCell::new(VecDeque::with_capacity(128));
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            pub static DROP_BUFFER: RefCell<VecDeque<SteelVal>> = RefCell::new(VecDeque::with_capacity(128));
+        }
+        #[state(Runtime)]
+        thread_local! {
+            /// Values handed over by drops that ran while `DROP_BUFFER` was
+            /// borrowed; the running `IterativeDropHandler` drains them.
+            pub static PENDING: RefCell<Vec<SteelVal>> = const { RefCell::new(Vec::new()) };
+        }
+        #[state(Runtime)]
+        thread_local! {
+            pub static FORMAT_BUFFER: RefCell<VecDeque<SteelVal>> = RefCell::new(VecDeque::with_capacity(128));
+        }
     }
 
     impl Drop for SteelVector {
@@ -1306,9 +1315,12 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
             if !self.moved_threads && self.drop_buffer.len() > 20 {
                 self.moved_threads = true;
 
-                static DROP_THREAD: once_cell::sync::Lazy<
-                    crossbeam_channel::Sender<OwnedIterativeDropHandler>,
-                > = once_cell::sync::Lazy::new(start_background_drop_thread);
+                steel_parser::process_state! {
+                    #[state(Runtime)]
+                    static DROP_THREAD: once_cell::sync::Lazy<
+                        crossbeam_channel::Sender<OwnedIterativeDropHandler>,
+                    > = once_cell::sync::Lazy::new(start_background_drop_thread);
+                }
 
                 fn start_background_drop_thread(
                 ) -> crossbeam_channel::Sender<OwnedIterativeDropHandler> {
@@ -2085,13 +2097,28 @@ pub(crate) trait BreadthFirstSearchSteelValReferenceVisitor2<'a> {
     fn visit_pair(&mut self, pair: &'a Pair) -> Self::Output;
 }
 
-thread_local! {
-    static LEFT_QUEUE: RefCell<Vec<SteelVal>> = RefCell::new(Vec::with_capacity(128));
-    static RIGHT_QUEUE: RefCell<Vec<SteelVal>> = RefCell::new(Vec::with_capacity(128));
-    static VISITED_SET: RefCell<FxHashSet<((usize, usize), (usize, usize))>> = RefCell::new(FxHashSet::default());
-    // The pairs added by comparisons that started inside another one, in order.
-    static VISITED_NESTED: RefCell<Vec<((usize, usize), (usize, usize))>> = const { RefCell::new(Vec::new()) };
-    static EQ_DEPTH: Cell<usize> = const { Cell::new(0) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static LEFT_QUEUE: RefCell<Vec<SteelVal>> = RefCell::new(Vec::with_capacity(128));
+    }
+    #[state(Runtime)]
+    thread_local! {
+        static RIGHT_QUEUE: RefCell<Vec<SteelVal>> = RefCell::new(Vec::with_capacity(128));
+    }
+    #[state(Runtime)]
+    thread_local! {
+        static VISITED_SET: RefCell<FxHashSet<((usize, usize), (usize, usize))>> = RefCell::new(FxHashSet::default());
+    }
+    #[state(Runtime)]
+    thread_local! {
+        // The pairs added by comparisons that started inside another one, in order.
+        static VISITED_NESTED: RefCell<Vec<((usize, usize), (usize, usize))>> = const { RefCell::new(Vec::new()) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        static EQ_DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
 }
 
 fn increment_eq_depth() {

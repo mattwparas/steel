@@ -528,13 +528,19 @@ fn gc_max_headroom() -> usize {
 
 // TODO: Do these roots needs to be truly global?
 // Replace this with a lazy static
-thread_local! {
-    static ROOTS: RefCell<Roots> = RefCell::new(Roots::default());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static ROOTS: RefCell<Roots> = RefCell::new(Roots::default());
+    }
 }
 
 // stash roots in the global area
-#[cfg(feature = "sync")]
-static GLOBAL_ROOTS: Lazy<Mutex<Roots>> = Lazy::new(|| Mutex::new(Roots::default()));
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static GLOBAL_ROOTS: Lazy<Mutex<Roots>> = Lazy::new(|| Mutex::new(Roots::default()));
+}
 
 #[derive(Default)]
 pub struct Roots {
@@ -633,8 +639,11 @@ fn slot_is_free<T: Clone + core::fmt::Debug + PartialEq + Eq>(slot: &HeapElement
     !slot_is_reachable(slot) && steel_rc::weak::Arc::weak_count(slot) == 0
 }
 
-#[cfg(feature = "sync")]
-static MARKER: std::sync::LazyLock<ParallelMarker> = std::sync::LazyLock::new(ParallelMarker::new);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static MARKER: std::sync::LazyLock<ParallelMarker> = std::sync::LazyLock::new(ParallelMarker::new);
+}
 
 #[cfg(feature = "sync")]
 struct Registration {
@@ -670,10 +679,13 @@ impl WillState {
     }
 }
 
-/// Every live will executor, so a collection can find what they hold.
-#[cfg(feature = "sync")]
-static WILL_EXECUTORS: Lazy<Mutex<Vec<std::sync::Weak<WillState>>>> =
-    Lazy::new(|| Mutex::new(Vec::new()));
+steel_parser::process_state! {
+    #[state(Runtime)]
+    /// Every live will executor, so a collection can find what they hold.
+    #[cfg(feature = "sync")]
+    static WILL_EXECUTORS: Lazy<Mutex<Vec<std::sync::Weak<WillState>>>> =
+        Lazy::new(|| Mutex::new(Vec::new()));
+}
 
 /// A will executor, as in Racket. A registered value becomes ready at the
 /// collection that finds nothing else reaching it, and its will is then run
@@ -750,17 +762,26 @@ fn will_executors_on(heap: usize) -> Vec<Arc<WillState>> {
 // Held by a collection from before it marks until it has decided which wills
 // are ready, so that two heaps collecting at once don't read each other's
 // answers.
-#[cfg(feature = "sync")]
-static WILL_TURN: Mutex<()> = Mutex::new(());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static WILL_TURN: Mutex<()> = Mutex::new(());
+}
 
 // The registered values a mark under way is looking out for.
-#[cfg(feature = "sync")]
-static WATCHED: Mutex<Option<Arc<Watched>>> = Mutex::new(None);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static WATCHED: Mutex<Option<Arc<Watched>>> = Mutex::new(None);
+}
 
 // Whether `WATCHED` holds anything, so a mark with no wills to decide
 // doesn't take the lock.
-#[cfg(feature = "sync")]
-static WATCHING: AtomicBool = AtomicBool::new(false);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+}
 
 /// The reference counted values that are registered and waiting, each with
 /// whether the mark has come across it. A mark records what it reaches only
@@ -1599,9 +1620,12 @@ pub struct WeakBox {
 
 // Every weak box that may still hold something, for a collection to go
 // through.
-#[cfg(feature = "sync")]
-static WEAK_BOXES: Mutex<Vec<std::sync::Weak<SpinLock<Option<WeaklyHeld>>>>> =
-    Mutex::new(Vec::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static WEAK_BOXES: Mutex<Vec<std::sync::Weak<SpinLock<Option<WeaklyHeld>>>>> =
+        Mutex::new(Vec::new());
+}
 
 // Empties the weak boxes whose value nothing else holds. Until a box is
 // emptied its value still holds whatever it refers to, which would keep a
@@ -1637,9 +1661,12 @@ impl Custom for WeakBox {}
 // How many weak boxes hold each reference counted value, by its address. A
 // weak box has a reference of its own, which is not one that keeps the value
 // alive or keeps a will from being ready.
-#[cfg(feature = "sync")]
-static WEAKLY_BOXED: Lazy<Mutex<rustc_hash::FxHashMap<usize, Arc<AtomicUsize>>>> =
-    Lazy::new(|| Mutex::new(rustc_hash::FxHashMap::default()));
+steel_parser::process_state! {
+    #[state(Runtime)]
+    #[cfg(feature = "sync")]
+    static WEAKLY_BOXED: Lazy<Mutex<rustc_hash::FxHashMap<usize, Arc<AtomicUsize>>>> =
+        Lazy::new(|| Mutex::new(rustc_hash::FxHashMap::default()));
+}
 
 // What a weak box holds.
 struct WeaklyHeld {
@@ -1782,7 +1809,10 @@ pub fn weak_box_value(
 // This should be _relatively_ straightforward. When allocating a value, send it on the destructor
 // thread.
 fn next_free_list_id() -> u32 {
-    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+    }
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -1804,8 +1834,11 @@ fn spare_handles() -> usize {
     crate::config::config().gc_spare_handles
 }
 
-thread_local! {
-    static SPARE_BOXES: RefCell<Vec<SpareHandle<SteelVal>>> = const { RefCell::new(Vec::new()) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static SPARE_BOXES: RefCell<Vec<SpareHandle<SteelVal>>> = const { RefCell::new(Vec::new()) };
+    }
 }
 
 #[derive(Debug)]
@@ -2773,12 +2806,15 @@ impl Drop for SpareStructs {
 // Structs with more fields than this go back to the heap.
 const SPARE_STRUCT_LENGTHS: usize = 9;
 
-thread_local! {
-    static SPARE_STRUCTS: RefCell<SpareStructs> = const {
-        RefCell::new(SpareStructs {
-            by_len: [const { Vec::new() }; SPARE_STRUCT_LENGTHS],
-        })
-    };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static SPARE_STRUCTS: RefCell<SpareStructs> = const {
+            RefCell::new(SpareStructs {
+                by_len: [const { Vec::new() }; SPARE_STRUCT_LENGTHS],
+            })
+        };
+    }
 }
 
 /// Called when the last handle to a mutable struct went away and it has
@@ -2823,7 +2859,10 @@ pub(crate) fn retire_mutable_struct(cell: MutableStructCell) -> bool {
 // The flag is set by the thread that starts the second one, before it starts.
 // That thread is in the call that does so, which is not in the middle of
 // using a cell.
-static CELLS_SHARED: AtomicBool = AtomicBool::new(false);
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static CELLS_SHARED: AtomicBool = AtomicBool::new(false);
+}
 
 /// Whether more than one thread has ever run, so that cells have to be locked.
 #[inline(always)]
@@ -2999,7 +3038,10 @@ struct AwaitedBatch {
     open: bool,
 }
 
-static AWAITED: Mutex<Vec<AwaitedBatch>> = Mutex::new(Vec::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static AWAITED: Mutex<Vec<AwaitedBatch>> = Mutex::new(Vec::new());
+}
 
 // Closes the requests whose threads have all checked in, and drops the
 // batches among them that this thread put aside.
@@ -3050,12 +3092,18 @@ fn resolve_awaited(any: bool) {
 // How many values a thread puts aside before it asks the others to check in.
 const DEFERRED_DROP_BACKLOG: usize = 4096;
 
-static MUTATORS: Mutex<Vec<Mutator>> = Mutex::new(Vec::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static MUTATORS: Mutex<Vec<Mutator>> = Mutex::new(Vec::new());
+}
 
 // Values other threads put aside and exited before they could drop, with
 // the family each thread was in. Only that family's threads read them, so
 // only a thread of that family knows when nothing is.
-static ORPHANED_DROPS: Mutex<Vec<(Option<usize>, Vec<Deferred>)>> = Mutex::new(Vec::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static ORPHANED_DROPS: Mutex<Vec<(Option<usize>, Vec<Deferred>)>> = Mutex::new(Vec::new());
+}
 
 // How many values a thread puts aside between attempts to drop them.
 const DEFERRED_DROP_BATCH: usize = 64;
@@ -3103,14 +3151,21 @@ impl Drop for DeferredDrops {
     }
 }
 
-thread_local! {
-    // The slot this thread publishes its own context in.
-    static MY_SAFEPOINT_SLOT: Cell<usize> = const { Cell::new(0) };
-
-    // The slot and count of the engine this thread last ran.
-    static MY_RUNNING: RefCell<Option<(usize, Arc<MutatorState>)>> = const { RefCell::new(None) };
-
-    static DEFERRED_DROPS: RefCell<DeferredDrops> = const { RefCell::new(DeferredDrops(Vec::new())) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // The slot this thread publishes its own context in.
+        static MY_SAFEPOINT_SLOT: Cell<usize> = const { Cell::new(0) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        // The slot and count of the engine this thread last ran.
+        static MY_RUNNING: RefCell<Option<(usize, Arc<MutatorState>)>> = const { RefCell::new(None) };
+    }
+    #[state(Runtime)]
+    thread_local! {
+        static DEFERRED_DROPS: RefCell<DeferredDrops> = const { RefCell::new(DeferredDrops(Vec::new())) };
+    }
 }
 
 // The running count for a slot, adding the slot if it isn't known yet.
@@ -3438,7 +3493,10 @@ pub(crate) fn clear_shared(vector: &mut HeapVec) {
 
 // Structs made where the heap wasn't at hand, waiting to join the list of
 // the heap they were made for.
-static DETACHED_STRUCTS: Mutex<Vec<MutableStructCell>> = Mutex::new(Vec::new());
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static DETACHED_STRUCTS: Mutex<Vec<MutableStructCell>> = Mutex::new(Vec::new());
+}
 
 /// A mutable struct for the heap list `owner`, made without access to that
 /// heap. The list picks it up at its next collection. Until then no mark
@@ -4457,8 +4515,11 @@ fn box_release_direct_enabled() -> bool {
 // the iterative work list.
 const RELEASE_DIRECT_DEPTH: u32 = 32;
 
-thread_local! {
-    static RELEASE_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static RELEASE_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
 }
 
 /// Drops `value` in place while releases are shallowly nested, and hands it to
@@ -4977,21 +5038,27 @@ pub(crate) mod ffi_borrows {
         addresses: [AtomicUsize; CAPACITY],
     }
 
-    static THREADS: Mutex<Vec<Weak<ThreadBorrows>>> = Mutex::new(Vec::new());
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        static THREADS: Mutex<Vec<Weak<ThreadBorrows>>> = Mutex::new(Vec::new());
+    }
 
-    thread_local! {
-        static BORROWS: Arc<ThreadBorrows> = {
-            let borrows = Arc::new(ThreadBorrows {
-                len: AtomicUsize::new(0),
-                addresses: [const { AtomicUsize::new(0) }; CAPACITY],
-            });
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            static BORROWS: Arc<ThreadBorrows> = {
+                let borrows = Arc::new(ThreadBorrows {
+                    len: AtomicUsize::new(0),
+                    addresses: [const { AtomicUsize::new(0) }; CAPACITY],
+                });
 
-            let mut threads = THREADS.lock();
-            threads.retain(|thread| thread.strong_count() > 0);
-            threads.push(Arc::downgrade(&borrows));
+                let mut threads = THREADS.lock();
+                threads.retain(|thread| thread.strong_count() > 0);
+                threads.push(Arc::downgrade(&borrows));
 
-            borrows
-        };
+                borrows
+            };
+        }
     }
 
     pub(crate) fn push(address: usize) -> bool {
@@ -5365,7 +5432,10 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
         self.push_back(&guard.root);
     }
 
-    fn visit_boxed_value(&mut self, boxed_value: &crate::values::lock::SpinLock<SteelVal>) -> Self::Output {
+    fn visit_boxed_value(
+        &mut self,
+        boxed_value: &crate::values::lock::SpinLock<SteelVal>,
+    ) -> Self::Output {
         let guard = boxed_value.read();
         self.save(guard.clone());
         self.push_back(&guard);

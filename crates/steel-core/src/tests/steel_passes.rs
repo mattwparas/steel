@@ -237,9 +237,12 @@ fn analysis_queries() {
         "##,
     );
     assert_eq!(
-        run(&mut engine, r##"(define (probe-target a b) (+ a a)) "facts""##)
-            .unwrap()
-            .to_string(),
+        run(
+            &mut engine,
+            r##"(define (probe-target a b) (+ a a)) "facts""##
+        )
+        .unwrap()
+        .to_string(),
         "(2 0 #true #false 2 #false local #true refused)"
     );
 }
@@ -259,11 +262,17 @@ fn or_bindings_match_the_rust_version() {
     let mut engine = Engine::new();
     engine.set_compiler_pass_mode("or-bindings", PassMode::Compare);
     engine.set_compiler_pass_compare_fails(true);
-    assert_eq!(run(&mut engine, ORS).unwrap().to_string(), "(2 #true 7 #true 9 0)");
+    assert_eq!(
+        run(&mut engine, ORS).unwrap().to_string(),
+        "(2 #true 7 #true 9 0)"
+    );
 
     let mut engine = Engine::new();
     engine.set_compiler_pass_mode("or-bindings", PassMode::Steel);
-    assert_eq!(run(&mut engine, ORS).unwrap().to_string(), "(2 #true 7 #true 9 0)");
+    assert_eq!(
+        run(&mut engine, ORS).unwrap().to_string(),
+        "(2 #true 7 #true 9 0)"
+    );
 }
 
 #[test]
@@ -311,13 +320,20 @@ fn lower_rest_and_hoist_car_match_their_rust_versions() {
         let mut engine = Engine::new();
         engine.set_compiler_pass_mode(pass, PassMode::Compare);
         engine.set_compiler_pass_compare_fails(true);
-        assert_eq!(run(&mut engine, REST_AND_LOOPS).unwrap().to_string(), REST_AND_LOOPS_RESULT, "{pass}");
+        assert_eq!(
+            run(&mut engine, REST_AND_LOOPS).unwrap().to_string(),
+            REST_AND_LOOPS_RESULT,
+            "{pass}"
+        );
     }
 
     let mut engine = Engine::new();
     engine.set_compiler_pass_mode("lower-rest", PassMode::Steel);
     engine.set_compiler_pass_mode("hoist-car", PassMode::Steel);
-    assert_eq!(run(&mut engine, REST_AND_LOOPS).unwrap().to_string(), REST_AND_LOOPS_RESULT);
+    assert_eq!(
+        run(&mut engine, REST_AND_LOOPS).unwrap().to_string(),
+        REST_AND_LOOPS_RESULT
+    );
 }
 
 #[test]
