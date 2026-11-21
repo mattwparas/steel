@@ -3879,6 +3879,69 @@ fn transformers_run_once_and_wait_for_answers() {
     );
 }
 
+// What a waiting transformer holds survives collections that answering it runs
+#[test]
+fn a_waiting_transformer_keeps_its_values_through_collections() {
+    let mut engine = transformer_engine();
+    engine.register_steel_module(
+        "tf/keeps".to_owned(),
+        r#"(provide kept)
+           (require (for-syntax "steel/require-transform"))
+           (begin-for-syntax
+             (define (churn)
+               (#%gc-collect)
+               (let loop ([i 0] [acc '()])
+                 (if (= i 2000)
+                     (length acc)
+                     (loop (+ i 1) (cons (mutable-vector i i) (cons (box i) acc)))))
+               (#%gc-collect))
+             (define seen #f))
+           (define-syntax churning
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ spec) (churn) (expand-import #'spec)]))))
+           (define-syntax keeping
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ spec)
+                   (let ([v (mutable-vector (box 1) (box 2))])
+                     (let-values ([(imports sources) (expand-import #'(churning spec))])
+                       (set! seen (list (unbox (vector-ref v 0)) (unbox (vector-ref v 1))))
+                       (values imports sources)))]))))
+           (require (keeping (only-in "tf/s" str-a)))
+           (define-syntax (seen-values stx) (datum->syntax stx (list 'quote seen)))
+           (define kept (seen-values))"#
+            .to_owned(),
+    );
+    assert_eq!(
+        last(&mut engine, r#"(require "tf/keeps") kept"#).to_string(),
+        "(1 2)"
+    );
+}
+
+// A spec whose transformer asks about itself fails instead of expanding forever
+#[test]
+fn a_transformer_asking_about_itself_fails() {
+    let mut engine = transformer_engine();
+    engine.register_steel_module(
+        "tf/loops".to_owned(),
+        r#"(provide x)
+           (require (for-syntax "steel/require-transform"))
+           (define-syntax loop-spec
+             (make-require-transformer
+              (lambda (stx) (expand-import #'(loop-spec)))))
+           (require (loop-spec))
+           (define x 1)"#
+            .to_owned(),
+    );
+    let err = engine
+        .compile_and_run_raw_program(r#"(require "tf/loops") x"#)
+        .unwrap_err();
+    assert!(err.to_string().contains("don't finish"), "{err}");
+}
+
 #[test]
 fn transformer_questions_outside_a_spec() {
     let mut engine = transformer_engine();

@@ -3694,9 +3694,12 @@ impl Kernel {
             ..
         } = *suspension;
         let answer = spec_requests::resume_value(answer)?;
+        // Looked up first: only `finish_expansion` pops the input
+        let resume = self.engine.extract_value("#%resume-transformer")?;
         let input = finish.input.take().unwrap();
         MACRO_INPUTS.with(|x| x.borrow_mut().push(input));
-        let resume = self.engine.extract_value("#%resume-transformer")?;
+        // Rooted by the call's arguments from here
+        let continuation = continuation.value().clone();
         let result = self.call_transformer(resume, vec![continuation, answer], &finish.environment, true);
         self.finish_expansion(result, finish, mangler)
     }
@@ -3931,6 +3934,13 @@ impl Kernel {
         // them as context
         let syntax_objects = crate::rvals::with_list_scopes(&syntax_objects, &use_scopes, use_site);
 
+        // Looked up first: only `finish_expansion` pops the input
+        let run = if suspendable {
+            Some(self.engine.extract_value("#%run-transformer")?)
+        } else {
+            None
+        };
+
         MACRO_INPUTS.with(|x| {
             x.borrow_mut().push(MacroInput {
                 use_site,
@@ -3939,11 +3949,11 @@ impl Kernel {
             })
         });
 
-        let result = if suspendable {
-            let run = self.engine.extract_value("#%run-transformer")?;
-            self.call_transformer(run, vec![function, syntax_objects], environment, true)
-        } else {
-            self.call_transformer(function, vec![syntax_objects], environment, false)
+        let result = match run {
+            Some(run) => {
+                self.call_transformer(run, vec![function, syntax_objects], environment, true)
+            }
+            None => self.call_transformer(function, vec![syntax_objects], environment, false),
         };
 
         let finish = Finish {
@@ -3966,8 +3976,14 @@ impl Kernel {
     ) -> Result<Expansion> {
         let mut input = MACRO_INPUTS.with(|x| x.borrow_mut().pop()).unwrap();
 
-        if let Some(request) = spec_requests::take_suspended() {
-            let continuation = result?;
+        // A request whose escape failed, and was caught, is left behind: the transformer
+        // returned normally
+        let request = spec_requests::take_suspended()
+            .filter(|_| matches!(result, Ok(SteelVal::ContinuationFunction(_))));
+        if let Some(request) = request {
+            // Only Rust holds it while it waits, so a collection the answer runs has to
+            // see what its stack refers to
+            let continuation = result?.as_rooted();
             finish.input = Some(input);
             return Ok(Expansion::Suspended(Box::new(Suspension {
                 request,
@@ -4072,7 +4088,7 @@ impl Kernel {
 /// A transformer waiting for the compiler's answer to what it asked
 pub(crate) struct Suspension {
     pub(crate) request: SpecRequest,
-    continuation: SteelVal,
+    continuation: crate::values::closed::RootedSteelVal,
     finish: Finish,
     // The macro module whose mangler finishing it uses, when it's taken from the kernel's table
     prefix: Option<CompactString>,

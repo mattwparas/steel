@@ -104,7 +104,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 // the lock in `clean` keeps processes apart.
 fn maybe_clean(dir: &Path, interval: Duration, limits: Limits) {
     steel_parser::process_state! {
-        #[state(PerCompile, local)]
+        #[state(Runtime)]
         static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     }
     let marker = dir.join(LAST_CLEANUP);

@@ -1073,11 +1073,10 @@ impl ModuleManager {
 
         if let Some(kernel) = kernel.as_mut() {
             // A require of the program's that comes later shares its instances
-            let mut instantiated = if self.late_require {
-                core::mem::take(&mut self.top_level_instances)
-            } else {
-                FxHashMap::default()
-            };
+            if !self.late_require {
+                self.top_level_instances.clear();
+            }
+            let instantiated = &mut self.top_level_instances;
 
             for require_object in require_objects.iter().filter(|x| x.for_syntax) {
                 let path = require_object.path.get_path().into_owned();
@@ -1100,7 +1099,7 @@ impl ModuleManager {
                     require_object,
                     true,
                     &macros,
-                    &mut instantiated,
+                    instantiated,
                 )?;
 
                 for import in instance.imports {
@@ -1110,7 +1109,6 @@ impl ModuleManager {
 
                 kernel.add_phase1_macros("top-level", macros, procedural, instance.renames);
             }
-            self.top_level_instances = instantiated;
         }
 
         // TODO: Move this to the lower level as well

@@ -379,6 +379,10 @@ pub(crate) const MAX_EXPANSION_DEPTH: usize = 32768;
 #[cfg(not(feature = "stacker"))]
 pub(crate) const MAX_EXPANSION_DEPTH: usize = 512;
 
+// How deeply specs that transformers ask about can nest. Each level runs a transformer, which
+// takes much more stack than a macro expansion.
+const MAX_SPEC_NESTING: usize = 64;
+
 // How many expansions the first pass over a body form does before leaving the rest to the
 // body's expansion
 const MAX_HEAD_EXPANSIONS: usize = 256;
@@ -439,6 +443,7 @@ pub fn expand(
         template_imports: &[],
         prelude_base: 0,
         answerer: None,
+        spec_nesting: 0,
     };
     expander.visit(expr)?;
 
@@ -549,6 +554,7 @@ pub fn expand_with_source_id(
         template_imports: &[],
         prelude_base: 0,
         answerer: None,
+        spec_nesting: 0,
     };
 
     expander.visit(expr)?;
@@ -2775,6 +2781,8 @@ pub struct Expander<'a> {
     // Answers what a require or provide spec's transformers ask that needs modules. With one,
     // a transformer that asks waits for the answer (`spec_requests`).
     answerer: Option<&'a mut dyn crate::parser::spec_requests::SpecAnswerer>,
+    // How many specs a transformer asked about are being expanded inside each other
+    spec_nesting: usize,
 }
 
 #[derive(Debug)]
@@ -2862,6 +2870,7 @@ impl<'a> Expander<'a> {
             template_imports: &[],
             prelude_base: 0,
             answerer: None,
+            spec_nesting: 0,
         }
     }
 }
@@ -2898,6 +2907,7 @@ impl<'a> Expander<'a> {
             template_imports: &[],
             prelude_base: 0,
             answerer: None,
+            spec_nesting: 0,
         }
     }
 
@@ -3395,6 +3405,11 @@ impl<'a> Expander<'a> {
 
     // Expands a spec a transformer asked about, in the middle of expanding the one it's in
     fn expand_nested(&mut self, spec: &mut ExprKind) -> Result<()> {
+        if self.spec_nesting >= MAX_SPEC_NESTING {
+            stop!(BadSyntax => "require spec transformers don't finish: they ask about specs nested too deeply";
+                crate::parser::span_visitor::get_span(spec));
+        }
+        self.spec_nesting += 1;
         let saved = (
             self.top_level,
             self.body_form,
@@ -3414,6 +3429,7 @@ impl<'a> Expander<'a> {
             self.head_expanded,
             self.head_covered,
         ) = saved;
+        self.spec_nesting -= 1;
         result
     }
 
