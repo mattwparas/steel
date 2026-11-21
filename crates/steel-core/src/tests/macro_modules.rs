@@ -3921,6 +3921,49 @@ fn a_waiting_transformer_keeps_its_values_through_collections() {
     );
 }
 
+// A transformer can't wait for an answer inside a builtin's callback, which can't be resumed.
+// It's told so where it asks, and can catch it there.
+#[test]
+fn transformers_cant_wait_inside_transduce() {
+    let mut engine = transformer_engine();
+    let module = |fallback: bool| {
+        format!(
+            r#"(provide str-a)
+               (require (for-syntax "steel/require-transform"))
+               (define-syntax under
+                 (make-require-transformer
+                  (lambda (stx)
+                    (syntax-case stx ()
+                      [(_ spec)
+                       (let ([ask (lambda (s) (call-with-values (lambda () (expand-import s)) cons))])
+                         (let ([got {}])
+                           (values (car got) (cdr got))))]))))
+               (require (under (only-in "tf/s" str-a)))"#,
+            if fallback {
+                "(with-handler (lambda (e) (ask #'spec))
+                               (car (#%prim.transduce (list #'spec) (mapping ask) (into-list))))"
+            } else {
+                "(car (#%prim.transduce (list #'spec) (mapping ask) (into-list)))"
+            }
+        )
+    };
+    engine.register_steel_module("tf/under".to_owned(), module(false));
+    let err = engine
+        .compile_and_run_raw_program(r#"(require "tf/under") str-a"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("expand-import: can't wait for the compiler's answer inside a function called by #%prim.transduce"),
+        "{err}"
+    );
+
+    engine.register_steel_module("tf/under-caught".to_owned(), module(true));
+    assert_eq!(
+        last(&mut engine, r#"(require "tf/under-caught") str-a"#).to_string(),
+        "1"
+    );
+}
+
 // A spec whose transformer asks about itself fails instead of expanding forever
 #[test]
 fn a_transformer_asking_about_itself_fails() {

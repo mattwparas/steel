@@ -380,6 +380,9 @@ pub struct SteelThread {
     // that have not returned, outermost first. See `NativeEntry`.
     pub(crate) native_entries: Vec<u64>,
     native_entries_made: u64,
+    // The builtins running here that call back into Steel, innermost last, with how many runs
+    // there were when each started, for errors that name them
+    pub(crate) native_callers: Vec<(usize, &'static str)>,
     // Goes into the high bits of each one's number, so that no two threads
     // make the same number.
     native_entry_prefix: u64,
@@ -1123,6 +1126,7 @@ impl SteelThread {
             pending_roots: Vec::new(),
             native_entries: Vec::new(),
             native_entries_made: 0,
+            native_callers: Vec::new(),
             native_entry_prefix: next_native_entry_prefix(),
             escaping: None,
             entered_roots: Vec::new(),
@@ -1886,6 +1890,7 @@ impl SteelThread {
         self.native_entries.clear();
         self.native_entries_made = 0;
         self.native_entry_prefix = next_native_entry_prefix();
+        self.native_callers.clear();
         self.escaping = None;
     }
 
@@ -1979,6 +1984,24 @@ impl ContinuationMark {
             Some(closed)
         } else {
             None
+        }
+    }
+}
+
+impl VmCore<'_> {
+    /// The builtin that started the run this is since `continuation` was captured, if one did:
+    /// calling it from here unwinds that builtin's native code, and it can't be resumed after
+    pub(crate) fn native_call_since(&self, continuation: &SteelVal) -> Option<&'static str> {
+        match continuation {
+            SteelVal::ContinuationFunction(c) if c.entry() != self.thread.current_entry() => {
+                // Only when this run is the one its callback started
+                let runs = self.thread.native_entries.len();
+                Some(match self.thread.native_callers.last() {
+                    Some((started, name)) if started + 1 == runs => name,
+                    _ => "a native function",
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -2315,7 +2338,11 @@ impl<'a> VmContext for VmCore<'a> {
         span: Option<Span>,
     ) -> Result<SteelVal> {
         let span = span.unwrap_or_default();
-        self.transduce(ops, root, reducer, &span)
+        let runs = self.thread.native_entries.len();
+        self.thread.native_callers.push((runs, "#%prim.transduce"));
+        let result = self.transduce(ops, root, reducer, &span);
+        self.thread.native_callers.pop();
+        result
     }
 }
 

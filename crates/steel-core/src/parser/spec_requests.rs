@@ -41,7 +41,15 @@ pub(crate) trait SpecAnswerer {
 }
 
 // `#%spec-check`: takes a transformer's request, before `#%spec-answer` waits for its answer
-pub(crate) fn spec_check(kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
+#[steel_derive::context(name = "#%spec-check", arity = Exact(2))]
+pub(crate) fn spec_check(
+    ctx: &mut crate::steel_vm::vm::VmCore,
+    args: &[SteelVal],
+) -> Option<Result<SteelVal>> {
+    Some(check(ctx, args[0].clone(), args[1].clone()))
+}
+
+fn check(ctx: &crate::steel_vm::vm::VmCore, kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
     let kind = match &kind {
         SteelVal::SymbolV(s) => s.to_string(),
         _ => stop!(TypeMismatch => "#%spec-answer expects a symbol, found: {}", kind),
@@ -55,6 +63,12 @@ pub(crate) fn spec_check(kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
     };
     if !SUSPENDABLE.get() {
         stop!(Generic => "{}: only available while a require or provide spec expands", name)
+    }
+    // Waiting leaves through the native code in between, and nothing could go back into it
+    if let Some(host) = TRANSFORMER_HOST.with(|x| x.borrow().clone()) {
+        if let Some(caller) = ctx.native_call_since(&host) {
+            stop!(Generic => "{}: can't wait for the compiler's answer inside a function called by {}; ask outside of it", name, caller)
+        }
     }
     SUSPENDED.with(|x| *x.borrow_mut() = Some(request));
     Ok(SteelVal::Void)

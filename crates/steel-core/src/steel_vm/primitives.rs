@@ -3788,7 +3788,7 @@ fn syntax_module() -> BuiltInModule {
         .register_fn("#%with-syntax-match", with_syntax_match)
         .register_fn("#%syntax-case-match", syntax_case_match)
         .register_fn("#%struct-info", struct_info_of)
-        .register_fn("#%spec-check", crate::parser::spec_requests::spec_check)
+        .register_native_fn_definition(crate::parser::spec_requests::SPEC_CHECK_DEFINITION)
         .register_fn("#%transformer-host", crate::parser::spec_requests::host)
         .register_fn("#%set-transformer-host!", crate::parser::spec_requests::set_host)
         .register_fn(
