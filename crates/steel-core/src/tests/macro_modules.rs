@@ -2493,6 +2493,32 @@ fn a_module_procedural_template_defines_a_procedural_macro() {
     );
 }
 
+// A require a macro writes at the top level gives macros after it the same bindings to compare
+// literals with as one written there
+#[test]
+fn literals_compare_bindings_after_a_require_a_macro_wrote() {
+    let mut engine = engine();
+    engine.register_steel_module(
+        "literals/lib".to_owned(),
+        r#"(provide mac item)
+           (define item 'item-value)
+           (define-syntax mac (syntax-rules (item) [(_ item) 'literal] [(_ x) 'other]))"#
+            .to_owned(),
+    );
+
+    assert_eq!(
+        last(
+            &mut engine,
+            r#"(define-syntax require-lib
+                 (syntax-rules () [(_ spec) (require spec)]))
+               (require-lib (prefix-in p: "literals/lib"))
+               (list (p:mac p:item) (p:mac item))"#
+        )
+        .to_string(),
+        "(literal other)"
+    );
+}
+
 // Literals and free-identifier=? compare bindings: a module's own global of the literal's name
 // is the literal, a renamed import of it is too, and the user's own definition isn't
 #[test]
@@ -3789,6 +3815,67 @@ fn transformers_asking_about_hundreds_of_modules() {
         )
         .to_string(),
         "kept"
+    );
+}
+
+// A transformer waits for what it asks where it asked, as in Racket: it isn't run again once
+// the answer is known
+#[test]
+fn transformers_run_once_and_wait_for_answers() {
+    let mut engine = transformer_engine();
+    engine.register_steel_module(
+        "tf/waits".to_owned(),
+        r#"(provide seen nested caught)
+           (require (for-syntax "steel/require-transform"))
+           (begin-for-syntax
+             (define runs 0)
+             (define mode (make-parameter 'outer)))
+           ;; Counts its runs before it asks
+           (define-syntax counting
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ spec)
+                   (set! runs (+ runs 1))
+                   (expand-import #'spec)]))))
+           (define-syntax (runs-so-far stx) (datum->syntax stx runs))
+           ;; Keeps the imports named by the parameter's value, as it is where it's expanded
+           (define-syntax by-mode
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ spec)
+                   (let-values ([(imports sources) (expand-import #'spec)])
+                     (values (filter (lambda (i) (equal? (syntax-e (import-local-id i)) (mode)))
+                                     imports)
+                             sources))]))))
+           ;; Asks about a spec that uses `by-mode`, with the parameter set
+           (define-syntax with-mode
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ m spec)
+                   (parameterize ([mode (syntax-e #'m)])
+                     (expand-import #'(by-mode spec)))]))))
+           ;; A failed answer is raised where it was asked
+           (define-syntax or-else
+             (make-require-transformer
+              (lambda (stx)
+                (syntax-case stx ()
+                  [(_ spec fallback)
+                   (with-handler (lambda (e) (expand-import #'fallback))
+                                 (expand-import #'spec))]))))
+           (require (counting (only-in "tf/s" str-a)))
+           (define seen (runs-so-far))
+           (require (with-mode str-b "tf/s"))
+           (define nested str-b)
+           (require (or-else "tf/no-such-module" "tf/o"))
+           (define caught other)"#
+            .to_owned(),
+    );
+    assert_eq!(
+        last(&mut engine, r#"(require "tf/waits") (list seen nested caught)"#).to_string(),
+        "(1 2 30)"
     );
 }
 

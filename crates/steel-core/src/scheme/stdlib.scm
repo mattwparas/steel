@@ -91,6 +91,29 @@
 (define (#%syntax-binding-kind)
   (hash))
 
+;; A transformer's question to the compiler (see `spec_requests`). The transformer waits where
+;; it asked: it escapes to the kernel with a continuation that resumes it, without leaving its
+;; dynamic extent, and the kernel resumes it with (#t answer) or (#f error). The kernel keeps
+;; what to escape to (`#%transformer-host`) for each call.
+(define (#%spec-answer kind value)
+  (#%spec-check kind value)
+  (let ([answer (#%prim.call/cc (lambda (resume) ((#%transformer-host) resume)))])
+    (if (car answer)
+        (cadr answer)
+        (raise-error (cadr answer)))))
+
+;; Calls a transformer that can ask. Returns what it returns, or the continuation to resume it
+;; with once it has asked.
+(define (#%run-transformer transformer input)
+  (#%prim.call/cc (lambda (host)
+                    (#%set-transformer-host! host)
+                    (transformer input))))
+
+(define (#%resume-transformer resume answer)
+  (#%prim.call/cc (lambda (host)
+                    (#%set-transformer-host! host)
+                    (resume answer))))
+
 (define #%global-will-executor (#%prim.make-will-executor))
 
 (define #%will-executor-running (box #f))

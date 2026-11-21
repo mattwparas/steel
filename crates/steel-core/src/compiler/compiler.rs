@@ -1411,6 +1411,10 @@ impl Compiler {
             self.module_manager
                 .require_context(path.as_deref(), &self.search_dirs),
         );
+        // What the program's names refer to is recorded for "top-level", for macros' literals
+        let _current = crate::parser::expand_visitor::CurrentModule::set(
+            InternedString::from_static("top-level"),
+        );
         let variables = self.top_level_variables.clone();
         let expanded = self.expand_top_level_forms(expanded_statements, path);
         if expanded.is_err() {
@@ -1633,63 +1637,42 @@ impl Compiler {
         Ok(())
     }
 
-    fn expand_spec_once(&mut self, spec: &mut ExprKind) -> Result<()> {
-        let required = required_kernel_macros(&mut self.lifted_kernel_environments);
-        crate::parser::expand_visitor::expand_with_kernel(
-            spec,
-            &self.macro_env,
-            GlobalMap::Map(self.symbol_map.map()),
-            crate::parser::expand_visitor::KernelExpander::in_environment(
-                self.kernel.as_mut(),
-                self.builtin_modules.clone(),
-                "top-level",
-            )
-            .with_required(required),
-        )
-        .map(|_| ())
-    }
-
     fn expand_top_level_spec(
         &mut self,
         spec: &ExprKind,
         path: &Option<PathBuf>,
     ) -> Result<Vec<ExprKind>> {
-        use crate::compiler::modules::{
-            expand_answering, expand_spec_requests, not_a_require_spec,
-        };
-        use crate::parser::span_visitor::get_span;
-
-        let specs = expand_answering(
-            self,
-            get_span(spec),
-            |this| {
-                let mut expanded = spec.clone();
-                this.expand_spec_once(&mut expanded)?;
-                let mut specs = Vec::new();
-                crate::compiler::modules::flatten_require_specs(expanded, &mut specs);
-                Ok(specs)
-            },
-            |this, requests| {
-                let pending =
-                    match expand_spec_requests(requests, &mut |x| this.expand_spec_once(x))? {
-                        Ok(pending) => pending,
-                        Err(nested) => {
-                            stop!(BadSyntax => not_a_require_spec(&nested); get_span(&nested))
-                        }
-                    };
-                this.module_manager.answer_pending_specs(
-                    pending,
-                    &mut this.macro_env,
-                    &mut this.kernel,
-                    &mut this.sources,
-                    path.clone(),
-                    this.builtin_modules.clone(),
-                    &this.search_dirs,
-                )?;
-                Ok(true)
-            },
-        )?;
-        Ok(specs.unwrap_or_default())
+        let mut expanded = spec.clone();
+        // The expander holds the kernel, and the module manager answers what the spec's
+        // transformers ask
+        let mut kernel = self.kernel.take();
+        let required = required_kernel_macros(&mut self.lifted_kernel_environments);
+        let mut answerer = self.module_manager.spec_answerer(
+            &self.macro_env,
+            &mut self.sources,
+            path.clone(),
+            self.builtin_modules.clone(),
+            &self.search_dirs,
+        );
+        let result = crate::parser::expand_visitor::expand_spec(
+            &mut expanded,
+            &self.macro_env,
+            GlobalMap::Map(self.symbol_map.map()),
+            crate::parser::expand_visitor::KernelExpander::in_environment(
+                kernel.as_mut(),
+                self.builtin_modules.clone(),
+                "top-level",
+            )
+            .with_required(required),
+            true,
+            &mut answerer,
+        );
+        drop(answerer);
+        self.kernel = kernel;
+        result?;
+        let mut specs = Vec::new();
+        crate::compiler::modules::flatten_require_specs(expanded, &mut specs);
+        Ok(specs)
     }
 
     fn expand_ast(&mut self, exprs: Vec<ExprKind>, path: Option<PathBuf>) -> Result<Vec<ExprKind>> {

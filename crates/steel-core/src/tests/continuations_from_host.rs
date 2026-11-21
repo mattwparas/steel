@@ -306,3 +306,65 @@ fn a_call_refused_for_its_arity_leaves_nothing_behind() {
     assert_eq!(engine.virtual_machine.stack_frames.len(), 0);
     assert_eq!(call(&mut engine, "none", vec![]), SteelVal::IntV(5));
 }
+
+// What the kernel does with a transformer that asks the compiler something (`spec_requests`):
+// it escapes to the host with a continuation that resumes it, and the host answers and resumes
+// it from a later call. Answering can run another such computation that waits too.
+#[test]
+fn computations_wait_for_the_host_one_inside_another() {
+    let mut engine = Engine::new();
+    engine
+        .run(
+            r#"
+            (define host #f)
+            (define (ask x)
+              (#%prim.call/cc (lambda (resume) (host (list 'asked x resume)))))
+            (define (run f x)
+              (#%prim.call/cc (lambda (h) (set! host h) (f x))))
+            (define (resume k v)
+              (#%prim.call/cc (lambda (h) (set! host h) (k v))))
+            (define steps 0)
+            (define (outer x)
+              (set! steps (+ steps 1))
+              (list (ask x) (ask (+ x 1))))
+            (define (inner x) (* 10 (ask x)))
+            "#,
+        )
+        .expect("the program runs");
+
+    fn asked(value: &SteelVal) -> Option<(SteelVal, SteelVal)> {
+        let SteelVal::ListV(items) = value else {
+            return None;
+        };
+        let items: Vec<_> = items.iter().cloned().collect();
+        (items.len() == 3 && items[0] == SteelVal::SymbolV("asked".into()))
+            .then(|| (items[1].clone(), items[2].clone()))
+    }
+
+    // Answers what `f` asks with `answer`, until it's done
+    fn drive(
+        engine: &mut Engine,
+        f: &str,
+        x: isize,
+        answer: &mut dyn FnMut(&mut Engine, SteelVal) -> SteelVal,
+    ) -> SteelVal {
+        let f = engine.extract_value(f).unwrap();
+        let mut result = call(engine, "run", vec![f, SteelVal::IntV(x)]);
+        while let Some((question, k)) = asked(&result) {
+            // Other code runs in the engine before it's resumed
+            engine
+                .run("(define (deep n) (if (= n 0) '() (cons n (deep (- n 1))))) (deep 300)")
+                .expect("the other code runs");
+            let value = answer(engine, question);
+            result = call(engine, "resume", vec![k, value]);
+        }
+        result
+    }
+
+    let result = drive(&mut engine, "outer", 1, &mut |engine, question| {
+        drive(engine, "inner", 0, &mut |_, _| question.clone())
+    });
+    assert_eq!(result.to_string(), "(10 20)");
+    // It ran once, waiting where it asked
+    assert_eq!(int(&engine, "steps"), 1);
+}

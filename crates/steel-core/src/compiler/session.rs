@@ -2,11 +2,10 @@
 //! a thread-local for each value. Each field is reached through a handle of
 //! the name its thread-local had (`CURRENT_MODULE.with(|x| ..)`).
 //!
-//! Fields come in three groups:
+//! Fields come in two groups:
 //! - parameters, set for a dynamic extent and put back after it (Racket's
 //!   `parameterize`). A compile leaves them as it found them.
 //! - tables, filled while the outermost compile runs and emptied when it ends
-//! - kept, which last from one compile to the next
 //!
 //! When the outermost compile ends (`CompileScope`), the tables are emptied and,
 //! with debug assertions, the parameters are checked against what they were
@@ -31,7 +30,6 @@ use crate::rvals::SteelVal;
 pub(crate) enum Group {
     Parameter,
     Table,
-    Kept,
 }
 
 /// A field of this thread's session
@@ -207,11 +205,15 @@ compile_session! {
         RECORD_KERNEL_ENGINE record_kernel_engine: Cell<bool> = Cell::new(false);
         /// The uses of procedural macros being expanded, innermost last
         MACRO_INPUTS macro_inputs: RefCell<Vec<MacroInput>> = RefCell::new(Vec::new());
-        /// Requests for what a require spec names, made while the compiler
-        /// expands a module or a top level require
-        REQUESTS requests: RefCell<Vec<(String, SpecRequest)>> = RefCell::new(Vec::new());
-        /// Whether requests are taken (see `spec_requests::asking`)
-        ASKING asking: Cell<bool> = Cell::new(false);
+        /// Set while an expander that can answer a transformer's requests
+        /// expands a procedural macro use (see `spec_requests`)
+        ACCEPTING accepting: Cell<bool> = Cell::new(false);
+        /// Set while a transformer runs that can wait for an answer
+        SUSPENDABLE suspendable: Cell<bool> = Cell::new(false);
+        /// What the transformer running escapes to when it asks
+        TRANSFORMER_HOST transformer_host: RefCell<Option<SteelVal>> = RefCell::new(None);
+        /// What a transformer that's waiting asked, until the kernel takes it
+        SUSPENDED suspended: RefCell<Option<SpecRequest>> = RefCell::new(None);
 
         // Engines and images
         /// Set while `Engine::new` makes the pass engine's image before any
@@ -266,18 +268,6 @@ compile_session! {
         /// How many template prefixes each module being compiled has made
         MODULE_TEMPLATE_PREFIXES module_template_prefixes: RefCell<FxHashMap<PathBuf, usize>> =
             RefCell::new(FxHashMap::default());
-    }
-
-    Kept {
-        /// What require specs were found to name, kept for `eval` in
-        /// transformer code. A compile with a kernel starts them over.
-        ANSWERS answers: RefCell<FxHashMap<String, (ScopeSetId, SteelVal)>> =
-            RefCell::new(FxHashMap::default())
-            => |x: &RefCell<FxHashMap<String, (ScopeSetId, SteelVal)>>| {
-                let mut keys: Vec<String> = x.borrow().keys().cloned().collect();
-                keys.sort();
-                format!("{keys:?}")
-            };
     }
 }
 
@@ -378,17 +368,14 @@ mod tests {
         let first = std::thread::spawn(|| {
             // The session before anything a value's drop uses, as on a thread
             // whose first work is a compile
-            let _ = ASKING.get();
+            let _ = ACCEPTING.get();
             // Code run after the session was made: an empty list, and a value
             // with a biased count (the thread's id)
             let _ = crate::values::lists::List::<SteelVal>::new();
             let counted = Counted.into_steelval().unwrap();
             let inner = SteelVal::ListV(vec![counted, SteelVal::StringV("x".into())].into());
             let value = SteelVal::ListV(vec![inner, SteelVal::IntV(1)].into());
-            ANSWERS.with(|x| {
-                x.borrow_mut()
-                    .insert("answer".to_string(), (ScopeSetId::EMPTY, value))
-            });
+            SUSPENDED.with(|x| *x.borrow_mut() = Some(SpecRequest::Eval(value)));
             steel_rc::ThreadId::current_thread().raw()
         })
         .join()

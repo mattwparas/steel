@@ -438,6 +438,7 @@ pub fn expand(
         variables: None,
         template_imports: &[],
         prelude_base: 0,
+        answerer: None,
     };
     expander.visit(expr)?;
 
@@ -481,6 +482,23 @@ pub(crate) fn expand_with_kernel_defining(
     define_top_level: bool,
 ) -> Result<bool> {
     let mut expander = Expander::new(map, &NO_EXCLUSIONS, globals).with_kernel(kernel);
+    expander.define_top_level_procedural = define_top_level;
+    expander.expand(expr)?;
+    Ok(expander.changed)
+}
+
+// Expands a require or provide spec, with `answerer` answering what its transformers ask
+pub(crate) fn expand_spec<'a>(
+    expr: &mut ExprKind,
+    map: &'a FxHashMap<InternedString, SteelMacro>,
+    globals: GlobalMap<'a>,
+    kernel: KernelExpander<'a>,
+    define_top_level: bool,
+    answerer: &'a mut dyn crate::parser::spec_requests::SpecAnswerer,
+) -> Result<bool> {
+    let mut expander = Expander::new(map, &NO_EXCLUSIONS, globals)
+        .with_kernel(kernel)
+        .with_answerer(answerer);
     expander.define_top_level_procedural = define_top_level;
     expander.expand(expr)?;
     Ok(expander.changed)
@@ -530,6 +548,7 @@ pub fn expand_with_source_id(
         variables: None,
         template_imports: &[],
         prelude_base: 0,
+        answerer: None,
     };
 
     expander.visit(expr)?;
@@ -2753,6 +2772,9 @@ pub struct Expander<'a> {
     pub(crate) scope_chain: ScopeChain,
     variables: Option<&'a FxHashSet<InternedString>>,
     template_imports: &'a [TemplateImport],
+    // Answers what a require or provide spec's transformers ask that needs modules. With one,
+    // a transformer that asks waits for the answer (`spec_requests`).
+    answerer: Option<&'a mut dyn crate::parser::spec_requests::SpecAnswerer>,
 }
 
 #[derive(Debug)]
@@ -2839,6 +2861,7 @@ impl<'a> Expander<'a> {
             variables: None,
             template_imports: &[],
             prelude_base: 0,
+            answerer: None,
         }
     }
 }
@@ -2874,6 +2897,7 @@ impl<'a> Expander<'a> {
             variables: None,
             template_imports: &[],
             prelude_base: 0,
+            answerer: None,
         }
     }
 
@@ -3236,38 +3260,15 @@ impl<'a> Expander<'a> {
                 self.scope_chain.stamp_all(arg);
             }
         }
-        let Some(kernel) = self.kernel.as_mut() else {
-            return Ok(None);
-        };
-
-        // The required modules that provide a procedural macro of the name, in order
-        let mut required: Vec<RequiredKernelMacros> = self
-            .overlays
-            .iter_mut()
-            .filter(|x| x.map.provided_kernel_macros.contains_key(&s))
-            .map(|x| RequiredKernelMacros {
-                environment: &x.map.module_name,
-                provided: &x.map.provided_kernel_macros,
-                mangler: &mut x.map.name_mangler,
-            })
-            .collect();
-
-        // Let the transformer look up what its input's names refer to here
-        BINDER_TABLES.with(|x| {
-            x.borrow_mut()
-                .push(core::mem::take(&mut self.scope_chain.binders))
+        let mut used = self.call_kernel(s, |kernel, required| {
+            kernel.expand_use(s, l, required, kind, scoped)
         });
-        let used = if required.is_empty() {
-            let mut own = core::mem::take(&mut kernel.required);
-            let used = kernel.expand_use(s, l, &mut own, kind, scoped);
-            kernel.required = own;
-            used
-        } else {
-            kernel.expand_use(s, l, &mut required, kind, scoped)
-        };
-        drop(required);
-        if let Some(binders) = BINDER_TABLES.with(|x| x.borrow_mut().pop()) {
-            self.scope_chain.binders = binders;
+        // A transformer that asked waits while the answer is worked out here
+        while let Ok(Some(KernelUse::Waiting(waiting))) = used {
+            let answer = self.answer(&waiting.suspension.request);
+            used = self.call_kernel(s, |kernel, required| {
+                kernel.resume_use(waiting, answer, required)
+            });
         }
 
         let Some(used) = used? else {
@@ -3280,6 +3281,7 @@ impl<'a> Expander<'a> {
 
         match used {
             KernelUse::Done(expr) => Ok(Some(expr)),
+            KernelUse::Waiting(_) => unreachable!("answered above"),
             KernelUse::Expanded { expr, .. } if head_only => {
                 self.head_expanded = true;
                 Ok(Some(expr))
@@ -3305,6 +3307,141 @@ impl<'a> Expander<'a> {
                 Ok(Some(expr))
             }
         }
+    }
+
+    // Calls the kernel expander for a use of `s`, with the required modules that provide a
+    // procedural macro of the name, in order
+    fn call_kernel(
+        &mut self,
+        s: InternedString,
+        f: impl FnOnce(
+            &mut KernelExpander<'a>,
+            &mut [RequiredKernelMacros<'_>],
+        ) -> Result<Option<KernelUse>>,
+    ) -> Result<Option<KernelUse>> {
+        let Some(kernel) = self.kernel.as_mut() else {
+            return Ok(None);
+        };
+        let mut required: Vec<RequiredKernelMacros> = self
+            .overlays
+            .iter_mut()
+            .filter(|x| x.map.provided_kernel_macros.contains_key(&s))
+            .map(|x| RequiredKernelMacros {
+                environment: &x.map.module_name,
+                provided: &x.map.provided_kernel_macros,
+                mangler: &mut x.map.name_mangler,
+            })
+            .collect();
+
+        // Let the transformer look up what its input's names refer to here
+        BINDER_TABLES.with(|x| {
+            x.borrow_mut()
+                .push(core::mem::take(&mut self.scope_chain.binders))
+        });
+        let accepting = crate::parser::spec_requests::accepting(self.answerer.is_some());
+        let used = if required.is_empty() {
+            let mut own = core::mem::take(&mut kernel.required);
+            let used = f(kernel, &mut own);
+            kernel.required = own;
+            used
+        } else {
+            f(kernel, &mut required)
+        };
+        drop(accepting);
+        drop(required);
+        if let Some(binders) = BINDER_TABLES.with(|x| x.borrow_mut().pop()) {
+            self.scope_chain.binders = binders;
+        }
+        used
+    }
+
+    // Answers what a spec's transformer asked. Specs it asks about are expanded here, with
+    // what the spec it's in is expanded with.
+    fn answer(&mut self, request: &crate::parser::spec_requests::SpecRequest) -> Result<crate::rvals::SteelVal> {
+        use crate::parser::spec_requests::SpecRequest;
+        let (SpecRequest::Import(stx)
+        | SpecRequest::Export(stx)
+        | SpecRequest::Exports(stx)
+        | SpecRequest::Eval(stx)) = request;
+        let mut spec = crate::parser::ast::TryFromSteelValVisitorForExprKind::root(stx)?;
+        if let SpecRequest::Import(_) | SpecRequest::Export(_) = request {
+            self.expand_nested(&mut spec)?;
+        }
+        let kernel = self.kernel.as_mut().and_then(|x| x.map.as_deref_mut());
+        let (Some(answerer), Some(kernel)) = (self.answerer.as_deref_mut(), kernel) else {
+            stop!(Generic => "a transformer asked where nothing can answer");
+        };
+        match request {
+            SpecRequest::Import(_) => {
+                let mut specs = Vec::new();
+                crate::compiler::modules::flatten_require_specs(spec, &mut specs);
+                if let Some(spec) = specs
+                    .iter()
+                    .find(|x| !crate::compiler::modules::is_require_spec(x))
+                {
+                    return Err(answerer.not_a_spec(spec));
+                }
+                answerer.imports(kernel, &specs)
+            }
+            SpecRequest::Export(_) => {
+                let mut exports = Vec::new();
+                crate::compiler::modules::provided_by(&spec, &mut exports)?;
+                Ok(crate::rvals::SteelVal::ListV(exports.into_iter().collect()))
+            }
+            SpecRequest::Exports(_) => answerer.exports(kernel, &spec),
+            SpecRequest::Eval(_) => answerer.eval(kernel, spec),
+        }
+    }
+
+    // Expands a spec a transformer asked about, in the middle of expanding the one it's in
+    fn expand_nested(&mut self, spec: &mut ExprKind) -> Result<()> {
+        let saved = (
+            self.top_level,
+            self.body_form,
+            self.depth,
+            core::mem::take(&mut self.head_only),
+            core::mem::take(&mut self.head_expanded),
+            core::mem::take(&mut self.head_covered),
+        );
+        self.top_level = true;
+        self.body_form = false;
+        let result = self.visit(spec);
+        (
+            self.top_level,
+            self.body_form,
+            self.depth,
+            self.head_only,
+            self.head_expanded,
+            self.head_covered,
+        ) = saved;
+        result
+    }
+
+    pub(crate) fn with_answerer(
+        mut self,
+        answerer: &'a mut dyn crate::parser::spec_requests::SpecAnswerer,
+    ) -> Self {
+        self.answerer = Some(answerer);
+        self
+    }
+
+    pub(crate) fn answer_with(
+        &mut self,
+        answerer: &'a mut dyn crate::parser::spec_requests::SpecAnswerer,
+    ) {
+        self.answerer = Some(answerer);
+    }
+
+    // For a module's require specs: its macros, read only, and its required modules'
+    pub(crate) fn for_specs(
+        map: &'a FxHashMap<InternedString, SteelMacro>,
+        overlays: Vec<RequiredMacroMap<'a>>,
+        globals: GlobalMap<'a>,
+    ) -> Self {
+        let mut expander = Expander::new(map, &NO_EXCLUSIONS, globals);
+        expander.overlays = overlays;
+        expander.define_top_level_procedural = true;
+        expander
     }
 
     // Defines a body's procedural macros before its other forms, so they're visible in the
@@ -4822,18 +4959,57 @@ enum ScopedDecision {
     Unbound,
 }
 
+type LocalDefinition = Option<(
+    InternedString,
+    steel_parser::span::Span,
+    steel_parser::scopes::ScopeSetId,
+)>;
+
+// Where the mangler of a use's expansion comes from, so it's given again when it resumes
+#[derive(Clone, Copy)]
+enum ManglerFrom {
+    // The required module's, at this index of those providing the name
+    Required(usize),
+    // The kernel expander's own
+    Own,
+    // The kernel's macro module's, which it finds itself
+    Kernel,
+}
+
+// A use whose transformer asked the compiler something, and waits for the answer
+struct Waiting {
+    suspension: Box<crate::parser::kernel::Suspension>,
+    definition: LocalDefinition,
+    from: ManglerFrom,
+}
+
+impl KernelUse {
+    fn from(
+        expansion: crate::parser::kernel::Expansion,
+        definition: LocalDefinition,
+        from: ManglerFrom,
+    ) -> Self {
+        match expansion {
+            crate::parser::kernel::Expansion::Done(expr) => KernelUse::Expanded { expr, definition },
+            crate::parser::kernel::Expansion::Suspended(suspension) => KernelUse::Waiting(Waiting {
+                suspension,
+                definition,
+                from,
+            }),
+        }
+    }
+}
+
 enum KernelUse {
     // Nothing more to expand in it
     Done(ExprKind),
+    // Its transformer asked something
+    Waiting(Waiting),
     // A macro's output, still to be expanded, with the marker a function's macro definition
     // leaves
     Expanded {
         expr: ExprKind,
-        definition: Option<(
-            InternedString,
-            steel_parser::span::Span,
-            steel_parser::scopes::ScopeSetId,
-        )>,
+        definition: LocalDefinition,
     },
 }
 
@@ -4977,6 +5153,29 @@ impl<'a> KernelExpander<'a> {
         Ok(())
     }
 
+    // Goes on with a use whose transformer asked something, given the answer
+    fn resume_use(
+        &mut self,
+        waiting: Waiting,
+        answer: Result<crate::rvals::SteelVal>,
+        required: &mut [RequiredKernelMacros<'_>],
+    ) -> Result<Option<KernelUse>> {
+        let Some(map) = self.map.as_mut() else {
+            stop!(Generic => "a transformer waits without a kernel");
+        };
+        let mangler = match waiting.from {
+            ManglerFrom::Required(index) => Some(&mut *required[index].mangler),
+            ManglerFrom::Own => self.mangler.as_deref_mut(),
+            ManglerFrom::Kernel => None,
+        };
+        let expanded = map.resume(waiting.suspension, answer, mangler)?;
+        Ok(Some(KernelUse::from(
+            expanded,
+            waiting.definition,
+            waiting.from,
+        )))
+    }
+
     // Expands a use of a procedural macro, leaving its output for the caller to expand. None
     // if it isn't one.
     fn expand_use(
@@ -5040,12 +5239,11 @@ impl<'a> KernelExpander<'a> {
         // A module's code can name the macros it defines and imports by its prefix, private
         // ones too
         if let Some(map) = self.map.as_mut().filter(|_| !shadowed && !local_macro) {
-            if let Some(expanded) = map.expand_prefixed_macro(&s, l, self.environment, kind)? {
+            if let Some(expanded) =
+                map.expand_prefixed_macro_suspending(&s, l, self.environment, kind)?
+            {
                 self.changed = true;
-                return Ok(Some(KernelUse::Expanded {
-                    expr: expanded,
-                    definition: None,
-                }));
+                return Ok(Some(KernelUse::from(expanded, None, ManglerFrom::Kernel)));
             }
         }
 
@@ -5063,7 +5261,7 @@ impl<'a> KernelExpander<'a> {
             if map.contains_syntax_object_macro(&name, Some(required.environment))
                 && (kind != UseKind::Set || map.is_set_transformer(&name))
             {
-                let expanded = map.expand_syntax_object(
+                let expanded = map.expand_syntax_object_suspending(
                     &name,
                     use_input(l, identifier),
                     required.environment,
@@ -5071,10 +5269,11 @@ impl<'a> KernelExpander<'a> {
                 )?;
                 self.changed = true;
 
-                return Ok(Some(KernelUse::Expanded {
-                    expr: expanded,
-                    definition: None,
-                }));
+                return Ok(Some(KernelUse::from(
+                    expanded,
+                    None,
+                    ManglerFrom::Required(index),
+                )));
             }
         }
 
@@ -5197,7 +5396,7 @@ impl<'a> KernelExpander<'a> {
 
                 let input = use_input(l, identifier);
 
-                let expanded = map.expand_syntax_object(
+                let expanded = map.expand_syntax_object_suspending(
                     &name,
                     input,
                     self.environment
@@ -5208,10 +5407,11 @@ impl<'a> KernelExpander<'a> {
                 )?;
                 self.changed = true;
 
-                return Ok(Some(KernelUse::Expanded {
-                    expr: expanded,
-                    definition: local_definition,
-                }));
+                return Ok(Some(KernelUse::from(
+                    expanded,
+                    local_definition,
+                    ManglerFrom::Own,
+                )));
             }
         }
 

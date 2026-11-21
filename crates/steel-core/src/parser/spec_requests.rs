@@ -1,8 +1,18 @@
-use crate::compiler::session::{ANSWERS, ASKING, REQUESTS};
+//! A transformer's questions to the compiler (`expand-import`, `module->exports`, ...).
+//!
+//! The transformer waits for the answer where it asked, as in Racket. `#%spec-answer`
+//! (`stdlib.scm`) escapes to the kernel with a continuation that resumes it, without leaving
+//! its dynamic extent, so its parameters and handlers are still in effect when it goes on.
+//! The kernel hands the request up to the expander that called the macro (a `Suspension`),
+//! which answers it with what it's expanding with: nested specs are expanded by that same
+//! expander, and what needs modules goes to its `SpecAnswerer`.
 
+use crate::compiler::session::{ACCEPTING, SUSPENDABLE, SUSPENDED, TRANSFORMER_HOST};
+use crate::parser::ast::ExprKind;
+use crate::parser::kernel::Kernel;
 use crate::rvals::{Result, SteelVal};
-use steel_parser::scopes::{Scope, ScopeSetId};
 
+#[derive(Clone)]
 pub(crate) enum SpecRequest {
     Import(SteelVal),
     Export(SteelVal),
@@ -10,55 +20,32 @@ pub(crate) enum SpecRequest {
     Eval(SteelVal),
 }
 
-// While the compiler expands a module or a top level require. Requests made inside are its own
-pub(crate) struct Asking(bool, Vec<(String, SpecRequest)>);
+/// What an expander needs answered by whoever compiles the module
+pub(crate) trait SpecAnswerer {
+    /// The import records of these expanded specs and their modules, as `expand-import` gives
+    /// them
+    fn imports(&mut self, kernel: &mut Kernel, specs: &[ExprKind]) -> Result<SteelVal>;
+    /// `module->exports` of a module spec
+    fn exports(&mut self, kernel: &mut Kernel, spec: &ExprKind) -> Result<SteelVal>;
+    /// The value of phase 1 code
+    fn eval(&mut self, kernel: &mut Kernel, expr: ExprKind) -> Result<SteelVal>;
 
-pub(crate) fn asking() -> Asking {
-    Asking(ASKING.replace(true), take_requests())
-}
-
-impl Drop for Asking {
-    fn drop(&mut self) {
-        ASKING.set(self.0);
-        REQUESTS.with(|x| *x.borrow_mut() = core::mem::take(&mut self.1));
+    /// The error for a spec asked about that expanded to something other than require specs
+    fn not_a_spec(&mut self, spec: &ExprKind) -> crate::rerrs::SteelErr {
+        crate::rerrs::SteelErr::new(
+            crate::rerrs::ErrorKind::BadSyntax,
+            crate::compiler::modules::not_a_require_spec(spec),
+        )
+        .with_span(crate::parser::span_visitor::get_span(spec))
     }
 }
 
-fn key(kind: &str, value: &SteelVal) -> String {
-    let module = crate::parser::expand_visitor::current_module();
-    let module = module.as_ref().map_or("top-level", |x| x.resolve());
-    match value {
-        SteelVal::SyntaxObject(s) => {
-            let span = s.syntax_loc();
-            format!(
-                "{kind} {module} {:?} {}..{} {}",
-                span.source_id(),
-                span.start(),
-                span.end(),
-                s.syntax_datum()
-            )
-        }
-        other => format!("{kind} {module} {other}"),
-    }
-}
-
-pub(crate) fn spec_answer(kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
+// `#%spec-check`: takes a transformer's request, before `#%spec-answer` waits for its answer
+pub(crate) fn spec_check(kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
     let kind = match &kind {
         SteelVal::SymbolV(s) => s.to_string(),
         _ => stop!(TypeMismatch => "#%spec-answer expects a symbol, found: {}", kind),
     };
-    let key = key(&kind, &value);
-    if let Some((asked, answer)) = ANSWERS.with(|x| x.borrow().get(&key).cloned()) {
-        // Asked again from a new expansion, whose input has new use-site scopes
-        let now = scopes_of(&value);
-        let old: Vec<Scope> = asked.without(now.scopes()).scopes().to_vec();
-        let new = now.without(asked.scopes());
-        return Ok(if old.is_empty() {
-            answer
-        } else {
-            rescoped(&answer, &old, &new)
-        });
-    }
     let (request, name) = match kind.as_str() {
         "import" => (SpecRequest::Import(value), "expand-import"),
         "export" => (SpecRequest::Export(value), "expand-export"),
@@ -66,55 +53,102 @@ pub(crate) fn spec_answer(kind: SteelVal, value: SteelVal) -> Result<SteelVal> {
         "eval" => (SpecRequest::Eval(value), "#%spec-answer"),
         _ => stop!(BadSyntax => "#%spec-answer: unknown request: {}", kind),
     };
-    // The compiler can't answer while a transformer runs, so the transformer stops, the
-    // compiler works out the answer, and the spec is expanded again
-    if ASKING.get() {
-        REQUESTS.with(|x| x.borrow_mut().push((key, request)));
+    if !SUSPENDABLE.get() {
+        stop!(Generic => "{}: only available while a require or provide spec expands", name)
     }
-    stop!(Generic => "{}: only available while a require or provide spec expands", name)
+    SUSPENDED.with(|x| *x.borrow_mut() = Some(request));
+    Ok(SteelVal::Void)
 }
 
-pub(crate) fn take_requests() -> Vec<(String, SpecRequest)> {
-    REQUESTS.with(|x| core::mem::take(&mut *x.borrow_mut()))
+/// What a transformer that just returned to the kernel asked, if it's waiting
+pub(crate) fn take_suspended() -> Option<SpecRequest> {
+    SUSPENDED.with(|x| x.borrow_mut().take())
 }
 
-pub(crate) fn has_requests() -> bool {
-    REQUESTS.with(|x| !x.borrow().is_empty())
+/// Sets whether a procedural macro expanded now can wait for an answer, until dropped
+pub(crate) struct Accepting(bool);
+
+pub(crate) fn accepting(accept: bool) -> Accepting {
+    Accepting(ACCEPTING.replace(accept))
 }
 
-fn scopes_of(value: &SteelVal) -> ScopeSetId {
-    match value {
-        SteelVal::SyntaxObject(s) => s.scopes(),
-        _ => ScopeSetId::EMPTY,
+impl Drop for Accepting {
+    fn drop(&mut self) {
+        ACCEPTING.set(self.0);
     }
 }
 
-fn rescoped(value: &SteelVal, old: &[Scope], new: &ScopeSetId) -> SteelVal {
-    match value {
-        SteelVal::SyntaxObject(s) => {
-            let mut syntax = crate::rvals::Syntax::clone(s);
-            syntax.syntax = rescoped(&s.syntax, old, new);
-            if old.iter().all(|x| s.scopes().contains(*x)) {
-                syntax = syntax.with_scopes(s.scopes().without(old).union(new));
-            }
-            SteelVal::SyntaxObject(crate::gc::Gc::new(syntax))
+/// Whether the transformer about to run can wait for an answer. Only the first transformer
+/// an accepting expander calls can, not ones it calls in turn.
+pub(crate) fn take_accepting() -> bool {
+    ACCEPTING.replace(false)
+}
+
+// `#%transformer-host`
+pub(crate) fn host() -> Result<SteelVal> {
+    match TRANSFORMER_HOST.with(|x| x.borrow().clone()) {
+        Some(host) => Ok(host),
+        None => stop!(Generic => "#%spec-answer: no transformer is running"),
+    }
+}
+
+// `#%set-transformer-host!`
+pub(crate) fn set_host(host: SteelVal) {
+    TRANSFORMER_HOST.with(|x| *x.borrow_mut() = Some(host));
+}
+
+/// Sets whether the transformer running can ask, until dropped. What it escapes to is put back
+/// as it was too.
+pub(crate) struct Suspendable(bool, Option<SteelVal>);
+
+pub(crate) fn suspendable(can: bool) -> Suspendable {
+    Suspendable(
+        SUSPENDABLE.replace(can),
+        TRANSFORMER_HOST.with(|x| x.borrow().clone()),
+    )
+}
+
+impl Drop for Suspendable {
+    fn drop(&mut self) {
+        SUSPENDABLE.set(self.0);
+        TRANSFORMER_HOST.with(|x| *x.borrow_mut() = self.1.take());
+    }
+}
+
+/// Runs `f` with the kernel moved into a slot it can put where a module builder expects it,
+/// for an answer that compiles modules while an expander holds the kernel. `f` gives the
+/// kernel back in the slot.
+pub(crate) fn lend_kernel<R>(kernel: &mut Kernel, f: impl FnOnce(&mut Option<Kernel>) -> R) -> R {
+    // The kernel's place is empty while `f` runs: a panic can't be allowed to unwind past it
+    struct Abort;
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            eprintln!("the kernel lent for an answer wasn't given back");
+            std::process::abort();
         }
-        SteelVal::ListV(items) => {
-            SteelVal::ListV(items.iter().map(|x| rescoped(x, old, new)).collect())
-        }
-        other => other.clone(),
     }
+    // SAFETY: `kernel` isn't used until it's written back below. Every way out that doesn't
+    // write it back aborts, before the copy in `slot` is dropped (`abort` is dropped first).
+    let mut slot = Some(unsafe { core::ptr::read(kernel) });
+    let abort = Abort;
+    let result = f(&mut slot);
+    let Some(back) = slot else {
+        drop(abort);
+        unreachable!()
+    };
+    unsafe { core::ptr::write(kernel, back) };
+    core::mem::forget(abort);
+    result
 }
 
-pub(crate) fn answers() -> usize {
-    ANSWERS.with(|x| x.borrow().len())
-}
-
-pub(crate) fn answer(key: String, asked: &SteelVal, value: SteelVal) {
-    ANSWERS.with(|x| x.borrow_mut().insert(key, (scopes_of(asked), value)));
-}
-
-pub(crate) fn clear() {
-    ANSWERS.with(|x| x.borrow_mut().clear());
-    REQUESTS.with(|x| x.borrow_mut().clear());
+/// A failed answer, as `#%spec-answer` raises it in the transformer
+pub(crate) fn resume_value(answer: Result<SteelVal>) -> Result<SteelVal> {
+    use crate::rvals::IntoSteelVal;
+    let (ok, value) = match answer {
+        Ok(value) => (true, value),
+        Err(e) => (false, e.into_steelval()?),
+    };
+    Ok(SteelVal::ListV(
+        vec![SteelVal::BoolV(ok), value].into_iter().collect(),
+    ))
 }

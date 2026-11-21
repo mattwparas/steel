@@ -289,15 +289,17 @@
   (map (lambda (x) (#%datum->syntax x (gensym-sym '#%temporary)))
        (if (list? stx) stx (syntax->list stx))))
 
-;; The transformers that define-syntax expressions made, by their keys
-(define #%transformer-values (box (hash)))
+;; The transformers that define-syntax expressions made, by their keys. Each kernel has its own:
+;; the kernel image's values are shared by every kernel made from it, and the keys are only
+;; unique within one.
+(define #%transformer-values (make-tls (hash)))
 
 (define (#%transformer-once key make)
-  (let ([made (hash-try-get (unbox #%transformer-values) key)])
+  (let ([made (hash-try-get (get-tls #%transformer-values) key)])
     (if made
         made
         (let ([made (make)])
-          (set-box! #%transformer-values (hash-insert (unbox #%transformer-values) key made))
+          (set-tls! #%transformer-values (hash-insert (get-tls #%transformer-values) key made))
           made))))
 
 (define (all-but-last l)
@@ -486,7 +488,9 @@
          [else (or (null? args) (builtin-spec? (car args)))]))]
     [else #t]))
 
-(define (spec-imports expr)
+;; A spec's import records and the modules it requires, as (path phase). A spec that isn't built
+;; in is asked about once, so its transformer runs once.
+(define (spec-imports+sources expr)
   (define e (syntax-e expr))
   (define (named imports name)
     (let loop ([imports imports])
@@ -505,78 +509,76 @@
           [(equal? head 'for-syntax)
            (unless (= (length args) 1)
              (spec-error expr "for-syntax expects one module to require:"))
-           (map (lambda (import) (list (first import) (second import) (third import) 1))
-                (spec-imports (car args)))]
+           (let ([inner (spec-imports+sources (car args))])
+             (cons (map (lambda (import) (list (first import) (second import) (third import) 1))
+                        (car inner))
+                   (map (lambda (source) (list (first source) 1)) (cdr inner))))]
           [(equal? head 'prefix-in)
            (unless (and (= (length args) 2) (spec-name? (car args)))
              (spec-error expr "prefix-in expects a prefix and a require spec:"))
-           (map (lambda (import)
-                  (bound import
-                         (#%datum->syntax (car import)
-                                        (concat-symbols (syntax-e (car args))
-                                                        (syntax-e (car import))))))
-                (spec-imports (cadr args)))]
+           (let ([inner (spec-imports+sources (cadr args))])
+             (cons (map (lambda (import)
+                          (bound import
+                                 (#%datum->syntax (car import)
+                                                  (concat-symbols (syntax-e (car args))
+                                                                  (syntax-e (car import))))))
+                        (car inner))
+                   (cdr inner)))]
           [(equal? head 'only-in)
-           (let ([imports (spec-imports (car args))])
-             (map (lambda (x)
-                    (unless (or (spec-name? x) (spec-pair? x))
-                      (spec-error x "only-in expects identifiers, or pairs of identifiers to rename:"))
-                    (let* ([from (if (spec-pair? x) (first (syntax-e x)) x)]
-                           [to (if (spec-pair? x) (second (syntax-e x)) x)]
-                           [import (named imports from)])
-                      (unless import
-                        (spec-error from "only-in: isn't included in the require spec inside it:"))
-                      (bound import to)))
-                  (cdr args)))]
+           (let* ([inner (spec-imports+sources (car args))]
+                  [imports (car inner)])
+             (cons (map (lambda (x)
+                          (unless (or (spec-name? x) (spec-pair? x))
+                            (spec-error x "only-in expects identifiers, or pairs of identifiers to rename:"))
+                          (let* ([from (if (spec-pair? x) (first (syntax-e x)) x)]
+                                 [to (if (spec-pair? x) (second (syntax-e x)) x)]
+                                 [import (named imports from)])
+                            (unless import
+                              (spec-error from "only-in: isn't included in the require spec inside it:"))
+                            (bound import to)))
+                        (cdr args))
+                   (cdr inner)))]
           [(equal? head 'rename-in)
-           (let ([imports (spec-imports (car args))]
-                 [renames (map (lambda (x)
-                                 (unless (spec-pair? x)
-                                   (spec-error x "rename-in expects pairs of the name it provides and the name to bind:"))
-                                 (syntax-e x))
-                               (cdr args))])
+           (let* ([inner (spec-imports+sources (car args))]
+                  [imports (car inner)]
+                  [renames (map (lambda (x)
+                                  (unless (spec-pair? x)
+                                    (spec-error x "rename-in expects pairs of the name it provides and the name to bind:"))
+                                  (syntax-e x))
+                                (cdr args))])
              (for-each (lambda (pair)
                          (unless (named imports (first pair))
                            (spec-error (first pair) "rename-in: isn't imported by the require spec inside it:")))
                        renames)
-             (apply append
-                    (map (lambda (import)
-                           (let ([to (filter (lambda (pair)
-                                               (equal? (syntax-e (first pair)) (syntax-e (car import))))
-                                             renames)])
-                             (if (null? to)
-                                 (list import)
-                                 (map (lambda (pair) (bound import (second pair))) to))))
-                         imports)))]
+             (cons (apply append
+                          (map (lambda (import)
+                                 (let ([to (filter (lambda (pair)
+                                                     (equal? (syntax-e (first pair)) (syntax-e (car import))))
+                                                   renames)])
+                                   (if (null? to)
+                                       (list import)
+                                       (map (lambda (pair) (bound import (second pair))) to))))
+                               imports))
+                   (cdr inner)))]
           [(equal? head 'except-in)
-           (let ([imports (spec-imports (car args))])
+           (let* ([inner (spec-imports+sources (car args))]
+                  [imports (car inner)])
              (for-each (lambda (x)
                          (unless (and (spec-name? x) (named imports x))
                            (spec-error x "except-in: isn't imported by the require spec inside it:")))
                        (cdr args))
              (let ([excluded (map syntax-e (cdr args))])
-               (filter (lambda (import) (not (member (syntax-e (car import)) excluded))) imports)))]))
-      (car (#%spec-answer 'import expr))))
-
-;; The modules a spec requires, as (path phase)
-(define (spec-sources expr)
-  (define e (syntax-e expr))
-  (if (and (list? e) (pair? e) (spec-name? (car e)) (member (syntax-e (car e)) builtin-require-specs))
-      (let ([head (syntax-e (car e))]
-            [args (cdr e)])
-        (cond
-          [(equal? head 'for-syntax)
-           (map (lambda (source) (list (first source) 1)) (spec-sources (car args)))]
-          [(equal? head 'prefix-in) (spec-sources (cadr args))]
-          [else (spec-sources (car args))]))
-      (cadr (#%spec-answer 'import expr))))
+               (cons (filter (lambda (import) (not (member (syntax-e (car import)) excluded))) imports)
+                     (cdr inner))))]))
+      (let ([answer (#%spec-answer 'import expr)])
+        (cons (car answer) (cadr answer)))))
 
 (define (require-spec expr)
   (if (builtin-spec? expr)
       (syntax/loc (cons '#%require-spec (require-parts expr))
         (syntax-span expr))
-      (let ([imports (spec-imports expr)])
-        (#%imports->require-spec imports (spec-sources expr) expr))))
+      (let ([both (spec-imports+sources expr)])
+        (#%imports->require-spec (car both) (cdr both) expr))))
 
 (#%define-syntax (only-in expr)
                  (require-spec expr))

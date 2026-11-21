@@ -1,4 +1,5 @@
 use crate::compiler::session::{MACRO_INPUTS, RECORD_KERNEL_ENGINE};
+use crate::parser::spec_requests::{self, SpecRequest};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -3524,6 +3525,19 @@ impl Kernel {
         environment: Option<&str>,
         kind: crate::parser::expand_visitor::UseKind,
     ) -> Result<Option<ExprKind>> {
+        let _accepting = spec_requests::accepting(false);
+        self.expand_prefixed_macro_suspending(name, l, environment, kind)?
+            .map(Expansion::done)
+            .transpose()
+    }
+
+    pub(crate) fn expand_prefixed_macro_suspending(
+        &mut self,
+        name: &InternedString,
+        l: &mut super::ast::List,
+        environment: Option<&str>,
+        kind: crate::parser::expand_visitor::UseKind,
+    ) -> Result<Option<Expansion>> {
         use crate::parser::expand_visitor::UseKind;
         let resolved = name.resolve();
 
@@ -3561,7 +3575,7 @@ impl Kernel {
             }
             let input = crate::parser::expand_visitor::use_input(l, kind == UseKind::Identifier);
             return self
-                .expand_in_environment(&name, input, &environment)
+                .expand_in_environment_suspending(&name, input, &environment)
                 .map(Some);
         }
 
@@ -3583,7 +3597,7 @@ impl Kernel {
                 crate::parser::expand_visitor::record_foreign(introduction);
             }
 
-            return Ok(Some(expanded));
+            return Ok(Some(Expansion::Done(expanded)));
         }
 
         let Some((environment, name)) = module.procedural.get(&local).cloned() else {
@@ -3592,7 +3606,7 @@ impl Kernel {
 
         let expr = ExprKind::List(core::mem::replace(l, super::ast::List::new(ThinVec::new())));
 
-        self.expand_in_environment(&name, expr, &environment)
+        self.expand_in_environment_suspending(&name, expr, &environment)
             .map(Some)
     }
 
@@ -3604,27 +3618,105 @@ impl Kernel {
         expr: ExprKind,
         environment: &str,
     ) -> Result<ExprKind> {
+        let _accepting = spec_requests::accepting(false);
+        self.expand_in_environment_suspending(name, expr, environment)?
+            .done()
+    }
+
+    fn expand_in_environment_suspending(
+        &mut self,
+        name: &InternedString,
+        expr: ExprKind,
+        environment: &str,
+    ) -> Result<Expansion> {
         let prefix = self
             .macro_modules
             .iter()
             .find(|(_, x)| x.environment == environment)
             .map(|(prefix, _)| prefix.clone());
+        self.with_defining(prefix, |kernel, mangler| {
+            kernel.expand_syntax_object_suspending(name, expr, environment, mangler)
+        })
+    }
 
+    // Runs `f` with the mangler of the macro module of this prefix, taken out of the table
+    // meanwhile. A suspension resumes with it again.
+    fn with_defining(
+        &mut self,
+        prefix: Option<CompactString>,
+        f: impl FnOnce(&mut Self, Option<&mut NameMangler>) -> Result<Expansion>,
+    ) -> Result<Expansion> {
         let mut defining = prefix
             .as_ref()
             .and_then(|prefix| self.macro_modules.remove(prefix));
 
-        let result = self.expand_syntax_object(
-            name,
-            expr,
-            environment,
-            defining.as_mut().map(|x| &mut x.mangler),
-        );
+        let result = f(self, defining.as_mut().map(|x| &mut x.mangler));
 
-        if let (Some(prefix), Some(defining)) = (prefix, defining) {
+        let found = defining.is_some();
+        if let (Some(prefix), Some(defining)) = (prefix.clone(), defining) {
             self.macro_modules.insert(prefix, defining);
         }
 
+        match result {
+            Ok(Expansion::Suspended(mut suspension)) if found => {
+                suspension.prefix = prefix;
+                Ok(Expansion::Suspended(suspension))
+            }
+            other => other,
+        }
+    }
+
+    /// Goes on with a transformer that asked, given the answer. `mangler` is what the
+    /// expansion it suspended was given.
+    pub(crate) fn resume(
+        &mut self,
+        suspension: Box<Suspension>,
+        answer: Result<SteelVal>,
+        mangler: Option<&mut NameMangler>,
+    ) -> Result<Expansion> {
+        match suspension.prefix.clone() {
+            Some(prefix) => self.with_defining(Some(prefix), |kernel, mangler| {
+                kernel.resume_transformer(suspension, answer, mangler)
+            }),
+            None => self.resume_transformer(suspension, answer, mangler),
+        }
+    }
+
+    fn resume_transformer(
+        &mut self,
+        suspension: Box<Suspension>,
+        answer: Result<SteelVal>,
+        mangler: Option<&mut NameMangler>,
+    ) -> Result<Expansion> {
+        let Suspension {
+            continuation,
+            mut finish,
+            ..
+        } = *suspension;
+        let answer = spec_requests::resume_value(answer)?;
+        let input = finish.input.take().unwrap();
+        MACRO_INPUTS.with(|x| x.borrow_mut().push(input));
+        let resume = self.engine.extract_value("#%resume-transformer")?;
+        let result = self.call_transformer(resume, vec![continuation, answer], &finish.environment, true);
+        self.finish_expansion(result, finish, mangler)
+    }
+
+    // Calls a transformer, with its syntax-case literals referring to names in the module that
+    // defines it
+    fn call_transformer(
+        &mut self,
+        function: SteelVal,
+        mut args: Vec<SteelVal>,
+        environment: &str,
+        suspendable: bool,
+    ) -> Result<SteelVal> {
+        let literals = crate::parser::expand_visitor::LiteralModule::set(Some(environment.into()));
+        let can_ask = spec_requests::suspendable(suspendable);
+        let result = self
+            .engine
+            .call_function_with_args_from_mut_slice(function, &mut args);
+        drop(can_ask);
+        drop(literals);
         result
     }
 
@@ -3730,12 +3822,26 @@ impl Kernel {
     pub(crate) fn expand_syntax_object(
         &mut self,
         ident: &InternedString,
-        mut expr: ExprKind,
+        expr: ExprKind,
         environment: &str,
         mangler: Option<&mut NameMangler>,
     ) -> Result<ExprKind> {
-        #[cfg(feature = "profiling")]
-        let now = crate::time::Instant::now();
+        let _accepting = spec_requests::accepting(false);
+        self.expand_syntax_object_suspending(ident, expr, environment, mangler)?
+            .done()
+    }
+
+    /// Like `expand_syntax_object`, but a transformer that asks the compiler something waits
+    /// for the answer, if the expander calling can answer it (`spec_requests`)
+    pub(crate) fn expand_syntax_object_suspending(
+        &mut self,
+        ident: &InternedString,
+        mut expr: ExprKind,
+        environment: &str,
+        mangler: Option<&mut NameMangler>,
+    ) -> Result<Expansion> {
+        // Only this transformer can wait, not ones that expanding its code calls
+        let suspendable = spec_requests::take_accepting();
 
         // The input gets a use-site scope before the transformer sees it, to tell what the use
         // wrote from what the templates write
@@ -3833,14 +3939,54 @@ impl Kernel {
             })
         });
 
-        // Its syntax-case literals refer to names in the module that defines it
-        let literals = crate::parser::expand_visitor::LiteralModule::set(Some(environment.into()));
-        let result = self
-            .engine
-            .call_function_with_args_from_mut_slice(function, &mut [syntax_objects]);
-        drop(literals);
+        let result = if suspendable {
+            let run = self.engine.extract_value("#%run-transformer")?;
+            self.call_transformer(run, vec![function, syntax_objects], environment, true)
+        } else {
+            self.call_transformer(function, vec![syntax_objects], environment, false)
+        };
 
+        let finish = Finish {
+            ident: *ident,
+            span,
+            use_site,
+            in_environment,
+            environment: environment.to_string(),
+            input: None,
+        };
+        self.finish_expansion(result, finish, mangler)
+    }
+
+    // What a transformer's call gave: its output, made ready for the expander, or a request
+    fn finish_expansion(
+        &mut self,
+        result: Result<SteelVal>,
+        mut finish: Finish,
+        mangler: Option<&mut NameMangler>,
+    ) -> Result<Expansion> {
         let mut input = MACRO_INPUTS.with(|x| x.borrow_mut().pop()).unwrap();
+
+        if let Some(request) = spec_requests::take_suspended() {
+            let continuation = result?;
+            finish.input = Some(input);
+            return Ok(Expansion::Suspended(Box::new(Suspension {
+                request,
+                continuation,
+                finish,
+                prefix: None,
+            })));
+        }
+
+        let Finish {
+            ident,
+            span,
+            use_site,
+            in_environment,
+            environment,
+            ..
+        } = finish;
+        let ident = &ident;
+        let environment = environment.as_str();
 
         // Keep the macro's span when it points inside the use
         let result = result.map_err(|x| match x.span() {
@@ -3919,10 +4065,44 @@ impl Kernel {
             .resolve(expr);
         }
 
-        #[cfg(feature = "profiling")]
-        log::debug!(target: "pipeline_time", "Kernel expansion time: {:?}", now.elapsed());
+        res.map(Expansion::Done)
+    }
+}
 
-        res
+/// A transformer waiting for the compiler's answer to what it asked
+pub(crate) struct Suspension {
+    pub(crate) request: SpecRequest,
+    continuation: SteelVal,
+    finish: Finish,
+    // The macro module whose mangler finishing it uses, when it's taken from the kernel's table
+    prefix: Option<CompactString>,
+}
+
+// What finishing an expansion needs from before its transformer ran
+struct Finish {
+    ident: InternedString,
+    span: steel_parser::span::Span,
+    use_site: steel_parser::scopes::Scope,
+    in_environment: bool,
+    environment: String,
+    // While it waits
+    input: Option<MacroInput>,
+}
+
+pub(crate) enum Expansion {
+    Done(ExprKind),
+    Suspended(Box<Suspension>),
+}
+
+impl Expansion {
+    // For callers that can't answer: they don't let transformers ask
+    fn done(self) -> Result<ExprKind> {
+        match self {
+            Expansion::Done(expr) => Ok(expr),
+            Expansion::Suspended(_) => {
+                stop!(Generic => "a transformer asked the compiler where it can't answer")
+            }
+        }
     }
 }
 

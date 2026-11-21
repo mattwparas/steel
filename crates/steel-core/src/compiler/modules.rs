@@ -15,7 +15,7 @@ use crate::{
             lower_entire_ast, lower_macro_and_require_definitions, ParseError, Parser, Sources,
             SyntaxObject,
         },
-        spec_requests::{self, SpecRequest},
+        spec_requests,
         tokens::TokenType,
     },
     steel_vm::{
@@ -444,6 +444,8 @@ pub struct ModuleManager {
     // Phase 0 code that modules had kept when the last compile began
     rollback_deferred: crate::HashMap<PathBuf, DeferredCode>,
     pub(crate) late_require: bool,
+    // The program's phase 1 instances of modules, for its later requires in the same compile
+    top_level_instances: FxHashMap<PathBuf, String>,
     pub(crate) template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
     // #[serde(skip_serializing, skip_deserializing)]
     module_resolvers: Vec<Arc<dyn SourceModuleResolver>>,
@@ -567,6 +569,7 @@ impl ModuleManager {
             rollback_metadata: crate::HashMap::new(),
             rollback_deferred: crate::HashMap::new(),
             late_require: false,
+            top_level_instances: FxHashMap::default(),
             template_imports: Vec::new(),
             module_resolvers: Vec::new(),
             prelude_string: Cow::Borrowed(PRELUDE_STRING),
@@ -587,6 +590,7 @@ impl ModuleManager {
             visited: _,
             rollback_metadata: _,
             rollback_deferred: _,
+            top_level_instances: _,
             // The host's
             custom_builtins: _,
             module_resolvers: _,
@@ -712,34 +716,24 @@ impl ModuleManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn answer_pending_specs(
-        &mut self,
-        pending: Vec<PendingSpec>,
-        global_macro_map: &mut FxHashMap<InternedString, SteelMacro>,
-        kernel: &mut Option<Kernel>,
-        sources: &mut Sources,
+    /// Answers what the transformers of a top level require's specs ask, as the builder of the
+    /// main program would
+    pub(crate) fn spec_answerer<'a>(
+        &'a mut self,
+        global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
+        sources: &'a mut Sources,
         path: Option<PathBuf>,
         builtin_modules: ModuleContainer,
-        search_dirs: &[PathBuf],
-    ) -> Result<()> {
-        let mut module_builder = ModuleBuilder::main(
-            path,
-            Vec::new(),
-            &mut self.compiled_modules,
-            &mut self.visited,
-            &mut self.file_metadata,
-            sources,
-            kernel,
-            builtin_modules,
+        search_dirs: &'a [PathBuf],
+    ) -> TopLevelAnswerer<'a> {
+        TopLevelAnswerer {
+            manager: self,
             global_macro_map,
-            &self.custom_builtins,
+            sources,
+            path,
+            builtin_modules,
             search_dirs,
-            &self.module_resolvers,
-            &self.prelude_string,
-            &mut self.origins,
-        )?;
-        module_builder.answer_pending(pending)
+        }
     }
 
     pub(crate) fn require_context(
@@ -785,10 +779,6 @@ impl ModuleManager {
         if !self.late_require {
             self.rollback_metadata = self.file_metadata.clone();
             self.rollback_deferred = self.compiled_modules.deferred.clone();
-            // `eval` in transformer code compiles without a kernel, and keeps the answers
-            if kernel.is_some() {
-                spec_requests::clear();
-            }
         }
 
         // TODO
@@ -1082,7 +1072,12 @@ impl ModuleManager {
         );
 
         if let Some(kernel) = kernel.as_mut() {
-            let mut instantiated = FxHashMap::default();
+            // A require of the program's that comes later shares its instances
+            let mut instantiated = if self.late_require {
+                core::mem::take(&mut self.top_level_instances)
+            } else {
+                FxHashMap::default()
+            };
 
             for require_object in require_objects.iter().filter(|x| x.for_syntax) {
                 let path = require_object.path.get_path().into_owned();
@@ -1115,6 +1110,7 @@ impl ModuleManager {
 
                 kernel.add_phase1_macros("top-level", macros, procedural, instance.renames);
             }
+            self.top_level_instances = instantiated;
         }
 
         // TODO: Move this to the lower level as well
@@ -1886,119 +1882,8 @@ pub(crate) fn requiring_location() -> (PathBuf, Option<PathBuf>) {
         .unwrap_or_else(|| (std::env::current_dir().unwrap_or_default(), None))
 }
 
-pub(crate) enum PendingSpec {
-    Imports(String, SteelVal, Vec<ExprKind>),
-    Exports(String, SteelVal, ExprKind),
-    Eval(String, SteelVal, ExprKind),
-}
 
-pub(crate) fn answer_evals(
-    mut kernel: Option<&mut Kernel>,
-    environment: &str,
-    pending: Vec<PendingSpec>,
-) -> Result<Vec<PendingSpec>> {
-    let mut rest = Vec::new();
-    for pending in pending {
-        match pending {
-            PendingSpec::Eval(key, asked, expr) => {
-                let Some(kernel) = kernel.as_deref_mut() else {
-                    stop!(Generic => "transformer code needs the kernel");
-                };
-                let value = kernel.eval_phase1(environment, expr)?;
-                spec_requests::answer(key, &asked, value);
-            }
-            other => rest.push(other),
-        }
-    }
-    Ok(rest)
-}
-
-const MAX_SPEC_ROUNDS: usize = 1 << 16;
-const MAX_STALLED_ROUNDS: usize = 16;
-
-// Expands a spec, answering what its transformers ask until it expands. `answer` returns false
-// to give up
-pub(crate) fn expand_answering<S, T>(
-    state: &mut S,
-    span: Span,
-    mut expand: impl FnMut(&mut S) -> Result<T>,
-    mut answer: impl FnMut(&mut S, Vec<(String, SpecRequest)>) -> Result<bool>,
-) -> Result<Option<T>> {
-    let _asking = spec_requests::asking();
-    let mut stalled = 0;
-    for _ in 0..MAX_SPEC_ROUNDS {
-        match expand(state) {
-            Ok(value) => return Ok(Some(value)),
-            Err(e) if !spec_requests::has_requests() => return Err(e),
-            Err(_) => {}
-        }
-        let before = spec_requests::answers();
-        if !answer(state, spec_requests::take_requests())? {
-            return Ok(None);
-        }
-        stalled = if spec_requests::answers() == before {
-            stalled + 1
-        } else {
-            0
-        };
-        if stalled > MAX_STALLED_ROUNDS {
-            break;
-        }
-    }
-    stop!(BadSyntax => "require spec transformers don't finish"; span)
-}
-
-pub(crate) fn expand_spec_requests(
-    requests: Vec<(String, SpecRequest)>,
-    expand: &mut dyn FnMut(&mut ExprKind) -> Result<()>,
-) -> Result<core::result::Result<Vec<PendingSpec>, ExprKind>> {
-    use spec_requests::{answer, has_requests};
-
-    let mut pending = Vec::new();
-    for (key, request) in requests {
-        let (SpecRequest::Import(stx)
-        | SpecRequest::Export(stx)
-        | SpecRequest::Exports(stx)
-        | SpecRequest::Eval(stx)) = &request;
-        let asked = stx.clone();
-        let mut spec = crate::parser::ast::TryFromSteelValVisitorForExprKind::root(stx)?;
-        match request {
-            SpecRequest::Exports(_) => {
-                pending.push(PendingSpec::Exports(key, asked, spec));
-                continue;
-            }
-            SpecRequest::Eval(_) => {
-                pending.push(PendingSpec::Eval(key, asked, spec));
-                continue;
-            }
-            _ => {}
-        }
-        match expand(&mut spec) {
-            Ok(()) => {}
-            // Asked again once what it asked for is answered
-            Err(_) if has_requests() => continue,
-            Err(e) => return Err(e),
-        }
-        match request {
-            SpecRequest::Import(_) => {
-                let mut specs = Vec::new();
-                flatten_require_specs(spec, &mut specs);
-                if let Some(spec) = specs.iter().find(|x| !is_require_spec(x)) {
-                    return Ok(Err(spec.clone()));
-                }
-                pending.push(PendingSpec::Imports(key, asked, specs));
-            }
-            _ => {
-                let mut exports = Vec::new();
-                provided_by(&spec, &mut exports)?;
-                answer(key, &asked, SteelVal::ListV(exports.into_iter().collect()));
-            }
-        }
-    }
-    Ok(Ok(pending))
-}
-
-fn provided_by(spec: &ExprKind, out: &mut Vec<SteelVal>) -> Result<()> {
+pub(crate) fn provided_by(spec: &ExprKind, out: &mut Vec<SteelVal>) -> Result<()> {
     use crate::parser::tryfrom_visitor::SyntaxObjectFromExprKind;
 
     let span = crate::parser::span_visitor::get_span(spec);
@@ -4665,6 +4550,99 @@ pub struct RequiredModuleMacros {
     pub provided_kernel_macros: FxHashMap<InternedString, InternedString>,
 }
 
+// What a module's provide specs' transformers can ask: only about provide specs, which the
+// expander answers itself, and phase 1 values
+struct ProvideAnswerer<'a> {
+    module: &'a str,
+}
+
+impl spec_requests::SpecAnswerer for ProvideAnswerer<'_> {
+    fn imports(&mut self, _: &mut Kernel, specs: &[ExprKind]) -> Result<SteelVal> {
+        let span = specs.first().map(crate::parser::span_visitor::get_span);
+        stop!(BadSyntax => "a provide spec can only ask about provide specs"; span.unwrap_or_default())
+    }
+
+    fn exports(&mut self, _: &mut Kernel, spec: &ExprKind) -> Result<SteelVal> {
+        stop!(BadSyntax => "a provide spec can only ask about provide specs"; crate::parser::span_visitor::get_span(spec))
+    }
+
+    fn eval(&mut self, kernel: &mut Kernel, expr: ExprKind) -> Result<SteelVal> {
+        kernel.eval_phase1(self.module, expr)
+    }
+}
+
+pub(crate) struct TopLevelAnswerer<'a> {
+    manager: &'a mut ModuleManager,
+    global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
+    sources: &'a mut Sources,
+    path: Option<PathBuf>,
+    builtin_modules: ModuleContainer,
+    search_dirs: &'a [PathBuf],
+}
+
+impl TopLevelAnswerer<'_> {
+    fn answer<R>(
+        &mut self,
+        kernel: &mut Kernel,
+        f: impl FnOnce(&mut ModuleBuilder) -> Result<R>,
+    ) -> Result<R> {
+        spec_requests::lend_kernel(kernel, |slot| {
+            let manager = &mut *self.manager;
+            let mut builder = ModuleBuilder::main(
+                self.path.clone(),
+                Vec::new(),
+                &mut manager.compiled_modules,
+                &mut manager.visited,
+                &mut manager.file_metadata,
+                self.sources,
+                slot,
+                self.builtin_modules.clone(),
+                self.global_macro_map,
+                &manager.custom_builtins,
+                self.search_dirs,
+                &manager.module_resolvers,
+                &manager.prelude_string,
+                &mut manager.origins,
+            )?;
+            f(&mut builder)
+        })
+    }
+}
+
+impl spec_requests::SpecAnswerer for TopLevelAnswerer<'_> {
+    fn imports(&mut self, kernel: &mut Kernel, specs: &[ExprKind]) -> Result<SteelVal> {
+        self.answer(kernel, |builder| builder.imports_of(specs))
+    }
+
+    fn exports(&mut self, kernel: &mut Kernel, spec: &ExprKind) -> Result<SteelVal> {
+        self.answer(kernel, |builder| builder.module_exports(spec))
+    }
+
+    fn eval(&mut self, kernel: &mut Kernel, expr: ExprKind) -> Result<SteelVal> {
+        self.answer(kernel, |builder| {
+            let name = builder.name.to_string_lossy().into_owned();
+            match builder.kernel.as_mut() {
+                Some(kernel) => kernel.eval_phase1(&name, expr),
+                None => stop!(Generic => "transformer code needs the kernel"),
+            }
+        })
+    }
+}
+
+impl spec_requests::SpecAnswerer for ModuleBuilder<'_> {
+    fn imports(&mut self, kernel: &mut Kernel, specs: &[ExprKind]) -> Result<SteelVal> {
+        self.with_lent_kernel(kernel, |this| this.imports_of(specs))
+    }
+
+    fn exports(&mut self, kernel: &mut Kernel, spec: &ExprKind) -> Result<SteelVal> {
+        self.with_lent_kernel(kernel, |this| this.module_exports(spec))
+    }
+
+    fn eval(&mut self, kernel: &mut Kernel, expr: ExprKind) -> Result<SteelVal> {
+        kernel.eval_phase1(&self.name.to_string_lossy(), expr)
+    }
+}
+
 impl<'a> ModuleBuilder<'a> {
     #[allow(clippy::too_many_arguments)]
     #[allow(unused)]
@@ -4897,30 +4875,31 @@ impl<'a> ModuleBuilder<'a> {
         ))
     }
 
-    fn answer_pending(&mut self, pending: Vec<PendingSpec>) -> Result<()> {
-        let name = self.name.to_string_lossy().into_owned();
-        let pending = answer_evals(self.kernel.as_mut(), &name, pending)?;
-        for pending in pending {
-            match pending {
-                PendingSpec::Imports(key, asked, specs) => {
-                    let mut imports = Vec::new();
-                    let mut sources = Vec::new();
-                    for spec in &specs {
-                        let (records, source) = self.spec_imports(spec)?;
-                        imports.extend(records);
-                        sources.push(source);
-                    }
-                    let list = |x: Vec<SteelVal>| SteelVal::ListV(x.into_iter().collect());
-                    spec_requests::answer(key, &asked, list(vec![list(imports), list(sources)]));
-                }
-                PendingSpec::Exports(key, asked, spec) => {
-                    let exports = self.module_exports(&spec)?;
-                    spec_requests::answer(key, &asked, exports);
-                }
-                PendingSpec::Eval(..) => unreachable!(),
-            }
+    // `expand-import` of expanded specs: their import records and modules
+    fn imports_of(&mut self, specs: &[ExprKind]) -> Result<SteelVal> {
+        let mut imports = Vec::new();
+        let mut sources = Vec::new();
+        for spec in specs {
+            let (records, source) = self.spec_imports(spec)?;
+            imports.extend(records);
+            sources.push(source);
         }
-        Ok(())
+        let list = |x: Vec<SteelVal>| SteelVal::ListV(x.into_iter().collect());
+        Ok(list(vec![list(imports), list(sources)]))
+    }
+
+    // Answers a spec's transformer, with the kernel the expander holds put back meanwhile
+    fn with_lent_kernel<R>(
+        &mut self,
+        kernel: &mut Kernel,
+        f: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        spec_requests::lend_kernel(kernel, |slot| {
+            core::mem::swap(self.kernel, slot);
+            let result = f(self);
+            core::mem::swap(self.kernel, slot);
+            result
+        })
     }
 
     fn require_macros(
@@ -5815,7 +5794,6 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn compile_this_module(&mut self) -> Result<ExprKind> {
-        let _asking = spec_requests::asking();
         let _require_context = RequireContextGuard::set(RequireContext::new(
             &self.name,
             self.custom_builtins,
@@ -6064,7 +6042,6 @@ impl<'a> ModuleBuilder<'a> {
             .flatten()
             .collect();
         let mut template_imports = Vec::new();
-        let mut stalled_rounds = 0;
         let mut phase1_queue = Vec::new();
         let mut state = None;
         let mut pass = 0;
@@ -6395,32 +6372,11 @@ impl<'a> ModuleBuilder<'a> {
                     }
                 }
                 crate::parser::expand_visitor::rename_template_imports(&mut ast, &template_imports);
+                // What their transformers ask is answered here, by the expander
+                let mut answerer = ProvideAnswerer { module: module_name };
+                many_expander.answer_with(&mut answerer);
                 for expr in provides.iter_mut() {
-                    let written = expr.clone();
-                    expand_answering(
-                        &mut many_expander,
-                        written.span(),
-                        |expander| {
-                            *expr = written.clone();
-                            expander.expand(expr)
-                        },
-                        |expander, requests| {
-                            let pending =
-                                expand_spec_requests(requests, &mut |x| expander.expand(x))?;
-                            let pending = match pending {
-                                Ok(pending) => Ok(answer_evals(
-                                    expander.kernel.as_mut().and_then(|x| x.map.as_deref_mut()),
-                                    module_name,
-                                    pending,
-                                )?),
-                                Err(spec) => Err(spec),
-                            };
-                            if pending.is_err() || pending.is_ok_and(|x| !x.is_empty()) {
-                                stop!(BadSyntax => "a provide spec can only ask about provide specs"; written.span());
-                            }
-                            Ok(true)
-                        },
-                    )?;
+                    many_expander.expand(expr)?;
                 }
                 break;
             };
@@ -6428,57 +6384,54 @@ impl<'a> ModuleBuilder<'a> {
             let ExprKind::Require(mut require) = ast.remove(index) else {
                 unreachable!()
             };
-            let form_info = info.remove(index);
+            info.remove(index);
             if let Some(last) = last_defining.as_mut().filter(|x| **x > index) {
                 *last -= 1;
             }
             split_for_syntax(&mut require);
-            let written = require.clone();
+            // Its specs are expanded by an expander of their own, with this builder answering
+            // what their transformers ask
+            state = Some(many_expander.into_state());
             let mut specs = Vec::new();
-            let mut asked = false;
-            for spec in require.modules.iter() {
-                let mut spec = spec.clone();
-                match many_expander.expand(&mut spec) {
-                    Ok(()) => flatten_require_specs(spec, &mut specs),
-                    Err(e) if !spec_requests::has_requests() => return Err(e),
-                    Err(_) => {
-                        asked = true;
+            {
+                let macros = self.macro_map.clone();
+                let builtin_modules = self.builtin_modules.clone();
+                let mut kernel = self.kernel.take();
+                let overlays = required_macros
+                    .iter_mut()
+                    .map(|x| RequiredMacroMap {
+                        map: x,
+                        changed: false,
+                    })
+                    .collect::<Vec<_>>();
+                let mut expander = crate::parser::expand_visitor::Expander::for_specs(
+                    &macros, overlays, globals,
+                )
+                .with_kernel(
+                    crate::parser::expand_visitor::KernelExpander::in_environment(
+                        kernel.as_mut(),
+                        builtin_modules,
+                        module_name,
+                    ),
+                )
+                .with_state(state.take())
+                .with_variables(&variables)
+                .with_template_imports(&template_imports)
+                .with_answerer(self);
+                let mut result = Ok(());
+                for spec in require.modules.iter() {
+                    let mut spec = spec.clone();
+                    result = expander.expand(&mut spec);
+                    if result.is_err() {
                         break;
                     }
+                    flatten_require_specs(spec, &mut specs);
                 }
+                state = Some(expander.into_state());
+                *self.kernel = kernel;
+                result?;
             }
-            // What its transformers asked is answered, then it's expanded again
-            if asked {
-                let before = spec_requests::answers();
-                let requests = spec_requests::take_requests();
-                let pending = expand_spec_requests(requests, &mut |x| many_expander.expand(x))?;
-                state = Some(many_expander.into_state());
-                let pending = match pending {
-                    Ok(pending) => pending,
-                    Err(spec) => {
-                        stop!(BadSyntax => not_a_require_spec(&spec); crate::parser::span_visitor::get_span(&spec));
-                    }
-                };
-                self.answer_pending(pending)?;
-                stalled_rounds = if spec_requests::answers() == before {
-                    stalled_rounds + 1
-                } else {
-                    0
-                };
-                if stalled_rounds > MAX_STALLED_ROUNDS {
-                    stop!(BadSyntax => "require spec transformers don't finish"; written.location.span);
-                }
-                ast.insert(index, ExprKind::Require(written));
-                info.insert(index, form_info);
-                if let Some(last) = last_defining.as_mut().filter(|x| **x >= index) {
-                    *last += 1;
-                }
-                resume = index;
-                continue;
-            }
-            stalled_rounds = 0;
             require.modules = specs;
-            state = Some(many_expander.into_state());
             resume = index;
             // Later forms are expanded again with its macros
             pass = pass.min(1);
@@ -7198,46 +7151,6 @@ impl<'a> ModuleBuilder<'a> {
         Ok(())
     }
 
-    fn expand_require_spec(&mut self, spec: &ExprKind) -> Result<Option<Vec<ExprKind>>> {
-        expand_answering(
-            self,
-            crate::parser::span_visitor::get_span(spec),
-            |this| {
-                let mut expanded = spec.clone();
-                this.expand_require_spec_once(&mut expanded)?;
-                let mut specs = Vec::new();
-                flatten_require_specs(expanded, &mut specs);
-                Ok(specs)
-            },
-            |this, requests| {
-                let Ok(pending) =
-                    expand_spec_requests(requests, &mut |x| this.expand_require_spec_once(x))?
-                else {
-                    return Ok(false);
-                };
-                this.answer_pending(pending)?;
-                Ok(true)
-            },
-        )
-    }
-
-    fn expand_require_spec_once(&mut self, spec: &mut ExprKind) -> Result<()> {
-        if matches!(spec, ExprKind::List(_)) && self.kernel.is_some() {
-            crate::parser::expand_visitor::expand_with_kernel_defining(
-                spec,
-                &self.macro_map,
-                GlobalMap::Set(&FxHashSet::default()),
-                crate::parser::expand_visitor::KernelExpander::in_environment(
-                    self.kernel.as_mut(),
-                    self.builtin_modules.clone(),
-                    self.name.to_str().unwrap(),
-                ),
-                false,
-            )?;
-        }
-        Ok(())
-    }
-
     fn collect_requires(&mut self) -> Result<()> {
         // unimplemented!()
 
@@ -7265,18 +7178,15 @@ impl<'a> ModuleBuilder<'a> {
                     // This way we have some understanding of what dependencies a file has
                     ExprKind::Require(mut r) => {
                         split_for_syntax(&mut r);
-                        let mut specs = Vec::new();
-                        let mut later = false;
-                        for spec in &r.modules {
-                            match module_builder.expand_require_spec(spec)? {
-                                Some(expanded) => specs.extend(expanded),
-                                None => later = true,
-                            }
-                        }
-                        // A spec using the module's own macros waits for the expansion
-                        if later || !specs.iter().all(is_require_spec) {
+                        // A spec that's a macro use is expanded where the require is, by the
+                        // module's expansion
+                        if !r.modules.iter().all(is_require_spec) {
                             exprs_without_requires.push(ExprKind::Require(r));
                             continue;
+                        }
+                        let mut specs = Vec::new();
+                        for spec in &r.modules {
+                            flatten_require_specs(spec.clone(), &mut specs);
                         }
                         for atom in &specs {
                             let require_object =
