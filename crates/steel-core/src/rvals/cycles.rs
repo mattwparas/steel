@@ -870,6 +870,22 @@ pub(crate) mod drop_impls {
         }
     }
 
+    /// Makes this thread's thread-locals that dropping a value uses. A
+    /// thread-local holding Steel values calls this as it's made: at thread
+    /// exit thread-locals are destroyed in the reverse of the order they were
+    /// made, so it's then destroyed, and its values dropped, while these are
+    /// still there. They are the drop buffers, im-lists' shared empty list, and
+    /// the thread's id for biased counts. Without the id the drops still work,
+    /// but take the slower path of values whose owner has exited.
+    pub(crate) fn prepare_for_drops() {
+        // The id first: im-lists' empty list has a biased count too, and is
+        // dropped when its thread-local is destroyed
+        let _ = steel_rc::ThreadId::current_thread();
+        let _ = DROP_BUFFER.try_with(|_| ());
+        let _ = PENDING.try_with(|_| ());
+        let _ = crate::values::lists::List::<SteelVal>::new();
+    }
+
     impl Drop for SteelVector {
         fn drop(&mut self) {
             if self.0.is_empty() {

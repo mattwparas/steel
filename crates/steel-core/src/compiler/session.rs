@@ -131,6 +131,9 @@ macro_rules! compile_session {
 
         impl CompileSession {
             fn new() -> Self {
+                // The session holds Steel values, so it has to be destroyed
+                // before what dropping them uses
+                crate::rvals::cycles::drop_impls::prepare_for_drops();
                 CompileSession { $($($field: $init,)*)* }
             }
 
@@ -278,15 +281,6 @@ compile_session! {
     }
 }
 
-// Dropping Steel values needs other thread-locals (im-lists' empty list), which
-// can be gone by the time this one is destroyed at thread exit. The ones the
-// session still holds then are leaked.
-impl Drop for CompileSession {
-    fn drop(&mut self) {
-        core::mem::forget(core::mem::take(self.answers.get_mut()));
-    }
-}
-
 steel_parser::process_state! {
     #[state(PerCompile)]
     thread_local! {
@@ -361,6 +355,50 @@ mod tests {
         let entered = entered();
         IN_PASS_ENGINE.set(true);
         left(entered);
+    }
+
+    struct Counted;
+
+    impl crate::rvals::Custom for Counted {}
+
+    steel_parser::process_state! {
+        #[state(Host)]
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn what_the_session_holds_is_dropped_when_its_thread_exits() {
+        use crate::rvals::IntoSteelVal;
+        let first = std::thread::spawn(|| {
+            // The session before anything a value's drop uses, as on a thread
+            // whose first work is a compile
+            let _ = ASKING.get();
+            // Code run after the session was made: an empty list, and a value
+            // with a biased count (the thread's id)
+            let _ = crate::values::lists::List::<SteelVal>::new();
+            let counted = Counted.into_steelval().unwrap();
+            let inner = SteelVal::ListV(vec![counted, SteelVal::StringV("x".into())].into());
+            let value = SteelVal::ListV(vec![inner, SteelVal::IntV(1)].into());
+            ANSWERS.with(|x| {
+                x.borrow_mut()
+                    .insert("answer".to_string(), (ScopeSetId::EMPTY, value))
+            });
+            steel_rc::ThreadId::current_thread().raw()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The thread gave its id back, so the next thread gets it
+        let next = std::thread::spawn(|| steel_rc::ThreadId::current_thread().raw())
+            .join()
+            .unwrap();
+        assert_eq!(first, next);
     }
 
     #[test]

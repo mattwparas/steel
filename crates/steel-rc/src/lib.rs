@@ -128,11 +128,16 @@ impl ThreadId {
                 return existing;
             }
 
+            // Registers the destructor that hands the id back. It fails once
+            // that destructor has run, while the thread is exiting and later
+            // thread locals drop what they hold: an id taken then would never
+            // go back, so the thread goes without one. What it drops then
+            // merges as values whose owner exited do.
+            if TID_RELEASER.try_with(|_| ()).is_err() {
+                return SENTINEL;
+            }
             let id = acquire_tid();
             tid.set(id);
-            // Registers the destructor that hands `id` back. During this
-            // thread's own teardown there is nothing left to register.
-            let _ = TID_RELEASER.try_with(|_| ());
             id
         });
         Self::new(NonZeroU32::new(raw).unwrap_or(SENTINEL_ID))
@@ -3344,6 +3349,39 @@ mod rcword_layout {
         }
         let consumed = NEXT_TID.load(Ordering::Relaxed) - before;
         assert!(consumed < 64, "ids not being recycled: consumed {consumed}");
+    }
+
+    #[test]
+    fn ids_are_recycled_when_a_thread_local_holds_the_first_value() {
+        // Made before the thread has an id, so it is destroyed after the id
+        // goes back, and dropping what it holds needs an id again
+        thread_local! {
+            static HELD: core::cell::RefCell<Option<BiasedRc<Counted>>> =
+                const { core::cell::RefCell::new(None) };
+        }
+        static DROPPED: AtomicU32 = AtomicU32::new(0);
+        struct Counted;
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let before = NEXT_TID.load(Ordering::Relaxed);
+        for _ in 0..4000 {
+            std::thread::spawn(|| {
+                HELD.with(|held| *held.borrow_mut() = Some(BiasedRc::new(Counted)));
+            })
+            .join()
+            .unwrap();
+        }
+        let consumed = NEXT_TID.load(Ordering::Relaxed) - before;
+        assert!(consumed < 64, "ids not being recycled: consumed {consumed}");
+        assert_eq!(
+            DROPPED.load(Ordering::Relaxed),
+            4000,
+            "every value is freed"
+        );
     }
 }
 
