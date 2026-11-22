@@ -16,6 +16,15 @@ enum Works {
 
 use Works::*;
 
+// Replaces `define` from here on, like Racket's `(define-syntax define ...)` over `base:define`
+macro_rules! wrapping_define {
+    () => {
+        "(define-syntax define (syntax-rules () \
+           [(_ n v) (#%define n (list 'wrapped v))] \
+           [(_ . rest) (#%define . rest)])) "
+    };
+}
+
 const CASES: &[(&str, &str, Works)] = &[
     // Core forms and Steel's aliases keep working
     ("(if #t 1 2)", "1", Now),
@@ -100,6 +109,45 @@ const CASES: &[(&str, &str, Works)] = &[
         "(1 2 ...)",
         Now,
     ),
+    // A macro named like a core form replaces it in the top-level forms after it
+    (
+        concat!("(define x 1) ", wrapping_define!(), "(define y 2) (list x y)"),
+        "(1 (wrapped 2))",
+        Now,
+    ),
+    // A body expands after the definitions around it
+    (
+        concat!("(define (f) (define y 2) y) ", wrapping_define!(), "(f)"),
+        "(wrapped 2)",
+        Now,
+    ),
+    // A template's `define` is the one where the macro is used
+    (
+        concat!(
+            "(define-syntax mk (syntax-rules () [(_ n) (define n 'tmpl)])) (mk a) ",
+            wrapping_define!(),
+            "(mk b) (list a b)"
+        ),
+        "(tmpl (wrapped tmpl))",
+        Now,
+    ),
+    // The prelude's templates keep the prelude's `define`
+    (
+        concat!(wrapping_define!(), "(define-values (a b) (values 1 2)) (list a b)"),
+        "(1 2)",
+        Now,
+    ),
+    (
+        "(let () (define-syntax define (syntax-rules () [(_ n v) (#%define n (list 'local v))])) \
+           (define q 1) q)",
+        "(local 1)",
+        Now,
+    ),
+    (
+        "(define-syntax if (syntax-rules () [(_ c t e) 'mine])) (if #t 1 2)",
+        "mine",
+        Now,
+    ),
 ];
 
 // The last value the program gives, or its error
@@ -130,4 +178,27 @@ fn core_forms_are_bindings() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// A module's `define` replaces the prelude's in its own forms after it, and not in the code that
+// requires it
+#[test]
+fn define_replaced_in_a_module() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "define-replaced".to_owned(),
+        concat!(
+            "(provide run) (define (f) (define y 2) y) (define x 1) ",
+            wrapping_define!(),
+            "(define z 3) (#%define (run) (list (f) x z))"
+        )
+        .to_owned(),
+    );
+    let got = engine
+        .run(r#"(require "define-replaced") (define w 4) (list (run) w)"#)
+        .map(|values| values.last().map(|x| x.to_string()));
+    assert_eq!(
+        got.map_err(|e| e.to_string()),
+        Ok(Some("(((wrapped 2) 1 (wrapped 3)) 4)".to_owned()))
+    );
 }

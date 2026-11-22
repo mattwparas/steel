@@ -152,6 +152,32 @@ impl FromIterator<SteelMacro> for LocalMacroManager {
     }
 }
 
+// Set while the prelude compiles
+fn compiling_prelude() -> &'static std::thread::LocalKey<core::cell::Cell<bool>> {
+    steel_parser::process_state! {
+        #[state(PerCompile, local)]
+        thread_local! {
+            static COMPILING_PRELUDE: core::cell::Cell<bool> = core::cell::Cell::new(false);
+        }
+    }
+    &COMPILING_PRELUDE
+}
+
+// Marks the prelude's compile, until dropped
+pub(crate) struct CompilingPrelude(bool);
+
+impl CompilingPrelude {
+    pub(crate) fn start() -> Self {
+        CompilingPrelude(compiling_prelude().with(|x| x.replace(true)))
+    }
+}
+
+impl Drop for CompilingPrelude {
+    fn drop(&mut self) {
+        compiling_prelude().with(|x| x.set(self.0));
+    }
+}
+
 // Global macro manager, manages macros across modules
 pub struct GlobalMacroManager {
     _scopes: HashMap<PathBuf, HashMap<String, SteelMacro>>,
@@ -224,6 +250,13 @@ impl SteelMacro {
 
     pub fn is_prelude(&self) -> bool {
         self.prelude
+    }
+
+    // The prelude's own macro, which a use can skip expanding when it's a core form, like a
+    // plain `define`. While the prelude compiles its macros aren't marked yet, but no other
+    // code defines any.
+    pub fn is_core(&self) -> bool {
+        self.prelude || compiling_prelude().with(|x| x.get())
     }
 
     pub fn mark_definition_resolved(&mut self, module: &str) {

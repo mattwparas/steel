@@ -445,6 +445,7 @@ pub fn expand(
         prelude_base: 0,
         answerer: None,
         spec_nesting: 0,
+        form: None,
     };
     expander.visit(expr)?;
 
@@ -556,6 +557,7 @@ pub fn expand_with_source_id(
         prelude_base: 0,
         answerer: None,
         spec_nesting: 0,
+        form: None,
     };
 
     expander.visit(expr)?;
@@ -2734,6 +2736,9 @@ pub struct Expander<'a> {
     answerer: Option<&'a mut dyn crate::parser::spec_requests::SpecAnswerer>,
     // How many specs a transformer asked about are being expanded inside each other
     spec_nesting: usize,
+    // Where the top-level form being expanded is written. A macro defined at the top only
+    // replaces a core form in the forms after it, as in a Racket module.
+    form: Option<steel_parser::span::Span>,
 }
 
 #[derive(Debug)]
@@ -2822,6 +2827,7 @@ impl<'a> Expander<'a> {
             prelude_base: 0,
             answerer: None,
             spec_nesting: 0,
+            form: None,
         }
     }
 }
@@ -2859,6 +2865,7 @@ impl<'a> Expander<'a> {
             prelude_base: 0,
             answerer: None,
             spec_nesting: 0,
+            form: None,
         }
     }
 
@@ -2913,6 +2920,7 @@ impl<'a> Expander<'a> {
 
     pub fn expand(&mut self, expr: &mut ExprKind) -> Result<()> {
         self.top_level = true;
+        self.form = None;
         self.visit(expr)?;
 
         // Definitions in the code hide macros with the same names
@@ -3149,7 +3157,7 @@ impl<'a> Expander<'a> {
         CoreForm::is_define_spelling(name) && {
             let mut syn = head.syn.clone();
             syn.scopes = self.scope_chain.stamped(&head.syn);
-            matches!(self.meaning(&syn), Meaning::Unbound)
+            matches!(self.meaning(&syn), Meaning::Unbound) && !self.replaces_core(&syn, None)
         }
     }
 
@@ -3164,7 +3172,7 @@ impl<'a> Expander<'a> {
                 // Its scopes as they will be once it's stamped
                 let mut syn = head.syn.clone();
                 syn.scopes = self.scope_chain.stamped(&head.syn);
-                matches!(self.meaning(&syn), Meaning::Unbound)
+                matches!(self.meaning(&syn), Meaning::Unbound) && !self.replaces_core(&syn, None)
             }),
             ref other => CoreForm::of(other),
         }
@@ -3172,7 +3180,7 @@ impl<'a> Expander<'a> {
 
     // A head spelled as a core form (`if`, `fn`, ...) is that form unless something here binds
     // the name. It's given the form's keyword, which says so to everything after.
-    fn resolve_core_head(&self, l: &mut List) {
+    fn resolve_core_head(&self, l: &mut List, top_level: bool) {
         let Some(name) = l.first_ident().copied() else {
             return;
         };
@@ -3182,9 +3190,72 @@ impl<'a> Expander<'a> {
         let Some(ExprKind::Atom(head)) = l.args.first_mut() else {
             return;
         };
-        if matches!(self.meaning(&head.syn), Meaning::Unbound) {
+        if matches!(self.meaning(&head.syn), Meaning::Unbound)
+            && !self.replaces_core(&head.syn, top_level.then_some(self.form).flatten())
+        {
             head.syn.ty = form.keyword();
         }
+    }
+
+    // Whether a head spelled as a core form names a macro that replaces the prelude's, so it
+    // expands like any macro use. The prelude's own macros, such as `define`, stand for the
+    // core forms. A head the prelude's or a required module's templates wrote refers to the
+    // prelude's. At the top, where `form` says where the form is written, a macro only
+    // replaces the core form in the forms written after its definition. A body is expanded
+    // after the definitions around it, so it sees them all.
+    pub(crate) fn replaces_core(
+        &self,
+        head: &SyntaxObject,
+        form: Option<steel_parser::span::Span>,
+    ) -> bool {
+        let Some(name) = head.ty.identifier() else {
+            return false;
+        };
+        if head.scopes.contains(steel_parser::scopes::Scope::prelude())
+            || is_foreign(&head.scopes)
+            || self.exclusions.contains(name)
+        {
+            return false;
+        }
+
+        let procedural = self
+            .overlays
+            .iter()
+            .any(|x| x.map.provided_kernel_macros.contains_key(name))
+            || self.kernel.as_ref().is_some_and(|kernel| {
+                kernel.required.iter().any(|x| x.provided.contains_key(name))
+                    || kernel
+                        .map
+                        .as_ref()
+                        .is_some_and(|map| map.names_prefixed_procedural(name))
+                    || kernel
+                        .environment
+                        .zip(kernel.map.as_ref())
+                        .is_some_and(|(environment, map)| map.has_own_macro(environment, name))
+            });
+        if procedural {
+            return true;
+        }
+
+        // Found the way a use finds it: the required modules' macros, then the code's own
+        let prelude_only = self.prelude_only;
+        let Some(m) = self
+            .overlays
+            .iter()
+            .filter(|x| !prelude_only || PRELUDE_MODULES.contains(&x.map.module_name.as_str()))
+            .find_map(|x| x.map.in_scope_macros.get(name))
+            .or_else(|| (!prelude_only).then(|| self.map.get(name)).flatten())
+        else {
+            return false;
+        };
+        let visible = head.unresolved
+            || self.source_id.is_none()
+            || head.span.source_id() == m.location.source_id();
+        visible
+            && !m.is_core()
+            && form.map_or(true, |form| {
+                form.source_id() != m.location.source_id() || m.location.start < form.start
+            })
     }
 
     // Whether a name refers to a macro here, local or global, that a use of it would expand
@@ -3802,6 +3873,19 @@ impl<'a> Expander<'a> {
         let body_form = core::mem::replace(&mut self.body_form, false);
 
         if top_level {
+            // A form written inside the one being expanded, rather than by a macro, is where
+            // it's written
+            if let ExprKind::List(l) = &*expr {
+                let span = l.location;
+                if self.form.map_or(true, |form| {
+                    span.source_id() == form.source_id()
+                        && form.start <= span.start
+                        && span.end <= form.end
+                }) {
+                    self.form = Some(span);
+                }
+            }
+            let form = self.form;
             match expr {
                 ExprKind::Begin(b) => {
                     let visible = self.local_macros.macros.len();
@@ -3811,9 +3895,11 @@ impl<'a> Expander<'a> {
                     for expr in b.exprs.iter_mut() {
                         self.top_level = true;
                         self.body_form = true;
+                        self.form = form;
                         self.visit(expr)?;
                     }
 
+                    self.form = form;
                     self.local_macros.leave(visible);
                     return Ok(());
                 }
@@ -3825,9 +3911,11 @@ impl<'a> Expander<'a> {
                     for expr in l.args.iter_mut().skip(1) {
                         self.top_level = true;
                         self.body_form = true;
+                        self.form = form;
                         self.visit(expr)?;
                     }
 
+                    self.form = form;
                     self.local_macros.leave(visible);
                     return Ok(());
                 }
@@ -3865,7 +3953,7 @@ impl<'a> Expander<'a> {
                     self.scope_chain.stamp(&mut a.syn);
                     rename_template_import(&mut a.syn, self.template_imports);
                 }
-                self.resolve_core_head(l);
+                self.resolve_core_head(l, top_level);
 
                 if defines_local_macro(l) {
                     if let Some(kernel) = self.kernel.as_mut() {

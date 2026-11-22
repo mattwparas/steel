@@ -960,6 +960,7 @@ impl Engine {
         let builtins = vm.deep_clone();
         let mut programs = Vec::new();
         let mut closures = Vec::new();
+        let compiling_prelude = crate::parser::expander::CompilingPrelude::start();
 
         time!(
             "engine-creation",
@@ -991,6 +992,7 @@ impl Engine {
         // values won't leak when top level macros are defined - and modules can clone from
         // this to begin seeding their environment.
 
+        drop(compiling_prelude);
         for prelude_macro in vm.in_scope_macros_mut().values_mut() {
             prelude_macro.mark_definition_resolved("#%prelude");
             prelude_macro.mark_prelude();

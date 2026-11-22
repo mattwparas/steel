@@ -3925,6 +3925,11 @@ fn expand_head(
     environment: &str,
     globals: GlobalMap,
 ) -> Result<()> {
+    // Where the form is written, for the macros defined before it
+    let form = match expr {
+        ExprKind::List(l) => l.location,
+        _ => crate::parser::span_visitor::get_span(expr),
+    };
     for _ in 0..MAX_EXPANSION_ROUNDS {
         let next = match expr {
             // A begin's forms are the module's forms
@@ -3951,8 +3956,14 @@ fn expand_head(
                     return Ok(());
                 };
 
-                // A core form isn't a macro use, a plain `define` included
-                if steel_parser::ast::CoreForm::named_head(head, l).is_some() {
+                // A core form isn't a macro use, a plain `define` included, unless a macro
+                // defined before the form replaces it
+                if steel_parser::ast::CoreForm::named_head(head, l).is_some()
+                    && !l
+                        .first()
+                        .and_then(ExprKind::atom_syntax_object)
+                        .is_some_and(|x| expander.replaces_core(x, Some(form)))
+                {
                     return Ok(());
                 }
 
