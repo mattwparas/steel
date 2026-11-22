@@ -1,7 +1,7 @@
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::ast::{
-    List, DEFINE, QUASIQUOTE, QUOTE, RAW_QUOTE, UNQUOTE,
+    List, QUASIQUOTE, QUOTE, RAW_QUOTE, UNQUOTE,
     UNQUOTE_COMMA, UNQUOTE_SPLICING,
 };
 
@@ -38,11 +38,9 @@ pub fn collect_globals(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
                 }
             }
             ExprKind::List(l)
-                if l.first_ident() == Some(&*DEFINE)
-                    || l.first()
-                        .and_then(|x| x.atom_syntax_object())
-                        .map(|x| steel_parser::ast::CoreForm::Define.is(&x.ty))
-                        .unwrap_or_default() =>
+                if l.first()
+                    .and_then(|x| x.atom_syntax_object())
+                    .is_some_and(|x| steel_parser::ast::CoreForm::is_define_head(&x.ty)) =>
             {
                 match l.get(1) {
                     Some(name) if written_by_template(name) => {}
@@ -57,12 +55,13 @@ pub fn collect_globals(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
                     }
 
                     Some(ExprKind::List(l)) if l.first().is_some_and(written_by_template) => {}
-                    Some(ExprKind::List(l)) => {
-                        if let Some(name) = l.first_ident() {
+                    // A function, maybe curried
+                    Some(signature @ ExprKind::List(_)) => {
+                        let target = steel_parser::ast::CoreForm::define_target(signature);
+                        if let Some(name) = target.and_then(ExprKind::atom_identifier) {
                             if name.resolve().starts_with(MANGLER_PREFIX) {
                                 continue;
                             }
-                            // println!("Inserting: {}", name);
                             global_defs.insert(*name);
                         }
                     }

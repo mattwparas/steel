@@ -706,7 +706,9 @@ fn kind_name(kind: &Datum<InternedString>) -> &'static str {
 // The core forms a pass can write, by the name of the head
 fn core_keyword(name: &str) -> Option<Datum<InternedString>> {
     use steel_parser::ast::CoreForm;
-    let form = CoreForm::named_str(name)?;
+    // Passes see expanded code, where a define is the core form, printed as `define`
+    let form = CoreForm::named_str(name)
+        .or_else(|| (name == "define").then_some(CoreForm::Define))?;
     matches!(
         form,
         CoreForm::If

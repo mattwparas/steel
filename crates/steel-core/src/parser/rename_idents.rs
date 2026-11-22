@@ -44,6 +44,38 @@ impl<'a> RenameIdentifiersVisitor<'a> {
         self.scope.contains(ident) || self.pattern_variables.contains(ident)
     }
 
+    // A define's signature: its name, then its parameters, which are only in scope in the
+    // body. A curried one, `((f a) b)`, has the name and the first parameters inside.
+    fn bind_signature(&mut self, signature: &mut super::ast::List, body_scope: &mut Option<usize>) {
+        for (index, arg) in signature.args.iter_mut().enumerate() {
+            if index == 1 {
+                body_scope.get_or_insert(self.scope.len());
+            }
+
+            match arg {
+                ExprKind::List(inner) if index == 0 => self.bind_signature(inner, body_scope),
+                ExprKind::List(parameter) => self.bind_default_parameter(parameter),
+                ExprKind::Atom(a) => {
+                    if let SyntaxObject {
+                        ty: Datum::Identifier(s),
+                        ..
+                    } = a.syn
+                    {
+                        if s != *DATUM_SYNTAX {
+                            if !self.pattern_variables.contains(&s) {
+                                self.add(s);
+                            }
+
+                            self.rename_binder(&mut a.syn);
+                            a.syn.introduced_via_macro = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // A body's defines are in scope in the whole body, including before them
     fn bind_defines(&mut self, forms: &[ExprKind]) {
         for form in forms {
@@ -51,15 +83,11 @@ impl<'a> RenameIdentifiersVisitor<'a> {
                 ExprKind::Define(d) => self.bind_name(&d.name),
                 ExprKind::Begin(b) => self.bind_defines(&b.exprs),
                 ExprKind::List(l) => match l.first() {
-                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::Define.is(&syn.ty) => match l.args.get(1) {
-                        Some(ExprKind::List(signature)) => {
-                            if let Some(name) = signature.args.first() {
-                                self.bind_name(name);
-                            }
+                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::is_define_head(&syn.ty) => {
+                        if let Some(name) = l.args.get(1).and_then(CoreForm::define_target) {
+                            self.bind_name(name);
                         }
-                        Some(name) => self.bind_name(name),
-                        None => {}
-                    },
+                    }
                     Some(ExprKind::Atom(Atom { syn })) if CoreForm::Begin.is(&syn.ty) => self.bind_defines(&l.args[1..]),
                     _ if l.first_ident().is_some_and(|x| x.resolve() == "begin") => {
                         self.bind_defines(&l.args[1..])
@@ -397,10 +425,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
             // }
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if CoreForm::Define.is(ty) => {
-                // Uncurry a curried define, like the expander does
-                crate::parser::expand_visitor::uncurry_define(l);
-
+            })) if CoreForm::is_define_head(ty) => {
                 // Index in `scope` where a function define's parameters start
                 let mut body_scope = None;
 
@@ -438,41 +463,9 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
                         }
                     }
 
-                    // (define (name args ...) exprs ...)
-                    Some(ExprKind::List(shorthand_define_function)) => {
-                        for (index, arg) in shorthand_define_function.args.iter_mut().enumerate() {
-                            // The parameters are only in scope in the body
-                            if index == 1 {
-                                body_scope = Some(self.scope.len());
-                            }
-
-                            if let ExprKind::List(parameter) = arg {
-                                if index > 0 {
-                                    self.bind_default_parameter(parameter);
-                                }
-
-                                continue;
-                            }
-
-                            if let ExprKind::Atom(a) = arg {
-                                if let SyntaxObject {
-                                    ty: Datum::Identifier(s),
-                                    ..
-                                } = a.syn
-                                {
-                                    if s != *DATUM_SYNTAX {
-                                        if !self.pattern_variables.contains(&s) {
-                                            self.add(s);
-                                        }
-
-                                        self.rename_binder(&mut a.syn);
-                                        a.syn.introduced_via_macro = true;
-                                        // a.syn.previous_name = Some(s);
-                                    }
-                                }
-                            }
-                        }
-
+                    // (define (name args ...) exprs ...), maybe curried
+                    Some(ExprKind::List(signature)) => {
+                        self.bind_signature(signature, &mut body_scope);
                         body_scope.get_or_insert(self.scope.len());
                     }
 

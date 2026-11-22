@@ -1947,7 +1947,7 @@ impl ASTLowerPass {
             return None;
         };
         match &head.syn.ty {
-            Datum::Identifier(name) => CoreForm::named(*name)
+            Datum::Identifier(name) => CoreForm::named_head(*name, l)
                 .filter(|_| !self.binders.iter().any(|(bound, _)| bound == name)),
             other => CoreForm::of(other),
         }
@@ -1977,10 +1977,6 @@ impl ASTLowerPass {
                 let skip = usize::from(form == Some(CoreForm::Define));
                 for (index, binder) in l.args.iter_mut().enumerate() {
                     if index < skip {
-                        // `(define ((f a) b) ...)`: the inner signature's parameters too
-                        if let ExprKind::List(_) = binder {
-                            self.lower_binders(binder, form, lower_values)?;
-                        }
                         continue;
                     }
                     match binder {

@@ -41,3 +41,20 @@
 (define (((three-deep a) b) c)
   (list a b c))
 (assert! (equal? (((three-deep 1) 2) 3) '(1 2 3)))
+
+;; `define` is a macro over `#%define`; curried definitions are its to take apart
+(define ((rest-outer . xs) . ys)
+  (list xs ys))
+(assert! (equal? ((rest-outer 1 2) 3 4) '((1 2) (3 4))))
+(defn ((times a) b) (* a b))
+(assert! (equal? ((times 2) 5) 10))
+(define (curried-in-a-body)
+  (define ((inner a) b) (* a b))
+  ((inner 3) 4))
+(assert! (equal? (curried-in-a-body) 12))
+(define-syntax define-subtract
+  (syntax-rules ()
+    [(_ name) (define ((name a) b) (- a b))]))
+(define-subtract subtract)
+(assert! (equal? ((subtract 10) 3) 7))
+(assert! (equal? (let ([define list]) (define 1 2)) '(1 2)))

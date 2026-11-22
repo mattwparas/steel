@@ -38,12 +38,14 @@ pub fn tokenize(text: &str) -> Vec<SteelVal> {
                 TokenType::CloseParen(_) => ("close", token.span),
                 // Core forms by their names, as written
                 TokenType::Identifier(name)
-                    if steel_parser::ast::CoreForm::named(*name).is_some_and(|form| {
-                        !matches!(
-                            form,
-                            steel_parser::ast::CoreForm::Return | steel_parser::ast::CoreForm::PlainLet
-                        )
-                    }) =>
+                    if steel_parser::ast::CoreForm::is_define_spelling(*name)
+                        || steel_parser::ast::CoreForm::named(*name).is_some_and(|form| {
+                            !matches!(
+                                form,
+                                steel_parser::ast::CoreForm::Return
+                                    | steel_parser::ast::CoreForm::PlainLet
+                            )
+                        }) =>
                 {
                     ("form", token.span)
                 }

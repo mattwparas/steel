@@ -21,7 +21,7 @@ use steel_parser::tokens::NumberLiteral;
 use crate::compiler::modules::{RequiredModuleMacros, PRELUDE_MODULES};
 use crate::compiler::passes::mangle::NameMangler;
 use crate::compiler::passes::VisitorMutRefUnit;
-use crate::compiler::program::{DEFINE, LAMBDA, LAMBDA_SYMBOL};
+use crate::compiler::program::{LAMBDA, LAMBDA_SYMBOL};
 use crate::parser::ast::ExprKind;
 use crate::parser::parser::{SyntaxObject, SyntaxObjectId};
 use crate::steel_vm::engine::ModuleContainer;
@@ -574,8 +574,11 @@ pub(crate) fn is_let_head(head: &ExprKind) -> bool {
 }
 
 // By its head's spelling, as the reader wrote it, or its keyword once the expander resolved it
+// Whether a list is a define before it's expanded: the core form or the `define` macro
 pub(crate) fn is_define(l: &List) -> bool {
-    l.head_form() == Some(steel_parser::ast::CoreForm::Define)
+    l.first()
+        .and_then(ExprKind::atom_syntax_object)
+        .is_some_and(|x| steel_parser::ast::CoreForm::is_define_head(&x.ty))
 }
 
 pub(crate) fn is_begin(l: &List) -> bool {
@@ -820,15 +823,11 @@ pub(crate) fn rename_template_definitions(forms: &mut [ExprKind]) {
             Some(Datum::Identifier(name)) if name.resolve() == "begin-for-syntax" => {
                 l.args.iter().skip(1).for_each(|x| collect(x, names))
             }
-            _ if form == Some(steel_parser::ast::CoreForm::Define) => match l.get(1) {
-                Some(ExprKind::List(f)) => {
-                    if let Some(name) = f.first() {
-                        collect_name(name, names)
-                    }
+            Some(head) if steel_parser::ast::CoreForm::is_define_head(head) => {
+                if let Some(name) = l.get(1).and_then(steel_parser::ast::CoreForm::define_target) {
+                    collect_name(name, names)
                 }
-                Some(name) => collect_name(name, names),
-                None => {}
-            },
+            }
             _ => {}
         }
     }
@@ -2242,42 +2241,6 @@ fn define_target(target: &ExprKind) -> &ExprKind {
     target
 }
 
-// Rewrites `(define ((f a) b) body ...)` to `(define (f a) (lambda (b) body ...))`
-pub(crate) fn uncurry_define(l: &mut List) {
-    while let Some(ExprKind::List(signature)) = l.args.get(1) {
-        // Leave one without a body for the parser to report
-        if !matches!(signature.first(), Some(ExprKind::List(_))) || l.args.len() < 3 {
-            break;
-        }
-
-        let ExprKind::List(mut signature) = core::mem::take(&mut l.args[1]) else {
-            unreachable!()
-        };
-        let inner = signature.args.remove(0);
-        let span = match define_target(&inner) {
-            ExprKind::List(f) => f.first().and_then(ExprKind::atom_syntax_object),
-            name => name.atom_syntax_object(),
-        }
-        .map(|x| x.span)
-        .unwrap_or_default();
-
-        let mut lambda = thin_vec![
-            ExprKind::Atom(Atom::new(SyntaxObject::new(
-                Datum::Identifier(*LAMBDA),
-                span,
-            ))),
-            ExprKind::List(List::new_maybe_improper(
-                core::mem::take(&mut signature.args),
-                signature.improper,
-            )),
-        ];
-        lambda.extend(l.args.drain(2..));
-
-        l.args[1] = inner;
-        l.args.push(ExprKind::List(List::new(lambda)));
-    }
-}
-
 impl LocalMacro {
     fn expand(
         &self,
@@ -3171,6 +3134,25 @@ impl<'a> Expander<'a> {
         largest
     }
 
+    // Whether a body form is a define: the core form, or the `define` macro, which no local
+    // here binds. Its name is in scope in the whole body before the macro expands.
+    fn defines_here(&self, l: &List) -> bool {
+        if self.list_form(l) == Some(CoreForm::Define) {
+            return true;
+        }
+        let Some(ExprKind::Atom(head)) = l.args.first() else {
+            return false;
+        };
+        let Datum::Identifier(name) = head.syn.ty else {
+            return false;
+        };
+        CoreForm::is_define_spelling(name) && {
+            let mut syn = head.syn.clone();
+            syn.scopes = self.scope_chain.stamped(&head.syn);
+            matches!(self.meaning(&syn), Meaning::Unbound)
+        }
+    }
+
     // The core form a list is here, before its head is resolved: what `resolve_core_head` will
     // make of it
     fn list_form(&self, l: &List) -> Option<CoreForm> {
@@ -3178,7 +3160,7 @@ impl<'a> Expander<'a> {
             return None;
         };
         match head.syn.ty {
-            Datum::Identifier(name) => CoreForm::named(name).filter(|_| {
+            Datum::Identifier(name) => CoreForm::named_head(name, l).filter(|_| {
                 // Its scopes as they will be once it's stamped
                 let mut syn = head.syn.clone();
                 syn.scopes = self.scope_chain.stamped(&head.syn);
@@ -3191,13 +3173,13 @@ impl<'a> Expander<'a> {
     // A head spelled as a core form (`if`, `fn`, ...) is that form unless something here binds
     // the name. It's given the form's keyword, which says so to everything after.
     fn resolve_core_head(&self, l: &mut List) {
+        let Some(name) = l.first_ident().copied() else {
+            return;
+        };
+        let Some(form) = CoreForm::named_head(name, l) else {
+            return;
+        };
         let Some(ExprKind::Atom(head)) = l.args.first_mut() else {
-            return;
-        };
-        let Datum::Identifier(name) = head.syn.ty else {
-            return;
-        };
-        let Some(form) = CoreForm::named(name) else {
             return;
         };
         if matches!(self.meaning(&head.syn), Meaning::Unbound) {
@@ -3529,6 +3511,8 @@ impl<'a> Expander<'a> {
         in_body: bool,
         budget: &mut usize,
     ) -> Result<bool> {
+        // A `define` the body's first scan already recorded, which expands to `#%define`
+        let recorded = !generated && matches!(&*form, ExprKind::List(l) if self.defines_here(l));
         let expanded = self.expand_head_from(form, budget)?;
         let generated = generated || expanded;
 
@@ -3562,7 +3546,7 @@ impl<'a> Expander<'a> {
             return Ok(false);
         }
 
-        if in_body {
+        if in_body && !recorded {
             self.define_body_variables(core::slice::from_mut(form))?;
         }
 
@@ -3664,7 +3648,7 @@ impl<'a> Expander<'a> {
                 }
                 ExprKind::Begin(b) => self.define_body_variables(&b.exprs)?,
                 ExprKind::List(l) if is_begin(l) => self.define_body_variables(&l.args[1..])?,
-                ExprKind::List(l) if l.args.len() > 1 && self.list_form(l) == Some(CoreForm::Define) =>
+                ExprKind::List(l) if l.args.len() > 1 && self.defines_here(l) =>
                 {
                     let target = define_target(&l.args[1]);
                     let binder = match target {
@@ -3681,12 +3665,15 @@ impl<'a> Expander<'a> {
                     if let Some(name) = name {
                         self.in_scope_values.define(name);
                     }
+                    // The `define` macro's form is the `#%define` it expands to
+                    let core = self.list_form(l) == Some(CoreForm::Define);
                     if let Some(kernel) = self.kernel.as_mut() {
                         kernel.defined(
                             target,
                             self.head_body,
                             l.first()
                                 .and_then(ExprKind::atom_syntax_object)
+                                .filter(|_| core)
                                 .map(|x| x.syntax_object_id),
                         )?;
                     }
@@ -3909,15 +3896,6 @@ impl<'a> Expander<'a> {
                             return Ok(());
                         }
                         stop!(BadSyntax => format!("set!: cannot mutate syntax identifier: {}", ty); span);
-                    }
-                }
-
-                // `define` as a plain identifier, as in code built from syntax objects, defines too
-                if let Some(ExprKind::Atom(Atom { syn })) = l.args.first_mut() {
-                    if syn.ty == Datum::Identifier(*DEFINE)
-                        && !self.in_scope_values.contains(&DEFINE)
-                    {
-                        syn.ty = Datum::Define;
                     }
                 }
 
@@ -4257,8 +4235,6 @@ impl<'a> Expander<'a> {
                                 ..
                             },
                     })) if l.args.len() > 1 => {
-                        uncurry_define(l);
-
                         // Record the defined name. A function's parameters and body get the
                         // function's scopes, as with a lambda.
                         let function_scopes =
@@ -5111,11 +5087,19 @@ impl<'a> KernelExpander<'a> {
             }
 
             // Or as a variable. The same define visited again has the same span and form, but
-            // two defines a macro made can share a name's span, so the form is checked too.
-            if let Some((defined, defined_form)) = self.local_variables.get(&(key.clone(), depth)) {
-                if *defined != syn.span || *defined_form != form {
+            // two defines a macro made can share a name's span, so the form is checked too. A
+            // `define` recorded before it expanded has no form yet: its expansion is the form.
+            if let Some((defined, defined_form)) =
+                self.local_variables.get_mut(&(key.clone(), depth))
+            {
+                if defined_form.is_none() && *defined == syn.span {
+                    *defined_form = form;
+                }
+                let defined_form = *defined_form;
+                let defined = *defined;
+                if defined != syn.span || (form.is_some() && defined_form != form) {
                     let span = if defined.start > syn.span.start {
-                        *defined
+                        defined
                     } else {
                         syn.span
                     };

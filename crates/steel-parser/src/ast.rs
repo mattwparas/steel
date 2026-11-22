@@ -1914,7 +1914,7 @@ where
         // TODO maybe add implicit begin here
         // maybe do it later, not sure
         ExprKind::List(l) => {
-            let mut name_ref = l.args.first().ok_or_else(|| {
+            let name_ref = l.args.first().ok_or_else(|| {
                 ParseError::SyntaxError(
                     "define expected a function name, found none".to_string(),
                     syn.span,
@@ -1956,35 +1956,7 @@ where
                 }
             }
 
-            let mut args_stack = Vec::new();
-
-            while let ExprKind::List(l) = name_ref {
-                if l.first_ident() == Some(&DATUM_SYNTAX) {
-                    break;
-                }
-
-                match l.args.first() {
-                    Some(name) => name_ref = name,
-                    None => {
-                        return Err(ParseError::SyntaxError(
-                            "define expected a function name, found none".to_string(),
-                            syn.span,
-                            None,
-                        ));
-                    }
-                }
-
-                if let Some(rest) = l.args.get(1..) {
-                    let mut lst = List::new_maybe_improper(rest.into(), l.improper);
-                    lst.location = l.location;
-                    args_stack.push(lst);
-                } else {
-                    let mut lst = List::new_maybe_improper(ThinVec::new(), l.improper);
-                    lst.location = l.location;
-                    args_stack.push(lst);
-                }
-            }
-
+            // A curried signature, `((f a) b)`, is the define macro's to take apart
             let found_inner_name = Some(name_ref.clone());
 
             let mut args = l.args.into_iter();
@@ -2025,52 +1997,17 @@ where
                 )))
             };
 
-            if args_stack.is_empty() {
-                parameters_are_valid(&args, syn.span)?;
+            parameters_are_valid(&args, syn.span)?;
 
-                let rest = l.improper;
-                let lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
-                    args,
-                    body,
-                    SyntaxObject::new(Datum::Lambda, syn.span),
-                    rest,
-                )));
+            let rest = l.improper;
+            let lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
+                args,
+                body,
+                SyntaxObject::new(Datum::Lambda, syn.span),
+                rest,
+            )));
 
-                Ok(ExprKind::Define(Box::new(Define::new(name, lambda, syn))))
-            } else {
-                args_stack.insert(0, List::new_maybe_improper(args, l.improper));
-                args_stack.reverse();
-
-                for parameters in &args_stack {
-                    parameters_are_valid(&parameters.args, syn.span)?;
-                }
-
-                let first = args_stack.pop().unwrap();
-                let mut lambda =
-                    ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
-                        first.args,
-                        body,
-                        SyntaxObject::new(Datum::Lambda, syn.span),
-                        first.improper,
-                    )));
-
-                while let Some(next) = args_stack.pop() {
-                    lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
-                        next.args,
-                        lambda,
-                        SyntaxObject::new(Datum::Lambda, next.location),
-                        next.improper,
-                    )));
-                }
-
-                let res = ExprKind::Define(Box::new(Define::new(
-                    found_inner_name.unwrap().clone(),
-                    lambda,
-                    syn,
-                )));
-
-                Ok(res)
-            }
+            Ok(ExprKind::Define(Box::new(Define::new(name, lambda, syn))))
         }
         ExprKind::Atom(a) => Ok(ExprKind::Define(Box::new(Define::new(
             {
@@ -2495,7 +2432,7 @@ impl CoreForm {
     pub fn named(name: InternedString) -> Option<CoreForm> {
         Some(match name {
             x if x == *IF => CoreForm::If,
-            x if x == *DEFINE || x == *DEFINE_DEFN || x == *PLAIN_DEFINE => CoreForm::Define,
+            x if x == *PLAIN_DEFINE => CoreForm::Define,
             x if x == *LET => CoreForm::Let,
             x if x == *PLAIN_LET => CoreForm::PlainLet,
             x if x == *QUOTE => CoreForm::Quote,
@@ -2512,13 +2449,58 @@ impl CoreForm {
         })
     }
 
+    /// Whether a name is one of `define`'s spellings: the core form `#%define`, or the
+    /// `define` and `defn` macros over it. For code that looks at definitions before they're
+    /// expanded.
+    pub fn is_define_spelling(name: InternedString) -> bool {
+        name == *DEFINE || name == *DEFINE_DEFN || name == *PLAIN_DEFINE
+    }
+
+    /// The core form a list headed by this name is, if nothing binds the name. A `define`
+    /// is the core form, except a curried one, `(define ((f a) b) ...)`, which is the
+    /// `define` macro's to take apart.
+    pub fn named_head(name: InternedString, l: &List) -> Option<CoreForm> {
+        CoreForm::named_with(name, &l.args)
+    }
+
+    /// `named_head` for a list's items
+    pub fn named_with(name: InternedString, items: &[ExprKind]) -> Option<CoreForm> {
+        CoreForm::named(name).or_else(|| {
+            // A name joined from identifiers, `(#%join-identifiers a b)`, isn't a signature
+            let curried = matches!(items.get(1), Some(ExprKind::List(signature))
+                if matches!(signature.args.first(), Some(ExprKind::List(inner))
+                    if inner.first_ident() != Some(&*DATUM_SYNTAX)));
+            (CoreForm::is_define_spelling(name) && !curried).then_some(CoreForm::Define)
+        })
+    }
+
+    /// Whether a head is `define` before expansion: the keyword, or one of its spellings
+    pub fn is_define_head(ty: &Datum<InternedString>) -> bool {
+        match ty {
+            Datum::Define => true,
+            Datum::Identifier(name) => CoreForm::is_define_spelling(*name),
+            _ => false,
+        }
+    }
+
+    /// The name a define's target defines: the name, or the head of its signature, looking
+    /// through a curried signature's `((f a) b)`
+    pub fn define_target(target: &ExprKind) -> Option<&ExprKind> {
+        let mut target = target;
+        while let ExprKind::List(signature) = target {
+            if signature.first_ident() == Some(&*DATUM_SYNTAX) {
+                break;
+            }
+            target = signature.args.first()?;
+        }
+        Some(target)
+    }
+
     /// `named`, for a name that may not be interned
     pub fn named_str(name: &str) -> Option<CoreForm> {
         // Resolving the constants interns them, so a name that's theirs is found
         [
             &*IF,
-            &*DEFINE,
-            &*DEFINE_DEFN,
             &*PLAIN_DEFINE,
             &*LET,
             &*PLAIN_LET,
@@ -2692,7 +2674,11 @@ impl TryFrom<ThinVec<ExprKind>> for ExprKind {
     type Error = ParseError;
     fn try_from(value: ThinVec<ExprKind>) -> core::result::Result<Self, Self::Error> {
         let form = match value.first() {
-            Some(ExprKind::Atom(a)) => CoreForm::of(&a.syn.ty).map(|form| (form, a.clone())),
+            Some(ExprKind::Atom(a)) => match a.syn.ty {
+                Datum::Identifier(name) => CoreForm::named_with(name, &value),
+                ref other => CoreForm::of(other),
+            }
+            .map(|form| (form, a.clone())),
             _ => None,
         };
         match form {

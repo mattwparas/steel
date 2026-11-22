@@ -1074,7 +1074,7 @@ fn instance_code(
 
     for import in program.imports.iter().filter(|x| x.source.is_none()) {
         code.push(expr_list![
-            ExprKind::ident("define"),
+            ExprKind::ident("#%define"),
             ExprKind::atom(phase1_variable(environment, import.local)),
             import.value.clone(),
         ]);
@@ -1095,7 +1095,7 @@ fn instance_code(
         let body_name = format!("#%transformer:{instance}:{index}");
 
         code.push(expr_list![
-            ExprKind::ident("define"),
+            ExprKind::ident("#%define"),
             ExprKind::ident(&body_name),
             transformer.clone(),
         ]);
@@ -1138,7 +1138,7 @@ fn instance_code(
     ]);
 
     code.push(expr_list![
-        ExprKind::ident("define"),
+        ExprKind::ident("#%define"),
         ExprKind::ident(value),
         ExprKind::List(super::ast::List::new(body)),
     ]);
@@ -1322,7 +1322,7 @@ pub(crate) fn rename_template_binders(
                     Some(arg) => self.bind(arg),
                     None => {}
                 },
-                Some("define") => match l.args.get(1) {
+                Some("define" | "defn" | "#%define") => match l.args.get(1) {
                     Some(ExprKind::List(header)) => header.args.iter().for_each(|x| self.bind(x)),
                     Some(name) => self.bind(name),
                     None => {}
@@ -1395,11 +1395,7 @@ fn phase1_definitions(expr: &ExprKind, names: &mut Vec<InternedString>) {
     };
 
     if is_define(l) {
-        let name = match l.get(1) {
-            Some(ExprKind::List(f)) => f.args.first(),
-            name => name,
-        };
-
+        let name = l.get(1).and_then(steel_parser::ast::CoreForm::define_target);
         names.extend(name.and_then(ExprKind::atom_identifier));
     } else if form_name(l) == Some("begin") {
         l.args
@@ -2633,7 +2629,7 @@ impl Kernel {
             .filter(|import| import.source.is_none())
             .map(|import| {
                 expr_list![
-                    ExprKind::ident("define"),
+                    ExprKind::ident("#%define"),
                     ExprKind::atom(phase1_variable(&environment, import.local)),
                     import.value.clone(),
                 ]
@@ -2675,7 +2671,7 @@ impl Kernel {
             .is_err()
         {
             self.engine.run_raw_program_from_exprs(vec![expr_list![
-                ExprKind::ident("define"),
+                ExprKind::ident("#%define"),
                 ExprKind::ident(&phase1_table(&environment)),
                 expr_list![ExprKind::ident("hash")],
             ]])?;
@@ -3411,7 +3407,7 @@ impl Kernel {
 
         code.extend([
             expr_list![
-                ExprKind::ident("define"),
+                ExprKind::ident("#%define"),
                 ExprKind::ident(&name),
                 expr_list![
                     ExprKind::ident("hash-ref"),
@@ -3420,7 +3416,7 @@ impl Kernel {
                 ],
             ],
             expr_list![
-                ExprKind::ident("define"),
+                ExprKind::ident("#%define"),
                 ExprKind::ident(&phase1_table(&name)),
                 expr_list![
                     ExprKind::ident("hash-ref"),

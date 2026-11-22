@@ -1,3 +1,14 @@
+;; `define` is a macro over the core form `#%define`. It takes apart curried definitions,
+;; `(define ((f a) b) body ...)`, which define `f` as a function returning a function.
+(define-syntax define
+  (syntax-rules ()
+    [(_ ((head . args) . more) body ...) (define (head . args) (lambda more body ...))]
+    [(_ . rest) (#%define . rest)]))
+
+(define-syntax defn
+  (syntax-rules ()
+    [(_ . rest) (define . rest)]))
+
 (provide caar
          datum->syntax
          identifier?

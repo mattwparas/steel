@@ -3716,11 +3716,7 @@ fn defined_names(expr: &ExprKind, names: &mut FxHashSet<InternedString>) {
         ExprKind::Define(d) => names.extend(d.name.atom_identifier()),
         ExprKind::Begin(b) => b.exprs.iter().for_each(|x| defined_names(x, names)),
         ExprKind::List(l) if crate::parser::expand_visitor::is_define(l) => {
-            let name = match l.get(1) {
-                Some(ExprKind::List(f)) => f.args.first(),
-                name => name,
-            };
-
+            let name = l.get(1).and_then(steel_parser::ast::CoreForm::define_target);
             names.extend(name.and_then(ExprKind::atom_identifier));
         }
         ExprKind::List(l) if l.first_ident() == Some(&*BEGIN) => {
@@ -3736,7 +3732,8 @@ fn is_builtin_import(form: &ExprKind) -> bool {
         let value = match form {
             ExprKind::Define(d) => &d.body,
             ExprKind::List(l)
-                if l.first_ident().is_some_and(|x| x.resolve() == "define") && l.len() == 3 =>
+                if l.first_ident().is_some_and(|x| matches!(x.resolve(), "define" | "#%define"))
+                    && l.len() == 3 =>
             {
                 &l.args[2]
             }
@@ -3954,6 +3951,11 @@ fn expand_head(
                     return Ok(());
                 };
 
+                // A core form isn't a macro use, a plain `define` included
+                if steel_parser::ast::CoreForm::named_head(head, l).is_some() {
+                    return Ok(());
+                }
+
                 // A head the prelude or a required module wrote is left to the full expansion
                 if l.first()
                     .and_then(ExprKind::atom_syntax_object)
@@ -4092,36 +4094,41 @@ fn expand_phase1_forms(
         }
     }
 
-    let makes_phase1 = macro_map.values().any(|m| {
-        m.cases.iter().any(|case| {
-            let mut names = NamesBeginForSyntax(false);
-            crate::compiler::passes::VisitorMutUnitRef::visit(&mut names, &case.body);
-            names.0
+    // The macros whose templates can write phase 1 code
+    let makes_phase1: FxHashSet<InternedString> = macro_map
+        .iter()
+        .filter(|(_, m)| {
+            m.cases.iter().any(|case| {
+                let mut names = NamesBeginForSyntax(false);
+                crate::compiler::passes::VisitorMutUnitRef::visit(&mut names, &case.body);
+                names.0
+            })
         })
-    });
+        .map(|(name, _)| *name)
+        .collect();
 
-    if !makes_phase1 {
+    if makes_phase1.is_empty() {
         return Ok(());
     }
 
     let globals = collect_globals(ast);
 
-    // A use of one of the macros, or a begin containing one
-    fn uses_macro(expr: &ExprKind, macro_map: &FxHashMap<InternedString, SteelMacro>) -> bool {
+    // A use of one of those macros, or a begin containing one
+    fn uses_macro(expr: &ExprKind, makes_phase1: &FxHashSet<InternedString>) -> bool {
         match expr {
-            ExprKind::Begin(b) => b.exprs.iter().any(|x| uses_macro(x, macro_map)),
+            ExprKind::Begin(b) => b.exprs.iter().any(|x| uses_macro(x, makes_phase1)),
             ExprKind::List(l) if crate::parser::expand_visitor::is_begin(l) => {
-                l.args[1..].iter().any(|x| uses_macro(x, macro_map))
+                l.args[1..].iter().any(|x| uses_macro(x, makes_phase1))
             }
             ExprKind::List(l) => l
                 .first_ident()
-                .is_some_and(|name| macro_map.contains_key(name)),
+                .is_some_and(|name| makes_phase1.contains(name)),
             _ => false,
         }
     }
 
     for expr in ast.iter_mut() {
-        if uses_macro(expr, macro_map) {
+        if uses_macro(expr, &makes_phase1) {
             let mut expanded = expr.clone();
             expand(&mut expanded, macro_map, GlobalMap::Set(&globals))?;
 
@@ -4401,7 +4408,7 @@ fn instantiate_for_syntax(
             }
 
             prelude.push(ExprKind::List(List::new(thin_vec![
-                ExprKind::ident("define"),
+                ExprKind::ident("#%define"),
                 ExprKind::atom(provided),
                 ExprKind::List(List::new(thin_vec![
                     ExprKind::ident("%proto-hash-get%"),

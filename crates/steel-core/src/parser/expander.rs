@@ -1,5 +1,5 @@
 use crate::compiler::passes::VisitorMutRefUnit;
-use crate::compiler::program::{BEGIN, DEFINE, ELLIPSES_SYMBOL, IF, LAMBDA};
+use crate::compiler::program::{BEGIN, DEFINE, IF, LAMBDA};
 use crate::parser::ast::{Atom, ExprKind, List, Macro, PatternPair, Vector};
 use crate::parser::expand_visitor::GlobalMap;
 use crate::parser::parser::SyntaxObject;
@@ -1269,7 +1269,8 @@ fn match_single_pattern(
                         ..
                     },
             }) if literal_matches(v, s, syn, in_scope, globals) => true,
-            // Two names of one core form, like `defn` and `define`, are the same binding
+            // Two names of one core form, like `fn` and `lambda`, are the same binding, and so
+            // are `define`, `defn` and `#%define`
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
@@ -1277,7 +1278,9 @@ fn match_single_pattern(
                         ..
                     },
             }) if steel_parser::ast::CoreForm::named(*s)
-                .is_some_and(|form| steel_parser::ast::CoreForm::named(*v) == Some(form)) =>
+                .is_some_and(|form| steel_parser::ast::CoreForm::named(*v) == Some(form))
+                || steel_parser::ast::CoreForm::is_define_spelling(*s)
+                    && steel_parser::ast::CoreForm::is_define_spelling(*v) =>
             {
                 true
             }
