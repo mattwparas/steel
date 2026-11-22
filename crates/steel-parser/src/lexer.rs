@@ -510,19 +510,7 @@ impl<'a> Lexer<'a> {
 
         let token = match self.slice() {
             "." => TokenType::Dot,
-            "if" => TokenType::If,
-            "let" => TokenType::Let,
-            "define" | "defn" | "#%define" => TokenType::Define,
-            "%plain-let" => TokenType::TestLet,
-            "return!" => TokenType::Return,
-            "begin" => TokenType::Begin,
-            "lambda" | "fn" | "#%plain-lambda" | "λ" => TokenType::Lambda,
-            "quote" => TokenType::Quote,
-            "syntax-rules" => TokenType::SyntaxRules,
-            "define-syntax" => TokenType::DefineSyntax,
-            "..." => TokenType::Ellipses,
-            "set!" => TokenType::Set,
-            "require" => TokenType::Require,
+            // Core form names and `...` are identifiers: what one means depends on what binds it
             identifier => {
                 debug_assert!(!identifier.is_empty());
 

@@ -36,16 +36,17 @@ pub fn tokenize(text: &str) -> Vec<SteelVal> {
                     ("open", TokenType::open_span(token.span, *paren_mod))
                 }
                 TokenType::CloseParen(_) => ("close", token.span),
-                TokenType::If
-                | TokenType::Define
-                | TokenType::Let
-                | TokenType::Lambda
-                | TokenType::Require
-                | TokenType::Begin
-                | TokenType::Set
-                | TokenType::Quote
-                | TokenType::DefineSyntax
-                | TokenType::SyntaxRules => ("form", token.span),
+                // Core forms by their names, as written
+                TokenType::Identifier(name)
+                    if steel_parser::ast::CoreForm::named(*name).is_some_and(|form| {
+                        !matches!(
+                            form,
+                            steel_parser::ast::CoreForm::Return | steel_parser::ast::CoreForm::PlainLet
+                        )
+                    }) =>
+                {
+                    ("form", token.span)
+                }
                 TokenType::Identifier(_) => ("identifier", token.span),
                 TokenType::Keyword(_) => ("keyword", token.span),
                 TokenType::StringLiteral(_) => ("string", token.span),

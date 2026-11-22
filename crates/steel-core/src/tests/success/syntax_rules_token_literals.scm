@@ -26,11 +26,22 @@
 (assert-equal! 'a-define (which (define y 5)))
 (assert-equal! 'something-else (which (f 1)))
 
-;; Without the literal, a (quote x) pattern still matches a quoted form only
+;; Without the literal, `quote` in a pattern is a pattern variable, so (quote value) matches
+;; any two-element list
 (define-syntax unlisted
   (syntax-rules ()
-    [(_ (key (quote value))) 'quoted]
-    [(_ (key value)) 'plain]))
+    [(_ (key (quote value))) 'two]
+    [(_ (key value)) 'other]))
 
-(assert-equal! 'quoted (unlisted (args '())))
-(assert-equal! 'plain (unlisted (args (f x))))
+(assert-equal! 'two (unlisted (args '())))
+(assert-equal! 'two (unlisted (args (f x))))
+(assert-equal! 'other (unlisted (args 5)))
+
+;; The same goes for the other core form names
+(define-syntax unlisted-forms
+  (syntax-rules ()
+    [(_ (if a b c)) (if a b c)]
+    [(_ (define x)) 'define-pattern]))
+
+(assert-equal! '(2 3 4) (unlisted-forms (list 2 3 4)))
+(assert-equal! 'define-pattern (unlisted-forms (f 1)))

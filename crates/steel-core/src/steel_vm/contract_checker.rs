@@ -7,7 +7,7 @@ use quickscope::ScopeMap;
 
 use crate::{
     compiler::passes::VisitorMutUnitRef,
-    parser::{tokens::TokenType, visitors::VisitorMut},
+    parser::{tokens::Datum, visitors::VisitorMut},
 };
 use crate::{parser::ast::ExprKind, rvals::Result};
 
@@ -535,12 +535,12 @@ impl<'a> VisitorMut for ContractChecker<'a> {
     fn visit_quote(&mut self, quote: &crate::parser::ast::Quote) -> Self::Output {
         match &quote.expr {
             ExprKind::Atom(a) => match a.syn.ty {
-                TokenType::StringLiteral(_) => Ok(TypeInfo::String),
-                TokenType::IntegerLiteral(_) => Ok(TypeInfo::Int),
-                TokenType::NumberLiteral(_) => Ok(TypeInfo::Float),
-                TokenType::CharacterLiteral(_) => Ok(TypeInfo::Char),
-                TokenType::BooleanLiteral(_) => Ok(TypeInfo::Boolean),
-                TokenType::Identifier(_) => Ok(TypeInfo::Symbol),
+                Datum::StringLiteral(_) => Ok(TypeInfo::String),
+                Datum::IntegerLiteral(_) => Ok(TypeInfo::Int),
+                Datum::NumberLiteral(_) => Ok(TypeInfo::Float),
+                Datum::CharacterLiteral(_) => Ok(TypeInfo::Char),
+                Datum::BooleanLiteral(_) => Ok(TypeInfo::Boolean),
+                Datum::Identifier(_) => Ok(TypeInfo::Symbol),
                 _ => stop!(Generic => format!("ICE: Not sure what to do here: {}", a.syn.ty)),
             },
             // If we get back a generic quoted list, it can be any valid program
@@ -571,12 +571,12 @@ impl<'a> VisitorMut for ContractChecker<'a> {
     // TODO - resolve identifiers with a scope map
     fn visit_atom(&mut self, a: &crate::parser::ast::Atom) -> Self::Output {
         match &a.syn.ty {
-            TokenType::Identifier(a) => Ok(self.get_ident(a.as_str()).unwrap_or(TypeInfo::Unknown)),
-            TokenType::StringLiteral(_) => Ok(TypeInfo::String),
-            TokenType::IntegerLiteral(_) => Ok(TypeInfo::Int),
-            TokenType::NumberLiteral(_) => Ok(TypeInfo::Float),
-            TokenType::CharacterLiteral(_) => Ok(TypeInfo::Char),
-            TokenType::BooleanLiteral(_) => Ok(TypeInfo::Boolean),
+            Datum::Identifier(a) => Ok(self.get_ident(a.as_str()).unwrap_or(TypeInfo::Unknown)),
+            Datum::StringLiteral(_) => Ok(TypeInfo::String),
+            Datum::IntegerLiteral(_) => Ok(TypeInfo::Int),
+            Datum::NumberLiteral(_) => Ok(TypeInfo::Float),
+            Datum::CharacterLiteral(_) => Ok(TypeInfo::Char),
+            Datum::BooleanLiteral(_) => Ok(TypeInfo::Boolean),
             _ => stop!(TypeMismatch => "Unexpected token type"),
         }
     }

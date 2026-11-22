@@ -1,6 +1,6 @@
 use crate::{
     parser::{ParseError, SyntaxObject},
-    tokens::{NumberLiteral, ParenMod, RealLiteral, TokenType},
+    tokens::{NumberLiteral, ParenMod, RealLiteral, Datum},
 };
 use alloc::{
     boxed::Box,
@@ -92,6 +92,10 @@ define_symbols! {
     LAMBDA => "lambda",
     LAMBDA_SYMBOL => "λ",
     LAMBDA_FN => "fn",
+    PLAIN_LAMBDA => "#%plain-lambda",
+    DEFINE_DEFN => "defn",
+    PLAIN_DEFINE => "#%define",
+    ELLIPSIS => "...",
     BEGIN => "begin",
     DOC_MACRO => "@doc",
     REQUIRE_BUILTIN => "require-builtin",
@@ -99,16 +103,12 @@ define_symbols! {
     STRUCT_KEYWORD => "struct",
     UNQUOTE => "unquote",
     UNQUOTE_COMMA => "#%unquote-comma",
-    RAW_UNQUOTE => "#%unquote",
     UNQUOTE_SPLICING => "unquote-splicing",
-    RAW_UNQUOTE_SPLICING => "#%unquote-splicing",
     QUASIQUOTE => "quasiquote",
     RAW_QUOTE => "#%quote",
     QUASISYNTAX => "quasisyntax",
     UNSYNTAX => "unsyntax",
-    RAW_UNSYNTAX => "#%unsyntax",
     UNSYNTAX_SPLICING => "unsyntax-splicing",
-    RAW_UNSYNTAX_SPLICING => "#%unsyntax-splicing",
     SYNTAX_QUOTE => "syntax",
     DEFINE_SYNTAX => "define-syntax",
     SYNTAX_RULES => "syntax-rules",
@@ -364,7 +364,7 @@ impl ExprKind {
 
     pub fn to_string_literal(&self) -> Option<String> {
         if let ExprKind::Atom(a) = self {
-            if let TokenType::StringLiteral(s) = &a.syn.ty {
+            if let Datum::StringLiteral(s) = &a.syn.ty {
                 Some(s.resolve().to_string())
             } else {
                 None
@@ -385,7 +385,7 @@ impl ExprKind {
     pub fn quoted_list() -> ExprKind {
         ExprKind::Quote(Box::new(Quote::new(
             Self::empty(),
-            SyntaxObject::default(TokenType::QuoteTick),
+            SyntaxObject::default(Datum::Quote),
         )))
     }
 
@@ -414,32 +414,32 @@ impl ExprKind {
     }
 
     pub fn atom<T: Into<InternedString>>(name: T) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             name.into(),
         ))))
     }
 
     pub fn ident(name: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             name.into(),
         ))))
     }
 
     pub fn ident_with_span(name: &str, span: Span) -> ExprKind {
         ExprKind::Atom(Atom::new(SyntaxObject::new(
-            TokenType::Identifier(name.into()),
+            Datum::Identifier(name.into()),
             span,
         )))
     }
 
     pub fn string_lit(input: String) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::StringLiteral(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::StringLiteral(
             input.into(),
         ))))
     }
 
     pub fn bool_lit(b: bool) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::BooleanLiteral(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::BooleanLiteral(
             b,
         ))))
     }
@@ -449,7 +449,7 @@ impl ExprKind {
             test,
             then,
             els,
-            SyntaxObject::default(TokenType::If),
+            SyntaxObject::default(Datum::If),
         )))
     }
 
@@ -479,7 +479,7 @@ impl ExprKind {
             self,
             Self::Atom(Atom {
                 syn: SyntaxObject {
-                    ty: TokenType::DefineSyntax,
+                    ty: Datum::DefineSyntax,
                     ..
                 },
             })
@@ -491,7 +491,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     },
             }) => Some(s),
@@ -514,7 +514,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     },
             }) => Ok(s),
@@ -527,7 +527,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     },
             }) => Some(s),
@@ -540,7 +540,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Keyword(s),
+                        ty: Datum::Keyword(s),
                         ..
                     },
             }) => Some(s),
@@ -556,7 +556,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Number(n),
+                        ty: Datum::Number(n),
                         ..
                     },
             }) => match n.resolve() {
@@ -572,7 +572,7 @@ impl ExprKind {
             Self::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::StringLiteral(s),
+                        ty: Datum::StringLiteral(s),
                         ..
                     },
             }) => Some(s.resolve()),
@@ -648,7 +648,7 @@ impl ExprKind {
         if let ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(ref mut s),
+                    ty: Datum::Identifier(ref mut s),
                     ..
                 },
         }) = self
@@ -722,7 +722,7 @@ impl Atom {
     }
 
     pub fn ident(&self) -> Option<&InternedString> {
-        if let TokenType::Identifier(ref ident) = self.syn.ty {
+        if let Datum::Identifier(ref ident) = self.syn.ty {
             Some(ident)
         } else {
             None
@@ -730,7 +730,7 @@ impl Atom {
     }
 
     pub fn ident_mut(&mut self) -> Option<&mut InternedString> {
-        if let TokenType::Identifier(ref mut ident) = self.syn.ty {
+        if let Datum::Identifier(ref mut ident) = self.syn.ty {
             Some(ident)
         } else {
             None
@@ -739,7 +739,7 @@ impl Atom {
 
     pub fn byte(&self) -> Option<u8> {
         // TODO: accept more literals e.g. `3+0i`, `3/3`, etc.
-        let TokenType::Number(number) = &self.syn.ty else {
+        let Datum::Number(number) = &self.syn.ty else {
             return None;
         };
 
@@ -988,7 +988,7 @@ impl Define {
 
     pub fn is_an_alias_definition(&self) -> Option<SyntaxObjectId> {
         if let Some(atom) = self.body.atom_syntax_object() {
-            if let TokenType::Identifier(_) = atom.ty {
+            if let Datum::Identifier(_) = atom.ty {
                 return Some(atom.syntax_object_id);
             }
         }
@@ -1420,7 +1420,7 @@ impl List {
         self.args.split_first_mut().map(|x| x.1)
     }
 
-    pub fn args_proper(self, ty: TokenType<&str>) -> Result<ThinVec<ExprKind>, ParseError> {
+    pub fn args_proper(self, ty: Datum<&str>) -> Result<ThinVec<ExprKind>, ParseError> {
         if self.improper {
             return Err(ParseError::SyntaxError(
                 format!("{} expression requires a proper list", ty),
@@ -1436,7 +1436,7 @@ impl List {
         if let Some(ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(s),
+                    ty: Datum::Identifier(s),
                     ..
                 },
         })) = self.args.first_mut()
@@ -1447,65 +1447,25 @@ impl List {
         }
     }
 
-    pub fn is_require(&self) -> bool {
-        if matches!(
-            self.args.first(),
-            Some(ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: TokenType::Require,
-                    ..
-                },
-            }))
-        ) {
-            return true;
-        }
-
+    /// The core form this list's head is spelled as, if any, without asking what binds it.
+    /// Before expansion that's what the head means, as the reader made it.
+    pub fn head_form(&self) -> Option<CoreForm> {
         match self.args.first() {
-            Some(ExprKind::Atom(Atom {
-                syn:
-                    SyntaxObject {
-                        ty: TokenType::Identifier(i),
-                        ..
-                    },
-            })) if *i == *REQUIRE => true,
-            _ => false,
+            Some(ExprKind::Atom(a)) => CoreForm::of(&a.syn.ty),
+            _ => None,
         }
+    }
+
+    pub fn is_require(&self) -> bool {
+        self.head_form() == Some(CoreForm::Require)
     }
 
     pub fn is_begin(&self) -> bool {
-        matches!(
-            self.args.first(),
-            Some(ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: TokenType::Begin,
-                    ..
-                },
-            }))
-        )
+        self.head_form() == Some(CoreForm::Begin)
     }
 
     pub fn is_define_syntax(&self) -> bool {
-        if let Some(ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::DefineSyntax,
-                    ..
-                },
-        })) = self.args.first()
-        {
-            self.has_define_syntax_shape()
-        } else if let Some(ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::Identifier(i),
-                    ..
-                },
-        })) = self.args.first()
-        {
-            *i == *DEFINE_SYNTAX && self.has_define_syntax_shape()
-        } else {
-            false
-        }
+        self.head_form() == Some(CoreForm::DefineSyntax) && self.has_define_syntax_shape()
     }
 
     // `(define-syntax name transformer)`, or a procedural macro
@@ -1516,46 +1476,18 @@ impl List {
     }
 
     pub fn is_syntax_rules(&self) -> bool {
-        if let Some(ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::SyntaxRules,
-                    ..
-                },
-        })) = self.args.first()
-        {
-            self.args.len() > 2
-        } else if let Some(ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::Identifier(i),
-                    ..
-                },
-        })) = self.args.first()
-        {
-            *i == *SYNTAX_RULES && self.args.len() > 2
-        } else {
-            false
-        }
+        self.head_form() == Some(CoreForm::SyntaxRules) && self.args.len() > 2
     }
 
     pub fn is_quote(&self) -> bool {
-        matches!(
-            self.args.first(),
-            Some(ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: TokenType::Quote,
-                    ..
-                },
-            }))
-        )
+        self.head_form() == Some(CoreForm::Quote)
     }
 
     pub fn first_ident(&self) -> Option<&InternedString> {
         if let Some(ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(s),
+                    ty: Datum::Identifier(s),
                     ..
                 },
         })) = self.args.first()
@@ -1570,7 +1502,7 @@ impl List {
         if let Some(ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(s),
+                    ty: Datum::Identifier(s),
                     ..
                 },
         })) = self.args.get(1)
@@ -1585,7 +1517,7 @@ impl List {
         if let Some(ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(s),
+                    ty: Datum::Identifier(s),
                     ..
                 },
         })) = self.args.get(2)
@@ -1993,7 +1925,7 @@ where
             if let ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(datum_syntax),
+                        ty: Datum::Identifier(datum_syntax),
                         ..
                     },
             }) = name_ref
@@ -2089,7 +2021,7 @@ where
             } else {
                 ExprKind::Begin(Box::new(Begin::new(
                     body_exprs,
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 )))
             };
 
@@ -2100,7 +2032,7 @@ where
                 let lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
                     args,
                     body,
-                    SyntaxObject::new(TokenType::Lambda, syn.span),
+                    SyntaxObject::new(Datum::Lambda, syn.span),
                     rest,
                 )));
 
@@ -2118,7 +2050,7 @@ where
                     ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
                         first.args,
                         body,
-                        SyntaxObject::new(TokenType::Lambda, syn.span),
+                        SyntaxObject::new(Datum::Lambda, syn.span),
                         first.improper,
                     )));
 
@@ -2126,7 +2058,7 @@ where
                     lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
                         next.args,
                         lambda,
-                        SyntaxObject::new(TokenType::Lambda, next.location),
+                        SyntaxObject::new(Datum::Lambda, next.location),
                         next.improper,
                     )));
                 }
@@ -2217,7 +2149,7 @@ where
     } else {
         ExprKind::Begin(Box::new(Begin::new(
             body_exprs,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )))
     };
 
@@ -2294,7 +2226,7 @@ where
     } else {
         ExprKind::Begin(Box::new(Begin::new(
             body_exprs,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )))
     };
 
@@ -2335,9 +2267,9 @@ where
     let at = |ty| SyntaxObject::new(ty, syn.span);
 
     // This is the body of the define
-    let function: ExprKind = LambdaFunction::new(arguments, body, at(TokenType::Lambda)).into();
+    let function: ExprKind = LambdaFunction::new(arguments, body, at(Datum::Lambda)).into();
 
-    let define: ExprKind = Define::new(name.clone(), function, at(TokenType::Define)).into();
+    let define: ExprKind = Define::new(name.clone(), function, at(Datum::Define)).into();
 
     // Evaluate the application args first:
 
@@ -2355,7 +2287,7 @@ where
 
     let begin = ExprKind::Begin(Box::new(Begin::new(
         vec![define, application],
-        at(TokenType::Begin),
+        at(Datum::Begin),
     )));
 
     let eval_application_args = ExprKind::Let(Box::new(Let::new(
@@ -2373,7 +2305,7 @@ where
     Ok(List::new(thin_vec![LambdaFunction::new(
         thin_vec![],
         eval_application_args,
-        at(TokenType::Lambda),
+        at(Datum::Lambda),
     )
     .into()])
     .into())
@@ -2428,7 +2360,7 @@ where
     } else {
         ExprKind::Begin(Box::new(Begin::new(
             body_exprs,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )))
     };
 
@@ -2466,7 +2398,7 @@ where
     }
 
     // Since we've converted it, we should turn it into a lambda
-    syn.ty = TokenType::Lambda;
+    syn.ty = Datum::Lambda;
 
     let mut function: ThinVec<ExprKind> =
         thin_vec![LambdaFunction::new(arguments, body, syn).into()];
@@ -2507,278 +2439,275 @@ where
     }
 }
 
+/// A core form, as the head of a list names it
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CoreForm {
+    If,
+    Define,
+    Let,
+    PlainLet,
+    Quote,
+    Return,
+    Require,
+    Set,
+    Begin,
+    Lambda,
+    DefineSyntax,
+    SyntaxRules,
+}
+
+impl Datum<InternedString> {
+    /// `...`, as the reader leaves it or as a known ellipsis. Whether the name means the
+    /// ellipsis where it's written is up to the expander.
+    pub fn is_ellipsis(&self) -> bool {
+        match self {
+            Datum::Ellipses => true,
+            Datum::Identifier(ident) => *ident == *ELLIPSIS,
+            _ => false,
+        }
+    }
+}
+
+impl CoreForm {
+    /// The core form a list's head names by itself, if any: a keyword (what the compiler writes
+    /// for a core form, and a lowered form's location), or an identifier spelled as one. An
+    /// identifier only names it where no local of that name binds it, which the caller checks.
+    pub fn of(head: &Datum<InternedString>) -> Option<CoreForm> {
+        Some(match head {
+            Datum::If => CoreForm::If,
+            Datum::Define => CoreForm::Define,
+            Datum::Let => CoreForm::Let,
+            Datum::TestLet => CoreForm::PlainLet,
+            Datum::Quote => CoreForm::Quote,
+            Datum::Return => CoreForm::Return,
+            Datum::Require => CoreForm::Require,
+            Datum::Set => CoreForm::Set,
+            Datum::Begin => CoreForm::Begin,
+            Datum::Lambda => CoreForm::Lambda,
+            Datum::DefineSyntax => CoreForm::DefineSyntax,
+            Datum::SyntaxRules => CoreForm::SyntaxRules,
+            Datum::Identifier(name) => return CoreForm::named(*name),
+            _ => return None,
+        })
+    }
+
+    /// The core form an identifier with this name names
+    pub fn named(name: InternedString) -> Option<CoreForm> {
+        Some(match name {
+            x if x == *IF => CoreForm::If,
+            x if x == *DEFINE || x == *DEFINE_DEFN || x == *PLAIN_DEFINE => CoreForm::Define,
+            x if x == *LET => CoreForm::Let,
+            x if x == *PLAIN_LET => CoreForm::PlainLet,
+            x if x == *QUOTE => CoreForm::Quote,
+            x if x == *RETURN => CoreForm::Return,
+            x if x == *REQUIRE => CoreForm::Require,
+            x if x == *SET => CoreForm::Set,
+            x if x == *BEGIN => CoreForm::Begin,
+            x if x == *LAMBDA || x == *LAMBDA_FN || x == *LAMBDA_SYMBOL || x == *PLAIN_LAMBDA => {
+                CoreForm::Lambda
+            }
+            x if x == *DEFINE_SYNTAX => CoreForm::DefineSyntax,
+            x if x == *SYNTAX_RULES => CoreForm::SyntaxRules,
+            _ => return None,
+        })
+    }
+
+    /// `named`, for a name that may not be interned
+    pub fn named_str(name: &str) -> Option<CoreForm> {
+        // Resolving the constants interns them, so a name that's theirs is found
+        [
+            &*IF,
+            &*DEFINE,
+            &*DEFINE_DEFN,
+            &*PLAIN_DEFINE,
+            &*LET,
+            &*PLAIN_LET,
+            &*QUOTE,
+            &*RETURN,
+            &*REQUIRE,
+            &*SET,
+            &*BEGIN,
+            &*LAMBDA,
+            &*LAMBDA_FN,
+            &*LAMBDA_SYMBOL,
+            &*PLAIN_LAMBDA,
+            &*DEFINE_SYNTAX,
+            &*SYNTAX_RULES,
+        ]
+        .into_iter()
+        .find(|x| x.resolve() == name)
+        .and_then(|x| CoreForm::named(*x))
+    }
+
+    /// The keyword the lexer makes for this form
+    pub fn keyword<S>(self) -> Datum<S> {
+        match self {
+            CoreForm::If => Datum::If,
+            CoreForm::Define => Datum::Define,
+            CoreForm::Let => Datum::Let,
+            CoreForm::PlainLet => Datum::TestLet,
+            CoreForm::Quote => Datum::Quote,
+            CoreForm::Return => Datum::Return,
+            CoreForm::Require => Datum::Require,
+            CoreForm::Set => Datum::Set,
+            CoreForm::Begin => Datum::Begin,
+            CoreForm::Lambda => Datum::Lambda,
+            CoreForm::DefineSyntax => Datum::DefineSyntax,
+            CoreForm::SyntaxRules => Datum::SyntaxRules,
+        }
+    }
+
+    /// Whether an atom names this form by itself: its keyword, or an identifier spelled as it.
+    /// Where something could bind the name, that's for the caller to rule out.
+    pub fn is(self, ty: &Datum<InternedString>) -> bool {
+        CoreForm::of(ty) == Some(self)
+    }
+
+    /// Whether this is one of the forms that define macros, which are only built from a list
+    /// while reading
+    pub fn defines_macros(self) -> bool {
+        matches!(self, CoreForm::DefineSyntax | CoreForm::SyntaxRules)
+    }
+}
+
+/// Builds a core form from a list whose head, `head`, names it. `list` is the whole list, the
+/// head included.
+pub fn lower_core_form(
+    form: CoreForm,
+    head: Atom,
+    list: ThinVec<ExprKind>,
+) -> Result<ExprKind, ParseError> {
+    // The form's location says which form it is, whatever its head was spelled
+    let mut head = head;
+    head.syn.ty = form.keyword();
+    let syn = head.syn.clone();
+    match form {
+        CoreForm::If => parse_if(list.into_iter(), syn),
+        CoreForm::Define => parse_define(list.into_iter(), syn),
+        CoreForm::Let => parse_let(list.into_iter(), syn),
+        // TODO: Deprecate
+        CoreForm::PlainLet => parse_new_let(list.into_iter(), syn),
+        CoreForm::Quote => parse_single_argument(list.into_iter(), syn, "quote", |expr, syn| {
+            Quote::new(expr, syn).into()
+        }),
+        CoreForm::Return => {
+            parse_single_argument(list.into_iter(), syn, "return!", |expr, syn| {
+                Return::new(expr, syn).into()
+            })
+        }
+        CoreForm::Require => parse_require(&head, list),
+        CoreForm::Set => parse_set(&head, list),
+        CoreForm::Begin => parse_begin(head, list),
+        CoreForm::Lambda => parse_lambda(head, list),
+        CoreForm::DefineSyntax => parse_define_syntax_rules(syn, list),
+        CoreForm::SyntaxRules => parse_syntax_rules(syn, list),
+    }
+}
+
+// `(define-syntax name (syntax-rules ...))`, its syntax-rules already built
+fn parse_define_syntax_rules(
+    syn: SyntaxObject,
+    value: ThinVec<ExprKind>,
+) -> Result<ExprKind, ParseError> {
+    if value.len() < 3 {
+        return Err(ParseError::SyntaxError(
+            format!("define-syntax expects 2 arguments - the name of the macro and the syntax-rules, found {}", value.len()), syn.span, None
+        ));
+    }
+
+    let mut value_iter = value.into_iter();
+    value_iter.next();
+
+    let name = value_iter.next().unwrap();
+
+    let syntax = value_iter.next();
+
+    let syntax_rules = if let Some(ExprKind::SyntaxRules(s)) = syntax {
+        s
+    } else {
+        return Err(ParseError::SyntaxError(
+            "define-syntax expected a syntax-rules object".to_string(),
+            syn.span,
+            None,
+        ));
+    };
+
+    Ok(ExprKind::Macro(Box::new(Macro::new(
+        name,
+        syntax_rules,
+        syn,
+    ))))
+}
+
+// `(syntax-rules (literal ...) [pattern template] ...)`
+fn parse_syntax_rules(syn: SyntaxObject, value: ThinVec<ExprKind>) -> Result<ExprKind, ParseError> {
+    if value.len() < 3 {
+        return Err(ParseError::SyntaxError(
+            format!("syntax-rules expects a list of introduced syntax, and at least one pattern-body pair, found {} arguments", value.len()), syn.span, None
+        ));
+    }
+
+    let mut value_iter = value.into_iter();
+    value_iter.next();
+
+    let syntax_vec = if let Some(ExprKind::List(l)) = value_iter.next() {
+        l.args
+    } else {
+        return Err(ParseError::SyntaxError(
+            "syntax-rules expects a list of new syntax forms used in the macro".to_string(), syn.span, None));
+    };
+
+    let mut pairs = ThinVec::new();
+    let rest: Vec<_> = value_iter.collect();
+
+    for pair in rest {
+        if let ExprKind::List(l) = pair {
+            if l.args.len() != 2 {
+                return Err(ParseError::SyntaxError(
+                    "syntax-rules requires only one pattern to one body".to_string(),
+                    syn.span,
+                    None,
+                ));
+            }
+
+            let mut pair_iter = l.args.into_iter();
+            let pair_object =
+                PatternPair::new(pair_iter.next().unwrap(), pair_iter.next().unwrap())?;
+            pairs.push(pair_object);
+        } else {
+            return Err(ParseError::SyntaxError(
+                "syntax-rules requires pattern to expressions to be in a list".to_string(),
+                syn.span,
+                None,
+            ));
+        }
+    }
+
+    Ok(ExprKind::SyntaxRules(Box::new(SyntaxRules::new(
+        syntax_vec, pairs, syn,
+    ))))
+}
+
 impl TryFrom<ThinVec<ExprKind>> for ExprKind {
     type Error = ParseError;
     fn try_from(value: ThinVec<ExprKind>) -> core::result::Result<Self, Self::Error> {
-        // let mut value = value.into_iter().peekable();
-
-        // TODO -> get rid of this clone on the first value
-        if let Some(f) = value.first().cloned() {
-            match f {
-                ExprKind::Atom(a) => {
-                    // let value = value.into_iter();
-
-                    match &a.syn.ty {
-                        // Have this also match on the first argument being a TokenType::Identifier("if")
-                        // Do the same for the rest of the arguments
-                        TokenType::If => parse_if(value.into_iter(), a.syn.clone()),
-                        TokenType::Identifier(expr) if *expr == *IF => {
-                            parse_if(value.into_iter(), a.syn.clone())
-                        }
-
-                        TokenType::Define => parse_define(value.into_iter(), a.syn.clone()),
-                        TokenType::Identifier(expr) if *expr == *DEFINE => {
-                            parse_define(value.into_iter(), a.syn.clone())
-                        }
-
-                        TokenType::Let => parse_let(value.into_iter(), a.syn.clone()),
-                        TokenType::Identifier(expr) if *expr == *LET => {
-                            parse_let(value.into_iter(), a.syn.clone())
-                        }
-
-                        // TODO: Deprecate
-                        TokenType::TestLet => parse_new_let(value.into_iter(), a.syn.clone()),
-                        TokenType::Identifier(expr) if *expr == *PLAIN_LET => {
-                            parse_new_let(value.into_iter(), a.syn.clone())
-                        }
-
-                        TokenType::Quote => parse_single_argument(
-                            value.into_iter(),
-                            a.syn.clone(),
-                            "quote",
-                            |expr, syn| Quote::new(expr, syn).into(),
-                        ),
-                        TokenType::Identifier(expr) if *expr == *QUOTE => parse_single_argument(
-                            value.into_iter(),
-                            a.syn.clone(),
-                            "quote",
-                            |expr, syn| Quote::new(expr, syn).into(),
-                        ),
-
-                        TokenType::Return => parse_single_argument(
-                            value.into_iter(),
-                            a.syn.clone(),
-                            "return!",
-                            |expr, syn| Return::new(expr, syn).into(),
-                        ),
-                        TokenType::Identifier(expr) if *expr == *RETURN => parse_single_argument(
-                            value.into_iter(),
-                            a.syn.clone(),
-                            "return!",
-                            |expr, syn| Return::new(expr, syn).into(),
-                        ),
-
-                        TokenType::Require => parse_require(&a, value),
-                        TokenType::Identifier(expr) if *expr == *REQUIRE => {
-                            parse_require(&a, value)
-                        }
-
-                        TokenType::Set => parse_set(&a, value),
-                        TokenType::Identifier(expr) if *expr == *SET => parse_set(&a, value),
-
-                        TokenType::Begin => parse_begin(a, value),
-                        TokenType::Identifier(expr) if *expr == *BEGIN => parse_begin(a, value),
-
-                        TokenType::Lambda => parse_lambda(a, value),
-                        TokenType::Identifier(expr)
-                            if *expr == *LAMBDA
-                                || *expr == *LAMBDA_FN
-                                || *expr == *LAMBDA_SYMBOL =>
-                        {
-                            parse_lambda(a, value)
-                        }
-
-                        TokenType::Identifier(expr) if *expr == *DEFINE_SYNTAX => {
-                            let syn = a.syn.clone();
-
-                            if value.len() < 3 {
-                                return Err(ParseError::SyntaxError(
-                                    format!("define-syntax expects 2 arguments - the name of the macro and the syntax-rules, found {}", value.len()), syn.span, None
-                                ));
-                            }
-
-                            // println!("{}", value.iter().map(|x| x.to_pretty(60)).join("\n\n"));
-
-                            let mut value_iter = value.into_iter();
-                            value_iter.next();
-
-                            let name = value_iter.next().unwrap();
-
-                            let syntax = value_iter.next();
-
-                            // println!("{:?}", syntax);
-
-                            let syntax_rules = if let Some(ExprKind::SyntaxRules(s)) = syntax {
-                                s
-                            } else {
-                                return Err(ParseError::SyntaxError(
-                                    "define-syntax expected a syntax-rules object".to_string(),
-                                    syn.span,
-                                    None,
-                                ));
-                            };
-
-                            Ok(ExprKind::Macro(Box::new(Macro::new(
-                                name,
-                                syntax_rules,
-                                syn,
-                            ))))
-                        }
-
-                        TokenType::DefineSyntax => {
-                            let syn = a.syn.clone();
-
-                            if value.len() < 3 {
-                                return Err(ParseError::SyntaxError(
-                                    format!("define-syntax expects 2 arguments - the name of the macro and the syntax-rules, found {}", value.len()), syn.span, None
-                                ));
-                            }
-
-                            // println!("{}", value.iter().map(|x| x.to_pretty(60)).join("\n\n"));
-
-                            let mut value_iter = value.into_iter();
-                            value_iter.next();
-
-                            let name = value_iter.next().unwrap();
-
-                            let syntax = value_iter.next();
-
-                            // println!("{:?}", syntax);
-
-                            let syntax_rules = if let Some(ExprKind::SyntaxRules(s)) = syntax {
-                                s
-                            } else {
-                                return Err(ParseError::SyntaxError(
-                                    "define-syntax expected a syntax-rules object".to_string(),
-                                    syn.span,
-                                    None,
-                                ));
-                            };
-
-                            Ok(ExprKind::Macro(Box::new(Macro::new(
-                                name,
-                                syntax_rules,
-                                syn,
-                            ))))
-                        }
-                        TokenType::SyntaxRules => {
-                            let syn = a.syn.clone();
-
-                            if value.len() < 3 {
-                                return Err(ParseError::SyntaxError(
-                                    format!("syntax-rules expects a list of introduced syntax, and at least one pattern-body pair, found {} arguments", value.len()), syn.span, None
-                                ));
-                            }
-
-                            let mut value_iter = value.into_iter();
-                            value_iter.next();
-
-                            let syntax_vec = if let Some(ExprKind::List(l)) = value_iter.next() {
-                                l.args
-                            } else {
-                                return Err(ParseError::SyntaxError(
-                                    "syntax-rules expects a list of new syntax forms used in the macro".to_string(), syn.span, None));
-                            };
-
-                            let mut pairs = ThinVec::new();
-                            let rest: Vec<_> = value_iter.collect();
-
-                            for pair in rest {
-                                if let ExprKind::List(l) = pair {
-                                    if l.args.len() != 2 {
-                                        return Err(ParseError::SyntaxError(
-                                            "syntax-rules requires only one pattern to one body"
-                                                .to_string(),
-                                            syn.span,
-                                            None,
-                                        ));
-                                    }
-
-                                    let mut pair_iter = l.args.into_iter();
-                                    let pair_object = PatternPair::new(
-                                        pair_iter.next().unwrap(),
-                                        pair_iter.next().unwrap(),
-                                    )?;
-                                    pairs.push(pair_object);
-                                } else {
-                                    return Err(ParseError::SyntaxError(
-                                        "syntax-rules requires pattern to expressions to be in a list".to_string(), syn.span, None
-                                    ));
-                                }
-                            }
-
-                            Ok(ExprKind::SyntaxRules(Box::new(SyntaxRules::new(
-                                syntax_vec, pairs, syn,
-                            ))))
-                        }
-
-                        TokenType::Identifier(expr) if *expr == *SYNTAX_RULES => {
-                            let syn = a.syn.clone();
-
-                            if value.len() < 3 {
-                                return Err(ParseError::SyntaxError(
-                                    format!("syntax-rules expects a list of introduced syntax, and at least one pattern-body pair, found {} arguments", value.len()), syn.span, None
-                                ));
-                            }
-
-                            let mut value_iter = value.into_iter();
-                            value_iter.next();
-
-                            let syntax_vec = if let Some(ExprKind::List(l)) = value_iter.next() {
-                                l.args
-                            } else {
-                                return Err(ParseError::SyntaxError(
-                                    "syntax-rules expects a list of new syntax forms used in the macro".to_string(), syn.span, None));
-                            };
-
-                            let mut pairs = ThinVec::new();
-                            let rest: Vec<_> = value_iter.collect();
-
-                            for pair in rest {
-                                if let ExprKind::List(l) = pair {
-                                    if l.args.len() != 2 {
-                                        return Err(ParseError::SyntaxError(
-                                            "syntax-rules requires only one pattern to one body"
-                                                .to_string(),
-                                            syn.span,
-                                            None,
-                                        ));
-                                    }
-
-                                    let mut pair_iter = l.args.into_iter();
-                                    let pair_object = PatternPair::new(
-                                        pair_iter.next().unwrap(),
-                                        pair_iter.next().unwrap(),
-                                    )?;
-                                    pairs.push(pair_object);
-                                } else {
-                                    return Err(ParseError::SyntaxError(
-                                        "syntax-rules requires pattern to expressions to be in a list".to_string(), syn.span, None
-                                    ));
-                                }
-                            }
-
-                            Ok(ExprKind::SyntaxRules(Box::new(SyntaxRules::new(
-                                syntax_vec, pairs, syn,
-                            ))))
-                        }
-                        _ => Ok(ExprKind::List(List::new(value))),
-                    }
-                }
-                _ => Ok(ExprKind::List(List::new(value))),
-            }
-        } else {
-            Ok(ExprKind::List(List::new(thin_vec![])))
+        let form = match value.first() {
+            Some(ExprKind::Atom(a)) => CoreForm::of(&a.syn.ty).map(|form| (form, a.clone())),
+            _ => None,
+        };
+        match form {
+            Some((form, head)) => lower_core_form(form, head, value),
+            None => Ok(ExprKind::List(List::new(value))),
         }
     }
 }
 
 fn is_identifier(expr: &ExprKind) -> bool {
-    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, TokenType::Identifier(_)))
+    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, Datum::Identifier(_)))
 }
 
 fn is_keyword(expr: &ExprKind) -> bool {
-    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, TokenType::Keyword(_)))
+    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, Datum::Keyword(_)))
 }
 
 fn not_an_identifier(what: &str, found: &ExprKind, span: Span) -> ParseError {
@@ -2840,7 +2769,7 @@ pub fn parse_lambda(a: Atom, value: ThinVec<ExprKind>) -> Result<ExprKind, Parse
             } else {
                 ExprKind::Begin(Box::new(Begin::new(
                     body_exprs,
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 )))
             };
 
@@ -2860,7 +2789,7 @@ pub fn parse_lambda(a: Atom, value: ThinVec<ExprKind>) -> Result<ExprKind, Parse
             } else {
                 ExprKind::Begin(Box::new(Begin::new(
                     body_exprs,
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 )))
             };
 

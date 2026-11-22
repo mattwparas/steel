@@ -424,10 +424,10 @@
 
 (check-equal? "read, quote shorthand" (list 'quote (list 1 2)) (read (open-input-string "'(1 2)")))
 (check-equal? "read, quasiquote shorthand"
-              (list 'quasiquote (list 'a (list (string->symbol "#%unquote") 'b)))
+              (list 'quasiquote (list 'a (list 'unquote 'b)))
               (read (open-input-string "`(a ,b)")))
 (check-equal? "read, unquote-splicing shorthand"
-              (list 'quasiquote (list 'a (list (string->symbol "#%unquote-splicing") 'b)))
+              (list 'quasiquote (list 'a (list 'unquote-splicing 'b)))
               (read (open-input-string "`(a ,@b)")))
 (check-equal? "read, a bare unquote outside a quasiquote"
               (list 'unquote 'b)

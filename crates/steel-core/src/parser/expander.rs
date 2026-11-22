@@ -5,7 +5,7 @@ use crate::parser::expand_visitor::GlobalMap;
 use crate::parser::parser::SyntaxObject;
 use crate::parser::rename_idents::RenameIdentifiersVisitor;
 use crate::parser::replace_idents::replace_identifiers;
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 
 use crate::parser::span::Span;
 
@@ -235,8 +235,8 @@ impl SteelMacro {
     pub fn parse_from_ast_macro(mut ast_macro: Box<Macro>) -> Result<Self> {
         // HACK: Parse the token as a specific kind of identifier
         if let Some(ident) = ast_macro.name.atom_syntax_object_mut() {
-            if ident.ty == TokenType::DefineSyntax {
-                ident.ty = TokenType::Identifier("define-syntax".into())
+            if ident.ty == Datum::DefineSyntax {
+                ident.ty = Datum::Identifier("define-syntax".into())
             }
         }
 
@@ -662,7 +662,7 @@ impl MacroCase {
 
                             fn visit_atom(&mut self, a: &mut Atom) {
                                 a.syn.introduced_via_macro = true;
-                                if let (Some(scope), TokenType::Identifier(_)) = (self.0, &a.syn.ty)
+                                if let (Some(scope), Datum::Identifier(_)) = (self.0, &a.syn.ty)
                                 {
                                     a.syn.scopes = a.syn.scopes.add(scope);
                                 }
@@ -695,7 +695,7 @@ impl MacroCase {
 
                         fn visit_atom(&mut self, a: &mut Atom) {
                             // Also a string, for a module path a template wrote
-                            if let TokenType::Identifier(_) | TokenType::StringLiteral(_) = a.syn.ty
+                            if let Datum::Identifier(_) | Datum::StringLiteral(_) = a.syn.ty
                             {
                                 // Skip the module scopes if another template wrote it
                                 if !a.syn.scopes.introduced() {
@@ -854,12 +854,7 @@ impl MacroPattern {
                 let ellipsis_span = exprs_iter
                     .peek()
                     .and_then(|(_, expr)| expr.atom_syntax_object())
-                    .filter(|syn| match &syn.ty {
-                        TokenType::Ellipses => true,
-                        // Patterns built from data have `...` as an identifier
-                        TokenType::Identifier(ty) => *ty == *ELLIPSES_SYMBOL,
-                        _ => false,
-                    })
+                    .filter(|syn| syn.ty.is_ellipsis())
                     .map(|syn| syn.span);
 
                 if ellipsis_span.is_some() {
@@ -894,7 +889,7 @@ impl MacroPattern {
             match expr {
                 ExprKind::Atom(Atom {
                     syn: SyntaxObject { ty: s, span, .. },
-                }) => match s {
+                }) => match if s.is_ellipsis() { Datum::Ellipses } else { s } {
                     // A name the reader makes a token, listed as a literal
                     ref token
                         if keyword_token_name(token)
@@ -905,34 +900,16 @@ impl MacroPattern {
                             false,
                         ))
                     }
-                    TokenType::Identifier(t) => {
+                    Datum::Identifier(t) => {
                         if t == ctx.name || ctx.special_forms.contains(&t) {
                             pattern_vec.push(MacroPattern::Syntax(t, false))
                         } else {
                             let peek = exprs_iter.peek().map(|(_, expr)| expr);
 
                             let ellipsis_span = match peek {
-                                Some(ExprKind::Atom(Atom {
-                                    syn:
-                                        SyntaxObject {
-                                            ty: TokenType::Ellipses,
-                                            span,
-                                            ..
-                                        },
-                                })) => Some(*span),
-
-                                // HACK: Somewhere, the ellipses are getting converted back into the raw
-                                // form when doing syntax-case expansion. This is duplicated code of the
-                                // above.
-                                Some(ExprKind::Atom(Atom {
-                                    syn:
-                                        SyntaxObject {
-                                            ty: TokenType::Identifier(ty),
-                                            span,
-                                            ..
-                                        },
-                                })) if *ty == *ELLIPSES_SYMBOL => Some(*span),
-
+                                Some(ExprKind::Atom(Atom { syn })) if syn.ty.is_ellipsis() => {
+                                    Some(syn.span)
+                                }
                                 _ => None,
                             };
 
@@ -958,42 +935,42 @@ impl MacroPattern {
                         }
                     }
                     // TODO: Add all of the tokens here
-                    TokenType::Begin => {
+                    Datum::Begin => {
                         pattern_vec.push(MacroPattern::Syntax(*BEGIN, false));
                     }
-                    TokenType::Define => {
+                    Datum::Define => {
                         pattern_vec.push(MacroPattern::Syntax(*DEFINE, false));
                     }
-                    TokenType::Lambda => {
+                    Datum::Lambda => {
                         pattern_vec.push(MacroPattern::Syntax(*LAMBDA, false));
                     }
-                    TokenType::If => {
+                    Datum::If => {
                         pattern_vec.push(MacroPattern::Syntax(*IF, false));
                     }
-                    TokenType::BooleanLiteral(b) => {
+                    Datum::BooleanLiteral(b) => {
                         pattern_vec.push(MacroPattern::BooleanLiteral(b));
                     }
-                    TokenType::Number(n) => {
+                    Datum::Number(n) => {
                         pattern_vec.push(MacroPattern::NumberLiteral(n));
                     }
-                    TokenType::CharacterLiteral(c) => {
+                    Datum::CharacterLiteral(c) => {
                         pattern_vec.push(MacroPattern::CharacterLiteral(c));
                     }
-                    TokenType::StringLiteral(s) => {
+                    Datum::StringLiteral(s) => {
                         pattern_vec.push(MacroPattern::StringLiteral(s));
                     }
-                    TokenType::Keyword(k) => {
+                    Datum::Keyword(k) => {
                         pattern_vec.push(MacroPattern::Keyword(k));
                     }
                     // TODO: Crunch the quoted values here, and pull them in so that this
                     // holds a body of possible quoted values
-                    TokenType::Quote => {
+                    Datum::Quote => {
                         // pattern_vec.push(MacroPattern::Quote);
                         // match peek_token_iter.peek() {
                         //     Some(ExprKind::Atom(Atom {
                         //         syn:
                         //             SyntaxObject {
-                        //                 ty: TokenType::Ellipses,
+                        //                 ty: Datum::Ellipses,
                         //                 ..
                         //             },
                         //     })) => {
@@ -1011,7 +988,7 @@ impl MacroPattern {
                             Some(ExprKind::Atom(Atom {
                                 syn:
                                     SyntaxObject {
-                                        ty: TokenType::Identifier(s),
+                                        ty: Datum::Identifier(s),
                                         ..
                                     },
                             })) => {
@@ -1024,7 +1001,7 @@ impl MacroPattern {
                             }
                         }
                     }
-                    TokenType::Ellipses => {
+                    Datum::Ellipses => {
                         check_ellipsis!(i + 1 == len, span);
 
                         let last = pattern_vec.pop();
@@ -1288,42 +1265,54 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     syn @ SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     },
             }) if literal_matches(v, s, syn, in_scope, globals) => true,
+            // Two names of one core form, like `defn` and `define`, are the same binding
+            ExprKind::Atom(Atom {
+                syn:
+                    SyntaxObject {
+                        ty: Datum::Identifier(s),
+                        ..
+                    },
+            }) if steel_parser::ast::CoreForm::named(*s)
+                .is_some_and(|form| steel_parser::ast::CoreForm::named(*v) == Some(form)) =>
+            {
+                true
+            }
             // A literal like `quote`, written where the reader made it a token
             ExprKind::Atom(Atom { syn }) if keyword_token_name(&syn.ty) == Some(*v) => true,
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Define,
+                        ty: Datum::Define,
                         ..
                     },
             }) if *v == *DEFINE => true,
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Lambda,
+                        ty: Datum::Lambda,
                         ..
                     },
             }) if *v == *LAMBDA => true,
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Begin,
+                        ty: Datum::Begin,
                         ..
                     },
             }) if *v == *BEGIN => true,
             ExprKind::Atom(Atom {
                 syn: SyntaxObject {
-                    ty: TokenType::If, ..
+                    ty: Datum::If, ..
                 },
             }) if *v == *IF => true,
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Ellipses,
+                        ty: Datum::Ellipses,
                         ..
                     },
             }) => true,
@@ -1333,7 +1322,7 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Keyword(s),
+                        ty: Datum::Keyword(s),
                         ..
                     },
             }) if s == k => true,
@@ -1343,7 +1332,7 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::BooleanLiteral(s),
+                        ty: Datum::BooleanLiteral(s),
                         ..
                     },
             }) if s == b => true,
@@ -1353,7 +1342,7 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Number(t),
+                        ty: Datum::Number(t),
                         ..
                     },
             }) => {
@@ -1373,7 +1362,7 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::CharacterLiteral(s),
+                        ty: Datum::CharacterLiteral(s),
                         ..
                     },
             }) if s == c => true,
@@ -1383,7 +1372,7 @@ fn match_single_pattern(
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::StringLiteral(b),
+                        ty: Datum::StringLiteral(b),
                         ..
                     },
             }) if s == b => true,
@@ -1422,7 +1411,7 @@ fn match_single_pattern(
                 // ExprKind::Atom(Atom {
                 //     syn:
                 //         SyntaxObject {
-                //             ty: TokenType::Quote | TokenType::QuoteTick,
+                //             ty: Datum::Quote | Datum::QuoteTick,
                 //             ..
                 //         },
                 // }) => {
@@ -1433,7 +1422,7 @@ fn match_single_pattern(
                 // ExprKind::Atom(Atom {
                 //     syn:
                 //         SyntaxObject {
-                //             ty: TokenType::Identifier(s),
+                //             ty: Datum::Identifier(s),
                 //             ..
                 //         },
                 // }) if s.resolve() == "QUOTE" => {
@@ -1705,12 +1694,12 @@ mod match_list_pattern_tests {
 
     use super::*;
 
-    fn atom(t: TokenType<InternedString>) -> ExprKind {
+    fn atom(t: Datum<InternedString>) -> ExprKind {
         ExprKind::Atom(Atom::new(SyntaxObject::default(t)))
     }
 
     fn atom_identifier(s: &str) -> ExprKind {
-        atom(TokenType::Identifier(s.into()))
+        atom(Datum::Identifier(s.into()))
     }
 
     fn atom_int(n: isize) -> ExprKind {
@@ -1908,7 +1897,7 @@ mod match_list_pattern_tests {
 
         let list_expr = List::new(thin_vec![
             atom_identifier("->>"),
-            atom(TokenType::Number(
+            atom(Datum::Number(
                 NumberLiteral::Real(RealLiteral::Rational(
                     IntLiteral::Small(18),
                     IntLiteral::Small(24),
@@ -1933,7 +1922,7 @@ mod collect_bindings_tests {
     use super::*;
 
     fn atom_identifier(s: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             s.into(),
         ))))
     }
@@ -2155,23 +2144,23 @@ mod collect_bindings_tests {
 }
 
 // The name of a token the reader makes from a name, like `quote` or `define`
-fn keyword_token_name(ty: &TokenType<InternedString>) -> Option<InternedString> {
+fn keyword_token_name(ty: &Datum<InternedString>) -> Option<InternedString> {
     use steel_parser::ast::{
         BEGIN, DEFINE, IF, LAMBDA, LET, PLAIN_LET, QUOTE, REQUIRE, RETURN, SET,
     };
     Some(match ty {
-        TokenType::Quote => *QUOTE,
-        TokenType::If => *IF,
-        TokenType::Define => *DEFINE,
-        TokenType::Lambda => *LAMBDA,
-        TokenType::Begin => *BEGIN,
-        TokenType::Let => *LET,
-        TokenType::TestLet => *PLAIN_LET,
-        TokenType::Set => *SET,
-        TokenType::Require => *REQUIRE,
-        TokenType::Return => *RETURN,
-        TokenType::DefineSyntax => InternedString::from_static("define-syntax"),
-        TokenType::SyntaxRules => InternedString::from_static("syntax-rules"),
+        Datum::Quote => *QUOTE,
+        Datum::If => *IF,
+        Datum::Define => *DEFINE,
+        Datum::Lambda => *LAMBDA,
+        Datum::Begin => *BEGIN,
+        Datum::Let => *LET,
+        Datum::TestLet => *PLAIN_LET,
+        Datum::Set => *SET,
+        Datum::Require => *REQUIRE,
+        Datum::Return => *RETURN,
+        Datum::DefineSyntax => InternedString::from_static("define-syntax"),
+        Datum::SyntaxRules => InternedString::from_static("syntax-rules"),
         _ => return None,
     })
 }
@@ -2210,7 +2199,7 @@ mod macro_case_expand_test {
     // }
 
     fn atom_identifier(s: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             s.into(),
         ))))
     }

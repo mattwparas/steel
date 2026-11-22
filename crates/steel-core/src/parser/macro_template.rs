@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use steel_parser::{
     ast::{Atom, Begin, ExprKind, List, Vector},
     interner::InternedString,
-    tokens::TokenType,
+    tokens::Datum,
 };
 
 use crate::{
@@ -60,11 +60,10 @@ impl MacroTemplate {
         let len = elements.len();
 
         while let Some((i, expr)) = iter.next() {
-            // Note: `(... template)` treats the ellipses in `template` as identifiers, and we have this
-            // silly business with the TokenType::Ellipses we have to deal with. So while we still have that,
-            // we have to hack around it.
-            let ellipsis =
-                expr.atom_syntax_object().map(|syn| syn.ty.clone()) == Some(TokenType::Ellipses);
+            // `(... template)` treats the ellipses in `template` as identifiers
+            let ellipsis = expr
+                .atom_syntax_object()
+                .is_some_and(|syn| syn.ty.is_ellipsis());
 
             if !self.escaped && i == 0 && len == 2 && ellipsis && list_ty == ListType::Normal {
                 let (_, next) = iter.next().unwrap();
@@ -86,8 +85,8 @@ impl MacroTemplate {
                 .iter()
                 .take_while(|expr| {
                     expr.atom_syntax_object().is_some_and(|syn| match syn.ty {
-                        TokenType::Ellipses => true,
-                        TokenType::Identifier(ident) => ident == *ELLIPSES_SYMBOL,
+                        Datum::Ellipses => true,
+                        Datum::Identifier(ident) => ident == *ELLIPSES_SYMBOL,
                         _ => false,
                     })
                 })
@@ -181,8 +180,8 @@ fn pattern_variables(
 ) {
     let is_ellipsis = |expr: &ExprKind| {
         expr.atom_syntax_object().is_some_and(|syn| match syn.ty {
-            TokenType::Ellipses => true,
-            TokenType::Identifier(ident) => ident == *ELLIPSES_SYMBOL,
+            Datum::Ellipses => true,
+            Datum::Identifier(ident) => ident == *ELLIPSES_SYMBOL,
             _ => false,
         })
     };
@@ -258,8 +257,8 @@ impl MacroTemplate {
             .and_then(ExprKind::atom_syntax_object)
             .map(|x| &x.ty)
         {
-            Some(TokenType::Lambda) => Some("lambda"),
-            Some(TokenType::Let) => Some("let"),
+            Some(Datum::Lambda) => Some("lambda"),
+            Some(Datum::Let) => Some("let"),
             _ => crate::parser::kernel::form_name(l),
         };
 
@@ -271,7 +270,7 @@ impl MacroTemplate {
                 self.templates -= 1;
                 return Some(result);
             }
-            Some("#%unsyntax" | "#%unsyntax-splicing") if self.templates > 0 => {
+            Some("unsyntax" | "unsyntax-splicing") if self.templates > 0 => {
                 self.templates -= 1;
                 let result = self.visit_list_elements(&l.args, ListType::Normal);
                 self.templates += 1;
@@ -450,7 +449,7 @@ impl VisitorMutControlFlow for MacroTemplate {
 
     #[inline]
     fn visit_atom(&mut self, atom: &Atom) -> ControlFlow<()> {
-        if atom.syn.ty == TokenType::Ellipses && !self.escaped {
+        if atom.syn.ty.is_ellipsis() && !self.escaped {
             self.result = steelerr![BadSyntax => "ellipses are not a valid identifier in templates"; atom.syn.span];
             return ControlFlow::Break(());
         }

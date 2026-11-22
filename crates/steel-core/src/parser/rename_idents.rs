@@ -1,12 +1,13 @@
+use steel_parser::ast::CoreForm;
 use steel_parser::ast::{
-    Atom, LAMBDA, LAMBDA_FN, PLAIN_LET, QUASIQUOTE, RAW_QUOTE, RAW_UNQUOTE, RAW_UNQUOTE_SPLICING,
+    Atom, LAMBDA, LAMBDA_FN, PLAIN_LET, QUASIQUOTE, RAW_QUOTE,
     UNQUOTE, UNQUOTE_COMMA, UNQUOTE_SPLICING,
 };
 
 use crate::compiler::program::{DATUM_SYNTAX, LAMBDA_SYMBOL};
 use crate::parser::ast::ExprKind;
 use crate::parser::parser::SyntaxObject;
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 use crate::parser::visitors::VisitorMutRef;
 
 use std::collections::HashSet;
@@ -50,13 +51,7 @@ impl<'a> RenameIdentifiersVisitor<'a> {
                 ExprKind::Define(d) => self.bind_name(&d.name),
                 ExprKind::Begin(b) => self.bind_defines(&b.exprs),
                 ExprKind::List(l) => match l.first() {
-                    Some(ExprKind::Atom(Atom {
-                        syn:
-                            SyntaxObject {
-                                ty: TokenType::Define,
-                                ..
-                            },
-                    })) => match l.args.get(1) {
+                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::Define.is(&syn.ty) => match l.args.get(1) {
                         Some(ExprKind::List(signature)) => {
                             if let Some(name) = signature.args.first() {
                                 self.bind_name(name);
@@ -65,13 +60,7 @@ impl<'a> RenameIdentifiersVisitor<'a> {
                         Some(name) => self.bind_name(name),
                         None => {}
                     },
-                    Some(ExprKind::Atom(Atom {
-                        syn:
-                            SyntaxObject {
-                                ty: TokenType::Begin,
-                                ..
-                            },
-                    })) => self.bind_defines(&l.args[1..]),
+                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::Begin.is(&syn.ty) => self.bind_defines(&l.args[1..]),
                     _ if l.first_ident().is_some_and(|x| x.resolve() == "begin") => {
                         self.bind_defines(&l.args[1..])
                     }
@@ -89,7 +78,7 @@ impl<'a> RenameIdentifiersVisitor<'a> {
         }
 
         if let Some(ExprKind::Atom(a)) = parameter.args.first_mut() {
-            if let TokenType::Identifier(s) = a.syn.ty {
+            if let Datum::Identifier(s) = a.syn.ty {
                 if !self.pattern_variables.contains(&s) {
                     self.add(s);
                 }
@@ -127,9 +116,9 @@ impl<'a> RenameIdentifiersVisitor<'a> {
     fn visit_data(&mut self, expr: &mut ExprKind, depth: Option<usize>) {
         match expr {
             ExprKind::Atom(a) => {
-                if let TokenType::Identifier(s) = a.syn.ty {
+                if let Datum::Identifier(s) = a.syn.ty {
                     if self.pattern_variables.contains(&s) {
-                        a.syn.ty = TokenType::Identifier(("##".to_string() + s.resolve()).into());
+                        a.syn.ty = Datum::Identifier(("##".to_string() + s.resolve()).into());
                     }
                 }
             }
@@ -171,7 +160,7 @@ impl RenameIdentifiersVisitor<'_> {
     fn visit_nested_template(&mut self, expr: &mut ExprKind) {
         match expr {
             ExprKind::Atom(a) => {
-                if let TokenType::Identifier(s) = a.syn.ty {
+                if let Datum::Identifier(s) = a.syn.ty {
                     if self.syntax.contains(&s) || s == *DATUM_SYNTAX {
                         return;
                     }
@@ -179,7 +168,7 @@ impl RenameIdentifiersVisitor<'_> {
                     if self.is_gensym(&s) {
                         if self.pattern_variables.contains(&s) {
                             a.syn.ty =
-                                TokenType::Identifier(("##".to_string() + s.resolve()).into());
+                                Datum::Identifier(("##".to_string() + s.resolve()).into());
                         }
                     } else {
                         a.syn.unresolved = true;
@@ -190,14 +179,14 @@ impl RenameIdentifiersVisitor<'_> {
             ExprKind::List(l) => match l.first() {
                 Some(ExprKind::Atom(Atom {
                     syn: SyntaxObject { ty, .. },
-                })) if *ty == TokenType::Quote || *ty == TokenType::Identifier(*RAW_QUOTE) => {
+                })) if CoreForm::Quote.is(ty) || *ty == Datum::Identifier(*RAW_QUOTE) => {
                     for expr in &mut l.args[1..] {
                         self.visit_data(expr, None);
                     }
                 }
                 Some(ExprKind::Atom(Atom {
                     syn: SyntaxObject { ty, .. },
-                })) if *ty == TokenType::Identifier(*QUASIQUOTE) => {
+                })) if *ty == Datum::Identifier(*QUASIQUOTE) => {
                     for expr in &mut l.args[1..] {
                         self.visit_data(expr, Some(1));
                     }
@@ -252,7 +241,7 @@ impl RenameIdentifiersVisitor<'_> {
     // A pattern variable gets the `##` its pattern has. The template's own binders keep their
     // names and scopes, which tell them apart.
     fn rename_binder(&self, syn: &mut SyntaxObject) {
-        if let TokenType::Identifier(s) = syn.ty {
+        if let Datum::Identifier(s) = syn.ty {
             if self.pattern_variables.contains(&s) {
                 *syn = renamed_binder(s);
             }
@@ -262,7 +251,7 @@ impl RenameIdentifiersVisitor<'_> {
 
 // Renamed form of a binder the template introduces
 fn renamed_binder(s: impl core::borrow::Borrow<InternedString>) -> SyntaxObject {
-    SyntaxObject::default(TokenType::Identifier(
+    SyntaxObject::default(Datum::Identifier(
         ("##".to_string() + s.borrow().resolve()).into(),
     ))
 }
@@ -270,9 +259,7 @@ fn renamed_binder(s: impl core::borrow::Borrow<InternedString>) -> SyntaxObject 
 fn is_unquote(head: &InternedString) -> bool {
     *head == *UNQUOTE
         || *head == *UNQUOTE_COMMA
-        || *head == *RAW_UNQUOTE
         || *head == *UNQUOTE_SPLICING
-        || *head == *RAW_UNQUOTE_SPLICING
 }
 
 impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
@@ -287,14 +274,14 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
     fn visit_define(&mut self, define: &mut super::ast::Define) -> Self::Output {
         if let ExprKind::Atom(a) = &mut define.name {
             if let SyntaxObject {
-                ty: TokenType::Identifier(ref s),
+                ty: Datum::Identifier(ref s),
                 ..
             } = a.syn
             {
                 // If this is a special pattern variable, don't do any mangling of the variable
                 if !self.pattern_variables.contains(s) {
                     self.add(*s);
-                    // a.syn = SyntaxObject::default(TokenType::Identifier("##".to_string() + s));
+                    // a.syn = SyntaxObject::default(Datum::Identifier("##".to_string() + s));
                 }
 
                 self.rename_binder(&mut a.syn);
@@ -314,7 +301,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
         for arg in &mut lambda_function.args {
             if let ExprKind::Atom(a) = arg {
                 if let SyntaxObject {
-                    ty: TokenType::Identifier(ref s),
+                    ty: Datum::Identifier(ref s),
                     ..
                 } = a.syn
                 {
@@ -353,14 +340,14 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
     fn visit_atom(&mut self, a: &mut super::ast::Atom) -> Self::Output {
         let token = a.syn.ty.clone();
-        if let TokenType::Identifier(s) = token {
+        if let Datum::Identifier(s) = token {
             if self.syntax.contains(&s) || s == *DATUM_SYNTAX {
                 return;
             }
 
             if self.is_gensym(&s) {
                 if self.pattern_variables.contains(&s) {
-                    a.syn.ty = TokenType::Identifier(("##".to_string() + s.resolve()).into());
+                    a.syn.ty = Datum::Identifier(("##".to_string() + s.resolve()).into());
                 }
             } else {
                 a.syn.unresolved = true;
@@ -387,7 +374,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
         match l.first() {
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if *ty == TokenType::Quote || *ty == TokenType::Identifier(*RAW_QUOTE) => {
+            })) if CoreForm::Quote.is(ty) || *ty == Datum::Identifier(*RAW_QUOTE) => {
                 for expr in &mut l.args[1..] {
                     self.visit_data(expr, None);
                 }
@@ -395,7 +382,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if *ty == TokenType::Identifier(*QUASIQUOTE) => {
+            })) if *ty == Datum::Identifier(*QUASIQUOTE) => {
                 for expr in &mut l.args[1..] {
                     self.visit_data(expr, Some(1));
                 }
@@ -403,14 +390,14 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
             // Some(ExprKind::Atom(Atom {
             //     syn: SyntaxObject { ty, .. },
-            // })) if *ty == TokenType::Identifier(*DATUM_SYNTAX) => {
+            // })) if *ty == Datum::Identifier(*DATUM_SYNTAX) => {
             //     for expr in &mut l.args {
             //         self.visit(expr);
             //     }
             // }
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if *ty == TokenType::Define => {
+            })) if CoreForm::Define.is(ty) => {
                 // Uncurry a curried define, like the expander does
                 crate::parser::expand_visitor::uncurry_define(l);
 
@@ -422,7 +409,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
                     // (define name expr)
                     Some(ExprKind::Atom(a)) => {
                         if let SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             ..
                         } = a.syn
                         {
@@ -469,7 +456,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
                             if let ExprKind::Atom(a) = arg {
                                 if let SyntaxObject {
-                                    ty: TokenType::Identifier(s),
+                                    ty: Datum::Identifier(s),
                                     ..
                                 } = a.syn
                                 {
@@ -509,10 +496,10 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if *ty == TokenType::Lambda
-                || *ty == TokenType::Identifier(*LAMBDA_SYMBOL)
-                || *ty == TokenType::Identifier(*LAMBDA)
-                || *ty == TokenType::Identifier(*LAMBDA_FN) =>
+            })) if CoreForm::Lambda.is(ty)
+                || *ty == Datum::Identifier(*LAMBDA_SYMBOL)
+                || *ty == Datum::Identifier(*LAMBDA)
+                || *ty == Datum::Identifier(*LAMBDA_FN) =>
             {
                 let depth = self.scope.len();
                 let arguments = l.args.get_mut(1);
@@ -526,7 +513,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
                         if let ExprKind::Atom(a) = arg {
                             if let SyntaxObject {
-                                ty: TokenType::Identifier(s),
+                                ty: Datum::Identifier(s),
                                 ..
                             } = a.syn
                             {
@@ -544,7 +531,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
                 if let Some(ExprKind::Atom(a)) = arguments {
                     if let SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     } = a.syn
                     {
@@ -571,7 +558,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if *ty == TokenType::Let || *ty == TokenType::Identifier(*PLAIN_LET) => {
+            })) if CoreForm::Let.is(ty) || *ty == Datum::Identifier(*PLAIN_LET) => {
                 let depth = self.scope.len();
 
                 // The bindings aren't in scope in the values, and a named let's name is only in
@@ -612,7 +599,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
                 for binder in binders {
                     if let ExprKind::Atom(a) = binder {
                         if let SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             ..
                         } = a.syn
                         {
@@ -675,7 +662,7 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
         for (arg, _) in &mut l.bindings {
             if let ExprKind::Atom(a) = arg {
                 if let SyntaxObject {
-                    ty: TokenType::Identifier(ref s),
+                    ty: Datum::Identifier(ref s),
                     ..
                 } = a.syn
                 {
@@ -710,14 +697,14 @@ mod rename_visitor_tests {
 
     use steel_parser::tokens::IntLiteral;
 
-    use super::TokenType::*;
+    use super::Datum::*;
     use super::*;
     use crate::parser::ast::{Atom, Define, If, LambdaFunction, List};
 
     use thin_vec::thin_vec;
 
     fn atom_identifier(s: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             s.into(),
         ))))
     }
@@ -739,7 +726,7 @@ mod rename_visitor_tests {
                 ExprKind::Atom(Atom::new(SyntaxObject::default(Identifier("x".into())))),
                 atom_int(10),
             ])),
-            SyntaxObject::default(TokenType::Lambda),
+            SyntaxObject::default(Datum::Lambda),
         )));
 
         let post_condition = ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
@@ -751,7 +738,7 @@ mod rename_visitor_tests {
                 ExprKind::Atom(Atom::new(SyntaxObject::default(Identifier("x".into())))),
                 atom_int(10),
             ])),
-            SyntaxObject::default(TokenType::Lambda),
+            SyntaxObject::default(Datum::Lambda),
         )));
 
         let mut visitor = RenameIdentifiersVisitor::new(&[], &[]);
@@ -787,14 +774,14 @@ mod rename_visitor_tests {
         let mut pre_condition: ExprKind = Define::new(
             atom_identifier("applesauce"),
             atom_int(10),
-            SyntaxObject::default(TokenType::Define),
+            SyntaxObject::default(Datum::Define),
         )
         .into();
 
         let post_condition: ExprKind = Define::new(
             atom_identifier("applesauce"),
             atom_int(10),
-            SyntaxObject::default(TokenType::Define),
+            SyntaxObject::default(Datum::Define),
         )
         .into();
 
@@ -812,7 +799,7 @@ mod rename_visitor_tests {
             ])
             .into(),
             atom_int(1),
-            SyntaxObject::default(TokenType::Define),
+            SyntaxObject::default(Datum::Define),
         )
         .into();
 
@@ -823,7 +810,7 @@ mod rename_visitor_tests {
             ])
             .into(),
             atom_int(1),
-            SyntaxObject::default(TokenType::Define),
+            SyntaxObject::default(Datum::Define),
         )
         .into();
 

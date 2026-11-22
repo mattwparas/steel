@@ -17,7 +17,7 @@ use crate::{
         interner::InternedString,
         kernel::Kernel,
         parser::SyntaxObject,
-        tokens::TokenType,
+        tokens::Datum,
         tryfrom_visitor::TryFromExprKindForSteelVal,
     },
     rerrs::ErrorKind,
@@ -318,14 +318,14 @@ struct ConstantEvaluator<'a> {
     scope_contains_define: bool,
 }
 
-// Converts the atom value into a `TokenType`.
-fn steelval_to_atom(value: &SteelVal) -> Option<TokenType<InternedString>> {
+// Converts the atom value into a `Datum`.
+fn steelval_to_atom(value: &SteelVal) -> Option<Datum<InternedString>> {
     match value {
-        SteelVal::BoolV(b) => Some(TokenType::BooleanLiteral(*b)),
+        SteelVal::BoolV(b) => Some(Datum::BooleanLiteral(*b)),
         SteelVal::NumV(n) => Some(RealLiteral::Float((*n).into()).into()),
-        SteelVal::CharV(c) => Some(TokenType::CharacterLiteral(*c)),
+        SteelVal::CharV(c) => Some(Datum::CharacterLiteral(*c)),
         SteelVal::IntV(i) => Some(IntLiteral::Small(*i).into()),
-        SteelVal::StringV(s) => Some(TokenType::StringLiteral(s.as_str().into())),
+        SteelVal::StringV(s) => Some(Datum::StringLiteral(s.as_str().into())),
         _ => None,
     }
 }
@@ -365,8 +365,8 @@ impl<'a> ConstantEvaluator<'a> {
     fn is_truthy_constant(&self, expr: &ExprKind) -> bool {
         match expr {
             ExprKind::Atom(Atom { syn, .. }) => match &syn.ty {
-                TokenType::BooleanLiteral(f) => return *f,
-                TokenType::Identifier(s) => {
+                Datum::BooleanLiteral(f) => return *f,
+                Datum::Identifier(s) => {
                     // If we found a set identifier, skip it
                     if self.set_idents.get(&s).is_some() || self.expr_level_set_idents.contains(&s)
                     {
@@ -381,9 +381,9 @@ impl<'a> ConstantEvaluator<'a> {
                         .unwrap_or_default()
                 }
                 // todo!() figure out if it is ok to expand scope of eval_atom.
-                TokenType::Number(_) => true,
-                TokenType::StringLiteral(_) => true,
-                TokenType::CharacterLiteral(_) => true,
+                Datum::Number(_) => true,
+                Datum::StringLiteral(_) => true,
+                Datum::CharacterLiteral(_) => true,
                 _ => false,
             },
             ExprKind::Quote(q) => {
@@ -397,8 +397,8 @@ impl<'a> ConstantEvaluator<'a> {
     fn is_constant(&self, expr: &ExprKind) -> bool {
         match expr {
             ExprKind::Atom(Atom { syn, .. }) => match &syn.ty {
-                TokenType::BooleanLiteral(_) => return true,
-                TokenType::Identifier(s) => {
+                Datum::BooleanLiteral(_) => return true,
+                Datum::Identifier(s) => {
                     // If we found a set identifier, skip it
                     if self.set_idents.get(&s).is_some() || self.expr_level_set_idents.contains(&s)
                     {
@@ -413,9 +413,9 @@ impl<'a> ConstantEvaluator<'a> {
                         .unwrap_or_default()
                 }
                 // todo!() figure out if it is ok to expand scope of eval_atom.
-                TokenType::Number(_) => true,
-                TokenType::StringLiteral(_) => true,
-                TokenType::CharacterLiteral(_) => true,
+                Datum::Number(_) => true,
+                Datum::StringLiteral(_) => true,
+                Datum::CharacterLiteral(_) => true,
                 _ => true,
             },
             ExprKind::Quote(q) => {
@@ -428,8 +428,8 @@ impl<'a> ConstantEvaluator<'a> {
 
     fn eval_atom(&self, t: &SyntaxObject) -> Option<SteelVal> {
         match &t.ty {
-            TokenType::BooleanLiteral(b) => Some((*b).into()),
-            TokenType::Identifier(s) => {
+            Datum::BooleanLiteral(b) => Some((*b).into()),
+            Datum::Identifier(s) => {
                 // If we found a set identifier, skip it
                 if self.set_idents.get(s).is_some() || self.expr_level_set_idents.contains(s) {
                     self.bindings.borrow_mut().unbind(s);
@@ -439,9 +439,9 @@ impl<'a> ConstantEvaluator<'a> {
                 self.bindings.borrow_mut().get(s)
             }
             // todo!() figure out if it is ok to expand scope of eval_atom.
-            TokenType::Number(n) => n.resolve().into_steelval().ok(),
-            TokenType::StringLiteral(s) => Some(SteelVal::StringV((s.clone()).into())),
-            TokenType::CharacterLiteral(c) => Some(SteelVal::CharV(*c)),
+            Datum::Number(n) => n.resolve().into_steelval().ok(),
+            Datum::StringLiteral(s) => Some(SteelVal::StringV((s.clone()).into())),
+            Datum::CharacterLiteral(c) => Some(SteelVal::CharV(*c)),
             _ => None,
         }
     }
@@ -487,7 +487,7 @@ impl<'a> ConstantEvaluator<'a> {
             self.changed = true;
             let output = ExprKind::Quote(Box::new(Quote::new(
                 lst,
-                SyntaxObject::new(TokenType::Quote, get_span(&func)),
+                SyntaxObject::new(Datum::Quote, get_span(&func)),
             )));
             // debug!(
             //     "Const evaluation of a function resulted in a quoted value: {}",
@@ -589,7 +589,7 @@ impl<'a> ConstantEvaluator<'a> {
             self.changed = true;
             let output = ExprKind::Quote(Box::new(Quote::new(
                 lst,
-                SyntaxObject::new(TokenType::Quote, get_span(&func)),
+                SyntaxObject::new(Datum::Quote, get_span(&func)),
             )));
             // println!(
             //     "Const evaluation of a function resulted in a quoted value: {}",
@@ -725,7 +725,7 @@ impl<'a> ConsumingVisitor for ConstantEvaluator<'a> {
         // Ok(ExprKind::Atom(a))
 
         match &a.syn.ty {
-            TokenType::Identifier(s) => {
+            Datum::Identifier(s) => {
                 // If we found a set identifier, skip it
                 if self.set_idents.get(s).is_some() || self.expr_level_set_idents.contains(s) {
                     self.bindings.borrow_mut().unbind(s);
@@ -1045,7 +1045,7 @@ impl<'a> ConsumingVisitor for ConstantEvaluator<'a> {
                     .map(|x| {
                         ExprKind::Quote(Box::new(Quote::new(
                             x,
-                            SyntaxObject::default(TokenType::Quote),
+                            SyntaxObject::default(Datum::Quote),
                         )))
                     })?;
 

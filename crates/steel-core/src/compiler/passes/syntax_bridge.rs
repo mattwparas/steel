@@ -21,7 +21,7 @@ use steel_parser::ast::{
 };
 use steel_parser::parser::{SyntaxObject, SyntaxObjectId};
 use steel_parser::span::Span;
-use steel_parser::tokens::{IntLiteral, RealLiteral, TokenType};
+use steel_parser::tokens::{IntLiteral, RealLiteral, Datum};
 use thin_vec::ThinVec;
 
 use crate::gc::Gc;
@@ -37,7 +37,7 @@ enum Form {
     Lambda { rest: bool, kwargs: bool },
     // if, define, begin, set!, quote, return!, by which one it was: generated
     // code can give a node another form's keyword as its location
-    Keyword(TokenType<InternedString>),
+    Keyword(Datum<InternedString>),
     // Passed through untouched: require, and macro definitions
     Opaque(ExprKind),
 }
@@ -189,7 +189,7 @@ impl SyntaxBridge {
     }
 
     // A core form's head: its kind's name, at its keyword's place
-    fn head(&mut self, kind: &TokenType<InternedString>, location: &SyntaxObject) -> SteelVal {
+    fn head(&mut self, kind: &Datum<InternedString>, location: &SyntaxObject) -> SteelVal {
         let id = location.syntax_object_id.0;
         self.count(id);
         syntax(SteelVal::SymbolV(kind_name(kind).into()), location.span)
@@ -214,7 +214,7 @@ impl SyntaxBridge {
     // A form made of a keyword and its parts: `(if test then else)`
     fn keyword_form(
         &mut self,
-        kind: TokenType<InternedString>,
+        kind: Datum<InternedString>,
         keyword: &SyntaxObject,
         parts: &[&ExprKind],
     ) -> Result<SteelVal> {
@@ -263,24 +263,24 @@ impl SyntaxBridge {
         match expr {
             ExprKind::Atom(a) => self.atom(&a.syn),
             ExprKind::If(f) => self.keyword_form(
-                TokenType::If,
+                Datum::If,
                 &f.location,
                 &[&f.test_expr, &f.then_expr, &f.else_expr],
             ),
             ExprKind::Define(d) => {
-                self.keyword_form(TokenType::Define, &d.location, &[&d.name, &d.body])
+                self.keyword_form(Datum::Define, &d.location, &[&d.name, &d.body])
             }
             ExprKind::Begin(b) => {
                 let parts: Vec<&ExprKind> = b.exprs.iter().collect();
-                self.keyword_form(TokenType::Begin, &b.location, &parts)
+                self.keyword_form(Datum::Begin, &b.location, &parts)
             }
             ExprKind::Set(s) => {
-                self.keyword_form(TokenType::Set, &s.location, &[&s.variable, &s.expr])
+                self.keyword_form(Datum::Set, &s.location, &[&s.variable, &s.expr])
             }
-            ExprKind::Quote(q) => self.keyword_form(TokenType::Quote, &q.location, &[&q.expr]),
-            ExprKind::Return(r) => self.keyword_form(TokenType::Return, &r.location, &[&r.expr]),
+            ExprKind::Quote(q) => self.keyword_form(Datum::Quote, &q.location, &[&q.expr]),
+            ExprKind::Return(r) => self.keyword_form(Datum::Return, &r.location, &[&r.expr]),
             ExprKind::Let(l) => {
-                let keyword = self.head(&TokenType::Let, &l.location);
+                let keyword = self.head(&Datum::Let, &l.location);
                 let mut bindings = Vec::with_capacity(l.bindings.len());
                 for (name, value) in &l.bindings {
                     let pair = vec![self.encode(name)?, self.encode(value)?];
@@ -301,7 +301,7 @@ impl SyntaxBridge {
                     .into())
             }
             ExprKind::LambdaFunction(l) => {
-                let keyword = self.head(&TokenType::Lambda, &l.location);
+                let keyword = self.head(&Datum::Lambda, &l.location);
                 let args = self.encode_all(l.args.iter())?;
                 let span = spans_of(&args);
                 let args = syntax(SteelVal::ListV(args.into()), span).into();
@@ -498,8 +498,8 @@ impl SyntaxBridge {
 
         let entry = s.id().and_then(|key| self.forms.get(&key));
         let entry_kind = entry.and_then(|entry| match &entry.form {
-            Form::Let => Some(TokenType::Let),
-            Form::Lambda { .. } => Some(TokenType::Lambda),
+            Form::Let => Some(Datum::Let),
+            Form::Lambda { .. } => Some(Datum::Lambda),
             Form::Keyword(kind) => Some(kind.clone()),
             _ => None,
         });
@@ -578,7 +578,7 @@ impl SyntaxBridge {
         };
 
         match &kind {
-            TokenType::If => {
+            Datum::If => {
                 arity(4)?;
                 Ok(ExprKind::If(Box::new(If {
                     test_expr: self.decode(items[1])?,
@@ -587,7 +587,7 @@ impl SyntaxBridge {
                     location,
                 })))
             }
-            TokenType::Define => {
+            Datum::Define => {
                 arity(3)?;
                 Ok(ExprKind::Define(Box::new(Define {
                     name: self.decode(items[1])?,
@@ -595,7 +595,7 @@ impl SyntaxBridge {
                     location,
                 })))
             }
-            TokenType::Begin => {
+            Datum::Begin => {
                 let exprs: Result<Vec<ExprKind>> =
                     items[1..].iter().map(|item| self.decode(item)).collect();
                 Ok(ExprKind::Begin(Box::new(Begin {
@@ -603,7 +603,7 @@ impl SyntaxBridge {
                     location,
                 })))
             }
-            TokenType::Set => {
+            Datum::Set => {
                 arity(3)?;
                 Ok(ExprKind::Set(Box::new(Set {
                     variable: self.decode(items[1])?,
@@ -611,21 +611,21 @@ impl SyntaxBridge {
                     location,
                 })))
             }
-            TokenType::Quote => {
+            Datum::Quote => {
                 arity(2)?;
                 Ok(ExprKind::Quote(Box::new(Quote {
                     expr: self.decode(items[1])?,
                     location,
                 })))
             }
-            TokenType::Return => {
+            Datum::Return => {
                 arity(2)?;
                 Ok(ExprKind::Return(Box::new(Return {
                     expr: self.decode(items[1])?,
                     location,
                 })))
             }
-            TokenType::Let => {
+            Datum::Let => {
                 arity(3)?;
                 let mut bindings = Vec::new();
                 for pair in list_items(items[1])? {
@@ -645,7 +645,7 @@ impl SyntaxBridge {
                     syntax_object_id: node_id(self),
                 })))
             }
-            TokenType::Lambda => {
+            Datum::Lambda => {
                 arity(3)?;
                 let args: Result<ThinVec<ExprKind>> = list_items(items[1])?
                     .iter()
@@ -689,45 +689,49 @@ fn syntax_symbol(value: &SteelVal) -> Option<String> {
     }
 }
 
-fn kind_name(kind: &TokenType<InternedString>) -> &'static str {
+fn kind_name(kind: &Datum<InternedString>) -> &'static str {
     match kind {
-        TokenType::If => "if",
-        TokenType::Define => "define",
-        TokenType::Let => "let",
-        TokenType::Lambda => "lambda",
-        TokenType::Begin => "begin",
-        TokenType::Set => "set!",
-        TokenType::Quote => "quote",
-        TokenType::Return => "return!",
+        Datum::If => "if",
+        Datum::Define => "define",
+        Datum::Let => "let",
+        Datum::Lambda => "lambda",
+        Datum::Begin => "begin",
+        Datum::Set => "set!",
+        Datum::Quote => "quote",
+        Datum::Return => "return!",
         other => unreachable!("{other} isn't a core form"),
     }
 }
 
-fn core_keyword(name: &str) -> Option<TokenType<InternedString>> {
-    Some(match name {
-        "if" => TokenType::If,
-        "define" => TokenType::Define,
-        "let" => TokenType::Let,
-        "lambda" | "λ" => TokenType::Lambda,
-        "begin" => TokenType::Begin,
-        "set!" => TokenType::Set,
-        "quote" => TokenType::Quote,
-        "return!" => TokenType::Return,
-        _ => return None,
-    })
+// The core forms a pass can write, by the name of the head
+fn core_keyword(name: &str) -> Option<Datum<InternedString>> {
+    use steel_parser::ast::CoreForm;
+    let form = CoreForm::named_str(name)?;
+    matches!(
+        form,
+        CoreForm::If
+            | CoreForm::Define
+            | CoreForm::Let
+            | CoreForm::Lambda
+            | CoreForm::Begin
+            | CoreForm::Set
+            | CoreForm::Quote
+            | CoreForm::Return
+    )
+    .then(|| form.keyword())
 }
 
 // The token for a datum a pass made
-fn token_for(datum: &SteelVal) -> Result<TokenType<InternedString>> {
+fn token_for(datum: &SteelVal) -> Result<Datum<InternedString>> {
     Ok(match datum {
-        SteelVal::BoolV(b) => TokenType::BooleanLiteral(*b),
+        SteelVal::BoolV(b) => Datum::BooleanLiteral(*b),
         SteelVal::IntV(i) => RealLiteral::Int(IntLiteral::Small(*i)).into(),
         SteelVal::NumV(n) => RealLiteral::Float((*n).into()).into(),
-        SteelVal::StringV(s) => TokenType::StringLiteral(s.as_str().into()),
-        SteelVal::CharV(c) => TokenType::CharacterLiteral(*c),
+        SteelVal::StringV(s) => Datum::StringLiteral(s.as_str().into()),
+        SteelVal::CharV(c) => Datum::CharacterLiteral(*c),
         // As the reader gives them: a keyword is a symbol starting with `#:`
-        SteelVal::SymbolV(s) if s.starts_with("#:") => TokenType::Keyword(s.as_str().into()),
-        SteelVal::SymbolV(s) => TokenType::Identifier(s.as_str().into()),
+        SteelVal::SymbolV(s) if s.starts_with("#:") => Datum::Keyword(s.as_str().into()),
+        SteelVal::SymbolV(s) => Datum::Identifier(s.as_str().into()),
         other => {
             return Err(conversion_error(format!(
                 "a compiler pass can't put {other} in the program"
@@ -803,12 +807,12 @@ impl Compare {
         }
     }
 
-    fn same_token(&self, a: &TokenType<InternedString>, b: &TokenType<InternedString>) -> bool {
+    fn same_token(&self, a: &Datum<InternedString>, b: &Datum<InternedString>) -> bool {
         if self.exact {
             return a == b;
         }
         match (a, b) {
-            (TokenType::Identifier(x), TokenType::Identifier(y))
+            (Datum::Identifier(x), Datum::Identifier(y))
                 if !self.input.contains(x) && !self.input.contains(y) =>
             {
                 let mut renames = self.renames.borrow_mut();
@@ -833,7 +837,7 @@ pub(crate) fn identifier_names(exprs: &[ExprKind]) -> FxHashSet<InternedString> 
     fn walk(expr: &ExprKind, out: &mut FxHashSet<InternedString>) {
         steel_parser::visitors::with_stack(|| match expr {
             ExprKind::Atom(a) => {
-                if let TokenType::Identifier(name) = &a.syn.ty {
+                if let Datum::Identifier(name) = &a.syn.ty {
                     out.insert(*name);
                 }
             }
@@ -1139,7 +1143,7 @@ mod tests {
         let ExprKind::Let(l) = &define.body else {
             panic!("{}", define.body)
         };
-        assert_eq!(l.location.ty, TokenType::Lambda);
+        assert_eq!(l.location.ty, Datum::Lambda);
 
         let mut bridge = SyntaxBridge::new();
         let syntax = bridge.encode_program(&exprs).unwrap();

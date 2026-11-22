@@ -140,7 +140,7 @@
 
 ;; Note: The syntax-bindings and binding-kind will get updated in the kernel
 (define-syntax syntax
-  (syntax-rules (#%syntax/raw)
+  (syntax-rules (#%syntax/raw quote)
 
     ;; HACK: This makes it so that quasisyntax is happy.
     [(syntax (#%syntax/raw x ...))
@@ -164,35 +164,22 @@
     [(quote-syntax x) (#%expand-syntax-case (quote x) (#%prim.hash) (#%prim.hash))]))
 
 (define-syntax quasiquote
-  (syntax-rules (unquote unquote-splicing #%unquote #%unquote-splicing #%quote)
+  (syntax-rules ()
+    [(quasiquote x) (#%quasiquote x ())]))
 
-    [(quasiquote ((quote x) xs ...)) (cons (list 'quote (quasiquote x)) (quasiquote (xs ...)))]
-
-    [(quasiquote (quote x)) (list 'quote (quasiquote x))]
-
-    [(quasiquote ((unquote x) xs ...)) (cons (list 'unquote (quasiquote x)) (quasiquote (xs ...)))]
-    [(quasiquote (unquote x)) (list 'unquote (quasiquote x))]
-
-    ; [(quasiquote ((unquote x) xs ...)) (cons x (quasiquote (xs ...)))]
-    ; [(quasiquote (unquote x)) x]
-
-    ; ((quasiquote ((#%unquote x) xs ...))          (cons x (quasiquote (xs ...))))
-
-    [(quasiquote ((#%unquote x) xs ...)) (cons x (quasiquote (xs ...)))]
-    [(quasiquote (#%unquote x)) x]
-
-    [(quasiquote ((#%unquote-splicing x))) (append x '())]
-    [(quasiquote #((#%unquote-splicing x))) (list->vector (append x '()))]
-    [(quasiquote ((#%unquote-splicing x) xs ...)) (append x (quasiquote (xs ...)))]
-    [(quasiquote #((#%unquote-splicing x) xs ...)) (list->vector (append x (quasiquote (xs ...))))]
-
-    ;; TODO: Do unquote-splicing as well, follow the same rules as unquote
-    [(quasiquote ((unquote-splicing x))) (append (list (list 'unquote-splicing (quasiquote x))) '())]
-    [(quasiquote ((unquote-splicing x) xs ...))
-     (append (list (list 'unquote-splicing (quasiquote x))) (quasiquote (xs ...)))]
-    [(quasiquote (x xs ...)) (cons (quasiquote x) (quasiquote (xs ...)))]
-    [(quasiquote #(x xs ...)) (list->vector (cons (quasiquote x) (quasiquote (xs ...))))]
-    [(quasiquote x) 'x]))
+;; Builds a quasiquote template. `depth` has an element for each quasiquote it's nested in
+;; inside the outer one: only an unquote at depth () is evaluated.
+(define-syntax #%quasiquote
+  (syntax-rules (quasiquote unquote unquote-splicing)
+    [(_ (unquote x) ()) x]
+    [(_ (unquote x) (d . depth)) (list 'unquote (#%quasiquote x depth))]
+    [(_ ((unquote-splicing x) . rest) ()) (append x (#%quasiquote rest ()))]
+    [(_ ((unquote-splicing x) . rest) (d . depth))
+     (cons (list 'unquote-splicing (#%quasiquote x depth)) (#%quasiquote rest (d . depth)))]
+    [(_ (quasiquote x) depth) (list 'quasiquote (#%quasiquote x (#t . depth)))]
+    [(_ (x . rest) depth) (cons (#%quasiquote x depth) (#%quasiquote rest depth))]
+    [(_ #(x ...) depth) (list->vector (#%quasiquote (x ...) depth))]
+    [(_ x depth) 'x]))
 
 (define-syntax #%proto-syntax-object
   (syntax-rules ()
@@ -1521,7 +1508,7 @@
      (if (and (list? res) (= (length res) 1)) (car res) res)]))
 
 (define-syntax @doc
-  (syntax-rules (#%macro struct define/contract)
+  (syntax-rules (#%macro struct define define/contract)
 
     [(_ documentation #%macro name)
      (define (#%join-identifiers name __doc__)

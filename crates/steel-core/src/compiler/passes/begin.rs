@@ -7,7 +7,7 @@ use crate::parser::{
     parser::SyntaxObject,
     visitors::VisitorMutRef,
 };
-use crate::parser::{interner::InternedString, tokens::TokenType};
+use crate::parser::{interner::InternedString, tokens::Datum};
 
 #[cfg(feature = "profiling")]
 use crate::time::Instant;
@@ -263,7 +263,7 @@ impl DefinedVars {
 
 impl VisitorMutUnit for DefinedVars {
     fn visit_atom(&mut self, a: &Atom) {
-        if let TokenType::Identifier(ident) = &a.syn.ty {
+        if let Datum::Identifier(ident) = &a.syn.ty {
             self.output = self.output || self.defined_identifiers.contains(ident);
         }
     }
@@ -397,10 +397,10 @@ impl ExpressionType {
     fn is_atom(t: &SyntaxObject) -> bool {
         matches!(
             t.ty,
-            TokenType::BooleanLiteral(_)
-                | TokenType::Number(_)
-                | TokenType::StringLiteral(_)
-                | TokenType::CharacterLiteral(_)
+            Datum::BooleanLiteral(_)
+                | Datum::Number(_)
+                | Datum::StringLiteral(_)
+                | Datum::CharacterLiteral(_)
         )
     }
 
@@ -464,7 +464,7 @@ fn set(var: ExprKind, expr: ExprKind) -> ExprKind {
     ExprKind::Set(Box::new(Set::new(
         var,
         expr,
-        SyntaxObject::default(TokenType::Set),
+        SyntaxObject::default(Datum::Set),
     )))
 }
 
@@ -514,7 +514,7 @@ impl ForwardReferences {
 
 impl VisitorMutUnit for ForwardReferences {
     fn visit_atom(&mut self, a: &Atom) {
-        if let TokenType::Identifier(ident) = &a.syn.ty {
+        if let Datum::Identifier(ident) = &a.syn.ty {
             if self.names.contains(ident) && !self.shadowed.contains(ident) {
                 self.found = true;
                 // A branch might only run once the group is bound, as a function's body does
@@ -618,11 +618,11 @@ impl VisitorMutUnit for ForwardReferences {
 fn literal_truth(expr: &ExprKind) -> Option<bool> {
     match expr {
         ExprKind::Atom(Atom { syn, .. }) if ExpressionType::is_atom(syn) => {
-            Some(!matches!(syn.ty, TokenType::BooleanLiteral(false)))
+            Some(!matches!(syn.ty, Datum::BooleanLiteral(false)))
         }
         ExprKind::Quote(q) => Some(!matches!(
             &q.expr,
-            ExprKind::Atom(Atom { syn, .. }) if matches!(syn.ty, TokenType::BooleanLiteral(false))
+            ExprKind::Atom(Atom { syn, .. }) if matches!(syn.ty, Datum::BooleanLiteral(false))
         )),
         _ => None,
     }
@@ -636,7 +636,7 @@ struct GroupReferences<'a> {
 
 impl VisitorMutUnit for GroupReferences<'_> {
     fn visit_atom(&mut self, a: &Atom) {
-        if let TokenType::Identifier(ident) = &a.syn.ty {
+        if let Datum::Identifier(ident) = &a.syn.ty {
             if let Some(index) = self.names.get(ident) {
                 self.found.push(*index);
             }
@@ -959,13 +959,13 @@ impl CheckBeforeInitialization<'_> {
                         let read = core::mem::replace(expr, ExprKind::empty());
                         let mut call = List::new(thin_vec![
                             ExprKind::Atom(Atom::new(SyntaxObject::new(
-                                TokenType::Identifier("#%prim.#%check-initialized".into()),
+                                Datum::Identifier("#%prim.#%check-initialized".into()),
                                 span,
                             ))),
                             read,
                             ExprKind::Quote(Box::new(Quote::new(
                                 ExprKind::atom(written_name(name.resolve())),
-                                SyntaxObject::new(TokenType::Quote, span),
+                                SyntaxObject::new(Datum::Quote, span),
                             ))),
                         ]);
                         call.location = span;
@@ -1020,13 +1020,13 @@ impl CheckBeforeInitialization<'_> {
                         let value = core::mem::replace(&mut s.expr, ExprKind::empty());
                         let mut call = List::new(thin_vec![
                             ExprKind::Atom(Atom::new(SyntaxObject::new(
-                                TokenType::Identifier("#%prim.#%check-assignable".into()),
+                                Datum::Identifier("#%prim.#%check-assignable".into()),
                                 span,
                             ))),
                             ExprKind::atom(name),
                             ExprKind::Quote(Box::new(Quote::new(
                                 ExprKind::atom(written_name(name.resolve())),
-                                SyntaxObject::new(TokenType::Quote, span),
+                                SyntaxObject::new(Datum::Quote, span),
                             ))),
                             value,
                         ]);
@@ -1090,7 +1090,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
                         LambdaFunction::new(
                             thin_vec![d.name],
                             accum,
-                            SyntaxObject::default(TokenType::Lambda),
+                            SyntaxObject::default(Datum::Lambda),
                         )
                         .into(),
                     );
@@ -1099,7 +1099,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
                 }
                 other => ExprKind::Begin(Box::new(Begin::new(
                     vec![other, accum],
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
             })
             .expect("Empty expression");
@@ -1243,7 +1243,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
                         LambdaFunction::new(
                             ThinVec::new(),
                             arg.clone(),
-                            SyntaxObject::default(TokenType::Lambda),
+                            SyntaxObject::default(Datum::Lambda),
                         )
                         .into(),
                     );
@@ -1261,7 +1261,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
                 // TODO: This is definitly not right
                 // let expr = atom("#####define-conversion".to_string() + i.to_string().as_str());
                 // top_level_dummy_args.push(ExprKind::Atom(Atom::new(SyntaxObject::default(
-                //     TokenType::IntegerLiteral(123),
+                //     Datum::IntegerLiteral(123),
                 // ))));
 
                 // // This also gets bound in the inner function for now
@@ -1282,9 +1282,9 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
         bound_names,
         ExprKind::Begin(Box::new(Begin::new(
             set_expressions,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         ))),
-        SyntaxObject::default(TokenType::Lambda),
+        SyntaxObject::default(Datum::Lambda),
     );
 
     new_args.insert(0, ExprKind::LambdaFunction(Box::new(inner_lambda)));
@@ -1294,7 +1294,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
     let outer_lambda = LambdaFunction::new(
         top_level_arguments,
         inner_application,
-        SyntaxObject::default(TokenType::Lambda),
+        SyntaxObject::default(Datum::Lambda),
     );
 
     top_level_dummy_args.insert(0, ExprKind::LambdaFunction(Box::new(outer_lambda)));
@@ -1313,9 +1313,9 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
     //     pairs,
     //     ExprKind::Begin(Begin::new(
     //         set_expressions,
-    //         SyntaxObject::default(TokenType::Begin),
+    //         SyntaxObject::default(Datum::Begin),
     //     )),
-    //     SyntaxObject::default(TokenType::Let),
+    //     SyntaxObject::default(Datum::Let),
     // );
 
     // let outer_pairs = top_level_arguments
@@ -1326,7 +1326,7 @@ fn convert_exprs_to_let(begin: Box<Begin>, error: &mut Option<crate::rerrs::Stee
     // let outer_let = Let::new(
     //     outer_pairs,
     //     ExprKind::Let(Box::new(inner_let)),
-    //     SyntaxObject::default(TokenType::Let),
+    //     SyntaxObject::default(Datum::Let),
     // );
 
     // let output = ExprKind::Let(Box::new(outer_let));
@@ -1346,8 +1346,8 @@ mod flatten_begin_test {
     use steel_parser::tokens::IntLiteral;
 
     use crate::parser::parser::SyntaxObject;
-    use crate::parser::tokens::TokenType;
-    use crate::parser::tokens::TokenType::*;
+    use crate::parser::tokens::Datum;
+    use crate::parser::tokens::Datum::*;
 
     // #[test]
     // fn defines_translates_to_simple_let() {
@@ -1391,12 +1391,12 @@ mod flatten_begin_test {
                         atom("x"),
                         int(10),
                     ]))],
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("y"), int(20)])),
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("z"), int(30)])),
             ],
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         let expected = ExprKind::Begin(Box::new(Begin::new(
@@ -1405,7 +1405,7 @@ mod flatten_begin_test {
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("y"), int(20)])),
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("z"), int(30)])),
             ],
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         FlattenBegin::flatten(&mut expr);
@@ -1423,7 +1423,7 @@ mod flatten_begin_test {
                         atom("x"),
                         int(10),
                     ]))],
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
                 ExprKind::Begin(Box::new(Begin::new(
                     vec![ExprKind::List(List::new(thin_vec![
@@ -1431,7 +1431,7 @@ mod flatten_begin_test {
                         atom("y"),
                         int(20),
                     ]))],
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
                 ExprKind::Begin(Box::new(Begin::new(
                     vec![ExprKind::List(List::new(thin_vec![
@@ -1439,10 +1439,10 @@ mod flatten_begin_test {
                         atom("z"),
                         int(30),
                     ]))],
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
             ],
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         let expected = ExprKind::Begin(Box::new(Begin::new(
@@ -1451,7 +1451,7 @@ mod flatten_begin_test {
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("y"), int(20)])),
                 ExprKind::List(List::new(thin_vec![atom("+"), atom("z"), int(30)])),
             ],
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         FlattenBegin::flatten(&mut expr);

@@ -1,7 +1,7 @@
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::ast::{
-    List, DEFINE, QUASIQUOTE, QUOTE, RAW_QUOTE, RAW_UNQUOTE, RAW_UNQUOTE_SPLICING, UNQUOTE,
+    List, DEFINE, QUASIQUOTE, QUOTE, RAW_QUOTE, UNQUOTE,
     UNQUOTE_COMMA, UNQUOTE_SPLICING,
 };
 
@@ -10,7 +10,7 @@ use crate::{
     parser::{
         ast::{Atom, ExprKind, Quote},
         interner::InternedString,
-        tokens::TokenType,
+        tokens::Datum,
     },
 };
 
@@ -41,7 +41,7 @@ pub fn collect_globals(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
                 if l.first_ident() == Some(&*DEFINE)
                     || l.first()
                         .and_then(|x| x.atom_syntax_object())
-                        .map(|x| x.ty == TokenType::Define)
+                        .map(|x| steel_parser::ast::CoreForm::Define.is(&x.ty))
                         .unwrap_or_default() =>
             {
                 match l.get(1) {
@@ -74,7 +74,7 @@ pub fn collect_globals(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
                 if l.first_ident() == Some(&*BEGIN)
                     || l.first()
                         .and_then(|x| x.atom_syntax_object())
-                        .map(|x| x.ty == TokenType::Begin)
+                        .map(|x| steel_parser::ast::CoreForm::Begin.is(&x.ty))
                         .unwrap_or_default() =>
             {
                 if l.len() > 1 {
@@ -213,9 +213,7 @@ impl NameMangler {
 pub(crate) fn is_unquote(head: &InternedString) -> bool {
     *head == *UNQUOTE
         || *head == *UNQUOTE_COMMA
-        || *head == *RAW_UNQUOTE
         || *head == *UNQUOTE_SPLICING
-        || *head == *RAW_UNQUOTE_SPLICING
 }
 
 pub fn mangle_vars_with_prefix(prefix: CompactString, exprs: &mut [ExprKind]) {
@@ -233,8 +231,8 @@ pub(crate) fn is_procedural_definition(l: &List) -> bool {
     l.first()
         .and_then(ExprKind::atom_syntax_object)
         .is_some_and(|x| match &x.ty {
-            TokenType::DefineSyntax => true,
-            TokenType::Identifier(x) => x.resolve() == "define-syntax",
+            Datum::DefineSyntax => true,
+            Datum::Identifier(x) => x.resolve() == "define-syntax",
             _ => false,
         })
         && match l.get(1) {
@@ -341,7 +339,7 @@ impl NameMangler {
             ExprKind::List(l)
                 if quasi
                     && crate::parser::kernel::form_name(l)
-                        .is_some_and(|x| x == "#%unsyntax" || x == "#%unsyntax-splicing") =>
+                        .is_some_and(|x| x == "unsyntax" || x == "unsyntax-splicing") =>
             {
                 for expr in l.args.iter_mut().skip(1) {
                     self.visit_phase1(expr, variables);
@@ -433,7 +431,7 @@ impl VisitorMutRefUnit for NameMangler {
             None => a.syn.scopes.has_module(),
         };
 
-        if let TokenType::Identifier(i) = &mut a.syn.ty {
+        if let Datum::Identifier(i) = &mut a.syn.ty {
             if resolved_elsewhere && is_prelude_builtin(i) {
                 return;
             }
@@ -459,7 +457,7 @@ impl VisitorMutRefUnit for NameMangler {
         let quote_keyword = l
             .first()
             .and_then(|head| head.atom_syntax_object())
-            .is_some_and(|head| head.ty == TokenType::Quote);
+            .is_some_and(|head| steel_parser::ast::CoreForm::Quote.is(&head.ty));
         match l.first_ident() {
             _ if quote_keyword => {}
             Some(head) if *head == *QUOTE || *head == *RAW_QUOTE => {}

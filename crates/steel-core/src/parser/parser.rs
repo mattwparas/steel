@@ -3,7 +3,7 @@ use crate::compiler::process_tables::GLOBAL_SOURCE_MAPPING;
 use crate::primitives::numbers::make_polar;
 use crate::rvals::{IntoSteelVal, SteelComplex, SteelString};
 use crate::HashSet;
-use crate::{parser::tokens::TokenType::*, rvals::FromSteelVal};
+use crate::{parser::tokens::Datum::*, rvals::FromSteelVal};
 
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
@@ -13,12 +13,12 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use steel_parser::interner::InternedString;
-use steel_parser::tokens::{IntLiteral, NumberLiteral, RealLiteral, TokenType};
+use steel_parser::tokens::{IntLiteral, NumberLiteral, RealLiteral, Datum};
 
 use core::convert::TryFrom;
 use serde::{Deserialize, Serialize};
 
-use crate::rerrs::{ErrorKind, SteelErr};
+use crate::rerrs::SteelErr;
 use crate::rvals::SteelVal;
 use crate::rvals::SteelVal::*;
 
@@ -309,34 +309,17 @@ impl IntoSteelVal for &NumberLiteral {
     }
 }
 
-impl TryFrom<TokenType<InternedString>> for SteelVal {
+impl TryFrom<Datum<InternedString>> for SteelVal {
     type Error = SteelErr;
 
-    fn try_from(value: TokenType<InternedString>) -> Result<Self, Self::Error> {
+    fn try_from(value: Datum<InternedString>) -> Result<Self, Self::Error> {
         match value {
-            OpenParen(p, _) => Err(SteelErr::new(
-                ErrorKind::UnexpectedToken,
-                p.open().to_string(),
-            )),
-            CloseParen(p) => Err(SteelErr::new(
-                ErrorKind::UnexpectedToken,
-                p.close().to_string(),
-            )),
             CharacterLiteral(x) => Ok(CharV(x)),
             BooleanLiteral(x) => Ok(BoolV(x)),
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
             StringLiteral(x) => Ok(StringV(x.into())),
             Keyword(x) => Ok(SymbolV(x.into())),
-            QuoteTick => Err(SteelErr::new(ErrorKind::UnexpectedToken, "'".to_string())),
-            Unquote => Err(SteelErr::new(ErrorKind::UnexpectedToken, ",".to_string())),
-            QuasiQuote => Err(SteelErr::new(ErrorKind::UnexpectedToken, "`".to_string())),
-            UnquoteSplice => Err(SteelErr::new(ErrorKind::UnexpectedToken, ",@".to_string())),
-            Comment => Err(SteelErr::new(
-                ErrorKind::UnexpectedToken,
-                "comment".to_string(),
-            )),
-            DatumComment => Err(SteelErr::new(ErrorKind::UnexpectedToken, "#;".to_string())),
             If => Ok(SymbolV("if".into())),
             Define => Ok(SymbolV("define".into())),
             Let => Ok(SymbolV("let".into())),
@@ -350,13 +333,6 @@ impl TryFrom<TokenType<InternedString>> for SteelVal {
             Ellipses => Ok(SymbolV("...".into())),
             Set => Ok(SymbolV("set!".into())),
             Require => Ok(SymbolV("require".into())),
-            QuasiQuoteSyntax => Err(SteelErr::new(ErrorKind::UnexpectedToken, "#`".to_string())),
-            UnquoteSyntax => Err(SteelErr::new(ErrorKind::UnexpectedToken, "#,".to_string())),
-            QuoteSyntax => Err(SteelErr::new(ErrorKind::UnexpectedToken, "#'".to_string())),
-            UnquoteSpliceSyntax => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#,@".to_string()))
-            }
-            Dot => Err(SteelErr::new(ErrorKind::UnexpectedToken, ".".to_string())),
         }
     }
 }
@@ -365,38 +341,13 @@ impl TryFrom<SyntaxObject> for SteelVal {
     type Error = SteelErr;
 
     fn try_from(e: SyntaxObject) -> core::result::Result<Self, Self::Error> {
-        let span = e.span;
         match e.ty {
-            OpenParen(..) => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, format!("{}", e.ty)).with_span(span))
-            }
-            CloseParen(p) => Err(
-                SteelErr::new(ErrorKind::UnexpectedToken, p.close().to_string()).with_span(span),
-            ),
             CharacterLiteral(x) => Ok(CharV(x)),
             BooleanLiteral(x) => Ok(BoolV(x)),
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
             StringLiteral(x) => Ok(StringV(x.into())),
             Keyword(x) => Ok(SymbolV(x.into())),
-            QuoteTick => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "'".to_string()).with_span(span))
-            }
-            Unquote => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, ",".to_string()).with_span(span))
-            }
-            QuasiQuote => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "`".to_string()).with_span(span))
-            }
-            UnquoteSplice => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, ",@".to_string()).with_span(span))
-            }
-            Comment => Err(
-                SteelErr::new(ErrorKind::UnexpectedToken, "comment".to_string()).with_span(span),
-            ),
-            DatumComment => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#;".to_string()).with_span(span))
-            }
             If => Ok(SymbolV("if".into())),
             Define => Ok(SymbolV("define".into())),
             Let => Ok(SymbolV("let".into())),
@@ -410,19 +361,6 @@ impl TryFrom<SyntaxObject> for SteelVal {
             Ellipses => Ok(SymbolV("...".into())),
             Set => Ok(SymbolV("set!".into())),
             Require => Ok(SymbolV("require".into())),
-            QuasiQuoteSyntax => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#`".to_string()).with_span(span))
-            }
-            UnquoteSyntax => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#,".to_string()).with_span(span))
-            }
-            QuoteSyntax => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#'".to_string()).with_span(span))
-            }
-            UnquoteSpliceSyntax => {
-                Err(SteelErr::new(ErrorKind::UnexpectedToken, "#,@".to_string()).with_span(span))
-            }
-            Dot => Err(SteelErr::new(ErrorKind::UnexpectedToken, ".".to_string()).with_span(span)),
         }
     }
 }

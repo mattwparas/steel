@@ -13,16 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ast::{
-        self, parse_begin, parse_define, parse_if, parse_lambda, parse_let, parse_new_let,
-        parse_require, parse_set, parse_single_argument, Atom, ExprKind, List, Macro, PatternPair,
-        SyntaxRules, Vector, BEGIN, DEFINE, IF, LAMBDA, LAMBDA_FN, LAMBDA_SYMBOL, LET, PLAIN_LET,
-        QUASIQUOTE, QUASISYNTAX, QUOTE, RAW_UNQUOTE, RAW_UNQUOTE_SPLICING, RAW_UNSYNTAX,
-        RAW_UNSYNTAX_SPLICING, REQUIRE, RETURN, SET, SYNTAX_QUOTE, UNQUOTE, UNQUOTE_SPLICING,
+        self, lower_core_form, Atom, CoreForm, ExprKind, List, Macro, PatternPair,
+        SyntaxRules, Vector, QUASIQUOTE, QUOTE, QUASISYNTAX, SYNTAX_QUOTE, UNQUOTE, UNQUOTE_SPLICING, UNSYNTAX,
+        UNSYNTAX_SPLICING,
     },
     interner::InternedString,
     lexer::{LexerState, OwnedTokenStream, ToOwnedString, TokenError, TokenStream},
     span::Span,
-    tokens::{Paren, ParenMod, Token, TokenLike, TokenType},
+    tokens::{Datum, Paren, ParenMod, Token, TokenLike, TokenType},
 };
 
 use thin_vec::{thin_vec, ThinVec};
@@ -240,7 +238,7 @@ impl<T: core::hash::Hash> core::hash::Hash for RawSyntaxObject<T> {
     }
 }
 
-pub type SyntaxObject = RawSyntaxObject<TokenType<InternedString>>;
+pub type SyntaxObject = RawSyntaxObject<Datum<InternedString>>;
 
 impl PartialEq for SyntaxObject {
     fn eq(&self, other: &Self) -> bool {
@@ -249,7 +247,7 @@ impl PartialEq for SyntaxObject {
 }
 
 impl SyntaxObject {
-    pub fn new(ty: TokenType<InternedString>, span: Span) -> Self {
+    pub fn new(ty: Datum<InternedString>, span: Span) -> Self {
         SyntaxObject {
             ty,
             span,
@@ -261,7 +259,7 @@ impl SyntaxObject {
         }
     }
 
-    pub fn default(ty: TokenType<InternedString>) -> Self {
+    pub fn default(ty: Datum<InternedString>) -> Self {
         SyntaxObject {
             ty,
             span: Span::new(0, 0, SourceId::none()),
@@ -282,7 +280,11 @@ impl SyntaxObject {
         _source: &Option<Rc<SourcePath>>,
     ) -> Self {
         SyntaxObject {
-            ty: val.ty.clone(),
+            ty: val
+                .ty
+                .clone()
+                .into_datum()
+                .expect("only atom tokens become syntax objects"),
             span: val.span,
             syntax_object_id: SyntaxObjectId::fresh(),
             unresolved: false,
@@ -294,7 +296,13 @@ impl SyntaxObject {
 
 impl From<&Token<'_, InternedString>> for SyntaxObject {
     fn from(val: &Token<'_, InternedString>) -> SyntaxObject {
-        SyntaxObject::new(val.ty.clone(), val.span)
+        SyntaxObject::new(
+            val.ty
+                .clone()
+                .into_datum()
+                .expect("only atom tokens become syntax objects"),
+            val.span,
+        )
     }
 }
 
@@ -401,6 +409,15 @@ pub struct Parser<'a> {
     prefix_depth: u32,
     lexical_error_is_final: bool,
     shebang_incomplete: bool,
+}
+
+// The reader knows `quote` by its name, to read what it quotes as data
+fn is_quote_token(ty: &TokenType<InternedString>) -> bool {
+    matches!(ty, TokenType::Identifier(x) if *x == *QUOTE)
+}
+
+fn is_quote_datum(ty: &Datum<InternedString>) -> bool {
+    matches!(ty, Datum::Quote) || matches!(ty, Datum::Identifier(x) if *x == *QUOTE)
 }
 
 fn can_continue<S>(ty: &TokenType<S>) -> bool {
@@ -695,13 +712,13 @@ impl<'a> Parser<'a> {
     fn construct_quote(&mut self, val: ExprKind, span: Span) -> ExprKind {
         ExprKind::Quote(Box::new(ast::Quote::new(
             val,
-            SyntaxObject::new(TokenType::Quote, span),
+            SyntaxObject::new(Datum::Quote, span),
         )))
     }
 
     fn _expand_reader_macro(
         &mut self,
-        token: TokenType<InternedString>,
+        token: Datum<InternedString>,
         val: ExprKind,
         span: Span,
     ) -> ExprKind {
@@ -714,7 +731,7 @@ impl<'a> Parser<'a> {
         // println!("Inside construct quote vec with: {:?}", val);
 
         let q = {
-            let rc_val = TokenType::Quote;
+            let rc_val = Datum::Quote;
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
             // let val = ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)));
             // // self.intern.insert("quote".to_string(), rc_val);
@@ -727,7 +744,7 @@ impl<'a> Parser<'a> {
     // Reader macro for #'
     fn construct_syntax(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*SYNTAX_QUOTE);
+            let rc_val = Datum::Identifier(*SYNTAX_QUOTE);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
@@ -737,7 +754,7 @@ impl<'a> Parser<'a> {
     // Reader macro for #'
     fn construct_quasiquote_syntax(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*QUASISYNTAX);
+            let rc_val = Datum::Identifier(*QUASISYNTAX);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
@@ -746,7 +763,7 @@ impl<'a> Parser<'a> {
 
     fn construct_quasiunquote_syntax(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*RAW_UNSYNTAX);
+            let rc_val = Datum::Identifier(*UNSYNTAX);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
@@ -755,7 +772,7 @@ impl<'a> Parser<'a> {
 
     fn construct_quasiunquote_syntax_splicing(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*RAW_UNSYNTAX_SPLICING);
+            let rc_val = Datum::Identifier(*UNSYNTAX_SPLICING);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
@@ -765,7 +782,7 @@ impl<'a> Parser<'a> {
     // Reader macro for `
     fn construct_quasiquote(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*QUASIQUOTE);
+            let rc_val = Datum::Identifier(*QUASIQUOTE);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
@@ -775,41 +792,23 @@ impl<'a> Parser<'a> {
     // Reader macro for ,
     fn construct_unquote(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*UNQUOTE);
+            let rc_val = Datum::Identifier(*UNQUOTE);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
         ExprKind::List(List::new(thin_vec![q, val]))
     }
 
-    fn construct_raw_unquote(&mut self, val: ExprKind, span: Span) -> ExprKind {
-        let q = {
-            // let rc_val = TokenType::Identifier(*UNQUOTE);
-            let rc_val = TokenType::Identifier(*RAW_UNQUOTE);
-            ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
-        };
-
-        ExprKind::List(List::new(thin_vec![q, val]))
-    }
     // Reader macro for ,@
     fn construct_unquote_splicing(&mut self, val: ExprKind, span: Span) -> ExprKind {
         let q = {
-            let rc_val = TokenType::Identifier(*UNQUOTE_SPLICING);
+            let rc_val = Datum::Identifier(*UNQUOTE_SPLICING);
             ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
         };
 
         ExprKind::List(List::new(thin_vec![q, val]))
     }
 
-    // Reader macro for ,@
-    fn construct_raw_unquote_splicing(&mut self, val: ExprKind, span: Span) -> ExprKind {
-        let q = {
-            let rc_val = TokenType::Identifier(*RAW_UNQUOTE_SPLICING);
-            ExprKind::Atom(Atom::new(SyntaxObject::new(rc_val, span)))
-        };
-
-        ExprKind::List(List::new(thin_vec![q, val]))
-    }
 
     fn increment_quasiquote_context_if_not_in_quote_context(&mut self) {
         // println!("INCREMENTING");
@@ -985,10 +984,6 @@ impl<'a> Parser<'a> {
                             .and_then(|x| x.atom_identifier_mut())
                         {
                             Some(ident) if *ident == *UNQUOTE => {
-                                // self.increment_quasiquote_context_if_not_in_quote_context();
-                                if self.quasiquote_depth == 0 && !self.quote_context {
-                                    *ident = *RAW_UNQUOTE;
-                                }
                                 self.increment_quasiquote_context_if_not_in_quote_context();
 
                                 // println!("Exiting unquote");
@@ -999,11 +994,6 @@ impl<'a> Parser<'a> {
                                 // println!("Exiting quasiquote");
                             }
                             Some(ident) if *ident == *UNQUOTE_SPLICING => {
-                                // self.increment_quasiquote_context_if_not_in_quote_context();
-
-                                if self.quasiquote_depth == 0 && !self.quote_context {
-                                    *ident = *RAW_UNQUOTE_SPLICING;
-                                }
                                 self.increment_quasiquote_context_if_not_in_quote_context();
 
                                 // println!("Exiting unquote");
@@ -1022,13 +1012,8 @@ impl<'a> Parser<'a> {
                                 }
 
                                 match current_frame.exprs.first() {
-                                    Some(ExprKind::Atom(Atom {
-                                        syn:
-                                            SyntaxObject {
-                                                ty: TokenType::Quote,
-                                                ..
-                                            },
-                                    })) => match self.context.last() {
+                                    Some(ExprKind::Atom(Atom { syn }))
+                                        if is_quote_datum(&syn.ty) => match self.context.last() {
                                         Some(
                                             ParsingContext::Quasiquote(_)
                                             | ParsingContext::QuasiquoteTick(_)
@@ -1052,13 +1037,8 @@ impl<'a> Parser<'a> {
                             Some(ParsingContext::QuoteTick(_))
                             | Some(ParsingContext::QuasiquoteTick(_)) => {
                                 match current_frame.exprs.first() {
-                                    Some(ExprKind::Atom(Atom {
-                                        syn:
-                                            SyntaxObject {
-                                                ty: TokenType::Quote,
-                                                ..
-                                            },
-                                    })) => {
+                                    Some(ExprKind::Atom(Atom { syn }))
+                                        if is_quote_datum(&syn.ty) => {
                                         // println!("Converting to quote inside quote tick");
                                         prev_frame
                                             .push(self.maybe_lower_frame(current_frame, close)?)?;
@@ -1178,7 +1158,7 @@ impl<'a> Parser<'a> {
                 }
 
                 _ => {
-                    if let TokenType::Quote = &token.ty {
+                    if is_quote_token(&token.ty) {
                         // self.quote_stack.push(current_frame.exprs.len());
                         self.quote_stack.push(stack.len());
                     }
@@ -1189,7 +1169,7 @@ impl<'a> Parser<'a> {
                     // This only works when its the first argument - check the function call in open paren?
                     if current_frame.exprs.is_empty() {
                         match &token.ty {
-                            TokenType::Quote => {
+                            ty if is_quote_token(ty) => {
                                 if self.context == [ParsingContext::QuoteTick(0)] {
                                     self.context.push(ParsingContext::Quote(1))
                                 } else {
@@ -1401,21 +1381,9 @@ impl<'a> Parser<'a> {
 
                 self.construct_quote(inner, span)
             }
-            PrefixKind::Unquote => {
-                if self.quasiquote_depth == 0 && !self.quote_context {
-                    self.construct_raw_unquote(inner, span)
-                } else {
-                    self.construct_unquote(inner, span)
-                }
-            }
+            PrefixKind::Unquote => self.construct_unquote(inner, span),
             PrefixKind::QuasiQuote => self.construct_quasiquote(inner, span),
-            PrefixKind::UnquoteSplice => {
-                if self.quasiquote_depth == 0 && !self.quote_context {
-                    self.construct_raw_unquote_splicing(inner, span)
-                } else {
-                    self.construct_unquote_splicing(inner, span)
-                }
-            }
+            PrefixKind::UnquoteSplice => self.construct_unquote_splicing(inner, span),
         };
 
         self.exit_prefix(kind, saved_quote_context);
@@ -1510,14 +1478,7 @@ enum DocResult {
 // those can be special cased
 fn wrap_in_doc_function(expr: ExprKind, comment: String) -> DocResult {
     if let ExprKind::List(l) = &expr {
-        if let Some(ExprKind::Atom(Atom {
-            syn:
-                RawSyntaxObject {
-                    ty: TokenType::DefineSyntax,
-                    ..
-                },
-        })) = l.first()
-        {
+        if l.head_form() == Some(CoreForm::DefineSyntax) {
             // Just emit a single @doc line for the define-syntax,
             // and we'll handle the macro itself separately.
             if let Some(ident) = l.second_ident() {
@@ -1664,6 +1625,12 @@ impl<'a> Parser<'a> {
                         self.source_name.clone(),
                     )))
                 }
+                // Only a list can have a dot
+                TokenType::Dot => maybe_return!(Err(ParseError::SyntaxError(
+                    "illegal use of `.`".into(),
+                    res.span,
+                    self.source_name.clone(),
+                ))),
                 _ => {
                     maybe_return![Ok(ExprKind::Atom(Atom::new(SyntaxObject::from(&res))))];
                 }
@@ -1781,7 +1748,7 @@ pub fn lower_syntax_rules(expr: ExprKind) -> Result<SyntaxRules> {
         Some(ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Identifier(ellipsis),
+                    ty: Datum::Identifier(ellipsis),
                     ..
                 },
         })) => {
@@ -1845,14 +1812,16 @@ fn with_custom_ellipsis(
 ) -> Result<()> {
     match expr {
         ExprKind::Atom(atom) => match &atom.syn.ty {
-            TokenType::Identifier(ident) if *ident == ellipsis => {
-                atom.syn.ty = TokenType::Ellipses;
+            Datum::Identifier(ident) if *ident == ellipsis => {
+                atom.syn.ty = Datum::Ellipses;
             }
-            TokenType::Ellipses if template => {
+            ty if ty.is_ellipsis() && template => {
+                let mut escape = atom.clone();
+                escape.syn.ty = Datum::Ellipses;
                 let literal = ExprKind::Atom(atom.clone());
-                *expr = ExprKind::List(List::new(thin_vec![literal.clone(), literal]));
+                *expr = ExprKind::List(List::new(thin_vec![ExprKind::Atom(escape), literal]));
             }
-            TokenType::Ellipses => {
+            ty if ty.is_ellipsis() => {
                 return Err(ParseError::SyntaxError(
                     "syntax-rules with a custom ellipsis can't match `...` in a pattern"
                         .to_string(),
@@ -1869,12 +1838,12 @@ fn with_custom_ellipsis(
                 && l.args.len() == 2
                 && matches!(
                     &l.args[0],
-                    ExprKind::Atom(Atom { syn: SyntaxObject { ty: TokenType::Identifier(ident), .. } })
+                    ExprKind::Atom(Atom { syn: SyntaxObject { ty: Datum::Identifier(ident), .. } })
                         if *ident == ellipsis
                 );
             if escape {
                 if let ExprKind::Atom(atom) = &mut l.args[0] {
-                    atom.syn.ty = TokenType::Ellipses;
+                    atom.syn.ty = Datum::Ellipses;
                 }
                 return Ok(());
             }
@@ -1951,8 +1920,8 @@ pub fn lower_macro_and_require_definitions(expr: ExprKind) -> Result<ExprKind> {
         .list_mut()
         .and_then(|x| x.args.first_mut().and_then(|x| x.atom_syntax_object_mut()))
     {
-        if first.ty == TokenType::DefineSyntax {
-            first.ty = TokenType::Identifier("define-syntax".into());
+        if first.ty == Datum::DefineSyntax {
+            first.ty = Datum::Identifier("define-syntax".into());
         }
     }
 
@@ -1964,9 +1933,88 @@ struct ASTLowerPass {
     expanded: bool,
     top_level: bool,
     in_body: bool,
+    // The locals in scope, with their binders' scopes
+    binders: Vec<(InternedString, crate::scopes::ScopeSetId)>,
 }
 
 impl ASTLowerPass {
+    // What a list's head names: a core form's keyword is that form, and so is an identifier
+    // spelled as one that no local of its name binds. The expander has already given a head
+    // that resolves to a core form its keyword, so an identifier left spelled as one is bound,
+    // or in code that wasn't expanded, which has no scopes to tell its locals apart by.
+    fn head_form(&self, l: &List) -> Option<CoreForm> {
+        let Some(ExprKind::Atom(head)) = l.args.first() else {
+            return None;
+        };
+        match &head.syn.ty {
+            Datum::Identifier(name) => CoreForm::named(*name)
+                .filter(|_| !self.binders.iter().any(|(bound, _)| bound == name)),
+            other => CoreForm::of(other),
+        }
+    }
+
+    fn bind(&mut self, binder: &ExprKind) {
+        if let ExprKind::Atom(a) = binder {
+            if let Datum::Identifier(name) = a.syn.ty {
+                self.binders.push((name, a.syn.scopes.clone()));
+            }
+        }
+    }
+
+    // A lambda's or define's parameters, or a let's bindings (or a named let's name): binds
+    // their names, and lowers what's computed in them, default values and bound values
+    fn lower_binders(
+        &mut self,
+        binders: &mut ExprKind,
+        form: Option<CoreForm>,
+        lower_values: bool,
+    ) -> Result<()> {
+        match binders {
+            ExprKind::Atom(_) => self.bind(binders),
+            ExprKind::List(l) => {
+                let mut names = Vec::new();
+                // A define's signature starts with the function's name, which isn't bound here
+                let skip = usize::from(form == Some(CoreForm::Define));
+                for (index, binder) in l.args.iter_mut().enumerate() {
+                    if index < skip {
+                        // `(define ((f a) b) ...)`: the inner signature's parameters too
+                        if let ExprKind::List(_) = binder {
+                            self.lower_binders(binder, form, lower_values)?;
+                        }
+                        continue;
+                    }
+                    match binder {
+                        ExprKind::Atom(_) => names.push(binder.clone()),
+                        // `[name value]`, or a parameter with a default
+                        ExprKind::List(pair) => {
+                            if let Some(name) = pair.args.first() {
+                                names.push(name.clone());
+                            }
+                            if lower_values {
+                                for value in pair.args.iter_mut().skip(1) {
+                                    self.top_level = false;
+                                    self.in_body = false;
+                                    self.lower(value)?;
+                                }
+                            }
+                        }
+                        other => {
+                            self.top_level = false;
+                            self.in_body = false;
+                            self.lower(other)?;
+                        }
+                    }
+                }
+                // A let's values are in the scope around it, and its names only in its body
+                for name in &names {
+                    self.bind(name);
+                }
+            }
+            other => self.lower(other)?,
+        }
+        Ok(())
+    }
+
     // Macros can generate code nested deeper than the stack allows, so grow it
     fn lower(&mut self, expr: &mut ExprKind) -> Result<()> {
         #[cfg(feature = "stacker")]
@@ -2006,197 +2054,77 @@ impl ASTLowerPass {
                     return Ok(());
                 }
 
-                if value.is_quote() {
-                    // println!("Found quote: {:?}", value);
+                // What the head names, decided before the parts are lowered: a lambda's
+                // parameters and a let's names aren't forms, and bind names in the body
+                let form = if self.quote_depth == 0 {
+                    self.head_form(value)
+                } else {
+                    None
+                };
+                let quote = if self.quote_depth == 0 {
+                    form == Some(CoreForm::Quote)
+                } else {
+                    value.is_quote()
+                };
+                if quote {
                     self.quote_depth += 1;
                 }
 
-                // Visit the children first, on the way back up, assign into the
-                // correct AST node
-                // value.args = value
-                //     .args
-                //     .into_iter()
-                //     .map(|x| self.lower(x))
-                //     .collect::<Result<_>>()?;
-
-                let is_begin =
-                    value.is_begin() || value.first_ident().is_some_and(|x| *x == *BEGIN);
-
+                let is_begin = form == Some(CoreForm::Begin);
                 let in_begin = top_level && is_begin;
 
-                let body_start = if self.quote_depth > 0 {
-                    usize::MAX
-                } else if is_begin {
-                    1
-                } else {
-                    let function = matches!(value.get(1), Some(ExprKind::List(_)));
-
-                    // Code passed to eval has these as plain identifiers
-                    match value.first() {
-                        Some(ExprKind::Atom(a)) => match &a.syn.ty {
-                            TokenType::Lambda | TokenType::Let => 2,
-                            TokenType::Define if function => 2,
-                            TokenType::Identifier(i)
-                                if *i == *LAMBDA
-                                    || *i == *LAMBDA_FN
-                                    || *i == *LAMBDA_SYMBOL
-                                    || *i == *LET
-                                    || *i == *DEFINE && function =>
-                            {
-                                2
-                            }
-                            _ => usize::MAX,
-                        },
-                        _ => usize::MAX,
-                    }
+                let body_start = match form {
+                    _ if self.quote_depth > 0 => usize::MAX,
+                    Some(CoreForm::Begin) => 1,
+                    Some(CoreForm::Lambda | CoreForm::Let | CoreForm::PlainLet) => 2,
+                    Some(CoreForm::Define) if matches!(value.get(1), Some(ExprKind::List(_))) => 2,
+                    _ => usize::MAX,
                 };
 
-                for (index, expr) in value.args.iter_mut().enumerate() {
+                let bound = self.binders.len();
+                for index in 0..value.args.len() {
+                    let binding = index == 1 && body_start == 2
+                        || index == 2
+                            && matches!(form, Some(CoreForm::Let | CoreForm::PlainLet))
+                            && matches!(value.args.get(1), Some(ExprKind::Atom(_)));
+                    if binding {
+                        // Binders: only what's computed in them (defaults, values) is lowered
+                        let lower_values = !matches!(value.args[index], ExprKind::Atom(_));
+                        self.lower_binders(&mut value.args[index], form, lower_values)?;
+                        continue;
+                    }
                     self.top_level = in_begin;
                     self.in_body = index >= body_start;
-                    self.lower(expr)?;
+                    self.lower(&mut value.args[index])?;
                 }
+                self.binders.truncate(bound);
 
-                if value.is_quote() {
+                if quote {
                     self.quote_depth -= 1;
                 }
 
-                if let Some(f) = value.args.first_mut().and_then(|x| {
-                    if let ExprKind::Atom(a) = x {
-                        if a.syn.ty == TokenType::DefineSyntax {
-                            a.syn.ty = TokenType::Identifier("define-syntax".into());
-                        }
-
-                        Some(x.clone())
-                    } else {
-                        None
+                if let Some(ExprKind::Atom(a)) = value.args.first_mut() {
+                    if a.syn.ty == Datum::DefineSyntax {
+                        a.syn.ty = Datum::Identifier("define-syntax".into());
                     }
-                }) {
-                    match f {
-                        ExprKind::Atom(a) if self.quote_depth == 0 && value.is_quote() => {
-                            match &a.syn.ty {
-                                TokenType::Quote => {
-                                    *expr = parse_single_argument(
-                                        core::mem::take(&mut value.args).into_iter(),
-                                        a.syn.clone(),
-                                        "quote",
-                                        |expr, syn| ast::Quote::new(expr, syn).into(),
-                                    )?;
+                }
 
-                                    Ok(())
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        ExprKind::Atom(a) if self.quote_depth == 0 => {
-                            let value = core::mem::replace(value, List::new(thin_vec![]));
-
-                            *expr = match &a.syn.ty {
-                                TokenType::If => {
-                                    parse_if(value.args_proper(TokenType::If)?.into_iter(), a.syn)
-                                }
-                                TokenType::Identifier(expr) if *expr == *IF => {
-                                    parse_if(value.args_proper(TokenType::If)?.into_iter(), a.syn)
-                                }
-
-                                TokenType::Define => parse_define(
-                                    value.args_proper(TokenType::Define)?.into_iter(),
-                                    a.syn,
-                                ),
-                                TokenType::Identifier(expr) if *expr == *DEFINE => parse_define(
-                                    value.args_proper(TokenType::Define)?.into_iter(),
-                                    a.syn,
-                                ),
-
-                                TokenType::Let => parse_let(
-                                    value.args_proper(TokenType::Let)?.into_iter(),
-                                    a.syn.clone(),
-                                ),
-                                TokenType::Identifier(expr) if *expr == *LET => {
-                                    parse_let(value.args_proper(TokenType::Let)?.into_iter(), a.syn)
-                                }
-
-                                // TODO: Deprecate
-                                TokenType::TestLet => parse_new_let(
-                                    value.args_proper(TokenType::TestLet)?.into_iter(),
-                                    a.syn,
-                                ),
-                                TokenType::Identifier(expr) if *expr == *PLAIN_LET => {
-                                    parse_new_let(
-                                        value.args_proper(TokenType::TestLet)?.into_iter(),
-                                        a.syn,
-                                    )
-                                }
-
-                                TokenType::Quote => parse_single_argument(
-                                    value.args_proper(TokenType::Quote)?.into_iter(),
-                                    a.syn,
-                                    "quote",
-                                    |expr, syn| ast::Quote::new(expr, syn).into(),
-                                ),
-                                TokenType::Identifier(expr) if *expr == *QUOTE => {
-                                    parse_single_argument(
-                                        value.args_proper(TokenType::Quote)?.into_iter(),
-                                        a.syn,
-                                        "quote",
-                                        |expr, syn| ast::Quote::new(expr, syn).into(),
-                                    )
-                                }
-
-                                TokenType::Return => parse_single_argument(
-                                    value.args_proper(TokenType::Return)?.into_iter(),
-                                    a.syn,
-                                    "return!",
-                                    |expr, syn| ast::Return::new(expr, syn).into(),
-                                ),
-                                TokenType::Identifier(expr) if *expr == *RETURN => {
-                                    parse_single_argument(
-                                        value.args_proper(TokenType::Return)?.into_iter(),
-                                        a.syn,
-                                        "return!",
-                                        |expr, syn| ast::Return::new(expr, syn).into(),
-                                    )
-                                }
-
-                                TokenType::Require => {
-                                    parse_require(&a, value.args_proper(TokenType::Require)?)
-                                }
-                                TokenType::Identifier(expr) if *expr == *REQUIRE => {
-                                    parse_require(&a, value.args_proper(TokenType::Require)?)
-                                }
-
-                                TokenType::Set => parse_set(&a, value.args_proper(TokenType::Set)?),
-                                TokenType::Identifier(expr) if *expr == *SET => {
-                                    parse_set(&a, value.args_proper(TokenType::Set)?)
-                                }
-
-                                TokenType::Begin => {
-                                    parse_begin(a, value.args_proper(TokenType::Begin)?)
-                                }
-                                TokenType::Identifier(expr) if *expr == *BEGIN => {
-                                    parse_begin(a, value.args_proper(TokenType::Begin)?)
-                                }
-
-                                TokenType::Lambda => {
-                                    parse_lambda(a, value.args_proper(TokenType::Lambda)?)
-                                }
-                                TokenType::Identifier(expr)
-                                    if *expr == *LAMBDA
-                                        || *expr == *LAMBDA_FN
-                                        || *expr == *LAMBDA_SYMBOL =>
-                                {
-                                    parse_lambda(a, value.args_proper(TokenType::Lambda)?)
-                                }
-
-                                _ => Ok(ExprKind::List(value)),
-                            }?;
-
-                            Ok(())
-                        }
-                        _ => Ok(()),
+                // Macro definitions are left for the expander
+                match form.filter(|x| !x.defines_macros()) {
+                    Some(form) if self.quote_depth == 0 => {
+                        let value = core::mem::replace(value, List::new(thin_vec![]));
+                        let args = if form == CoreForm::Quote {
+                            value.args
+                        } else {
+                            value.args_proper(form.keyword())?
+                        };
+                        let ExprKind::Atom(head) = args[0].clone() else {
+                            unreachable!()
+                        };
+                        *expr = lower_core_form(form, head, args)?;
+                        Ok(())
                     }
-                } else {
-                    Ok(())
+                    _ => Ok(()),
                 }
             }
             ExprKind::Atom(_) => Ok(()),
@@ -2207,12 +2135,16 @@ impl ASTLowerPass {
                 Ok(())
             }
             ExprKind::Let(l) => {
-                for (left, right) in l.bindings.iter_mut() {
-                    self.lower(left)?;
+                for (_, right) in l.bindings.iter_mut() {
                     self.lower(right)?;
                 }
 
+                let bound = self.binders.len();
+                for (left, _) in l.bindings.iter() {
+                    self.bind(left);
+                }
                 self.lower(&mut l.body_expr)?;
+                self.binders.truncate(bound);
 
                 Ok(())
             }
@@ -2224,11 +2156,12 @@ impl ASTLowerPass {
             }
 
             ExprKind::LambdaFunction(f) => {
-                for arg in f.args.iter_mut() {
-                    self.lower(arg)?;
+                let bound = self.binders.len();
+                for arg in f.args.iter() {
+                    self.bind(arg);
                 }
-
                 self.lower(&mut f.body)?;
+                self.binders.truncate(bound);
 
                 Ok(())
             }
@@ -2289,6 +2222,7 @@ pub fn lower_entire_ast(expr: &mut ExprKind) -> Result<()> {
         expanded: false,
         top_level: true,
         in_body: false,
+        binders: Vec::new(),
     }
     .lower(expr)
 }
@@ -2300,6 +2234,7 @@ pub fn lower_expanded_ast(expr: &mut ExprKind) -> Result<()> {
         expanded: true,
         top_level: true,
         in_body: false,
+        binders: Vec::new(),
     }
     .lower(expr)
 }
@@ -2421,7 +2356,7 @@ impl Frame {
 
 #[cfg(test)]
 mod parser_tests {
-    // use super::TokenType::*;
+    // use super::Datum::*;
     use super::*;
     use crate::parser::ast::{Begin, Define, If, LambdaFunction, Quote, Return};
     use crate::tokens::{Paren, RealLiteral};
@@ -2429,7 +2364,7 @@ mod parser_tests {
     use crate::{parser::ast::ExprKind, tokens::IntLiteral};
 
     fn atom(ident: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             ident.into(),
         ))))
     }
@@ -2442,7 +2377,7 @@ mod parser_tests {
 
     fn character(c: char) -> ExprKind {
         ExprKind::Atom(Atom::new(SyntaxObject::default(
-            TokenType::CharacterLiteral(c),
+            Datum::CharacterLiteral(c),
         )))
     }
 
@@ -2624,7 +2559,7 @@ mod parser_tests {
                 character('¡'),
                 character(' '),
                 character('g'),
-                SyntaxObject::default(TokenType::If),
+                SyntaxObject::default(Datum::If),
             )))],
         )
     }
@@ -2660,6 +2595,9 @@ mod parser_tests {
         assert_matches![parse_err("() (((("), ParseError::UnexpectedEOF(..)];
         assert_matches![parse_err("')"), ParseError::UnexpectedChar(')', ..)];
         assert_matches![parse_err("(')"), ParseError::UnexpectedChar(')', ..)];
+        assert_matches![parse_err("."), ParseError::SyntaxError(..)];
+        assert_matches![parse_err("'."), ParseError::SyntaxError(..)];
+        assert_matches![parse_err("1 . 2"), ParseError::SyntaxError(..)];
         assert_matches![parse_err("('"), ParseError::UnexpectedEOF(..)];
         assert_matches![parse_err(r#""abc"#), ParseError::UnexpectedEOF(..)];
         assert_matches![
@@ -2716,12 +2654,12 @@ mod parser_tests {
                 ExprKind::Quote(
                     Quote::new(
                         List::new(thin_vec![]).into(),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )
                     .into(),
                 ),
                 character('g'),
-                SyntaxObject::default(TokenType::If),
+                SyntaxObject::default(Datum::If),
             )))],
         )
     }
@@ -2733,7 +2671,7 @@ mod parser_tests {
             &[ExprKind::Quote(
                 Quote::new(
                     List::new(thin_vec![]).into(),
-                    SyntaxObject::default(TokenType::Quote),
+                    SyntaxObject::default(Datum::Quote),
                 )
                 .into(),
             )],
@@ -2749,7 +2687,7 @@ mod parser_tests {
                 ExprKind::Quote(
                     Quote::new(
                         List::new(thin_vec![]).into(),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )
                     .into(),
                 ),
@@ -2832,7 +2770,7 @@ mod parser_tests {
                     int(2),
                     int(3),
                     int(4),
-                    SyntaxObject::default(TokenType::If),
+                    SyntaxObject::default(Datum::If),
                 ))),
                 ExprKind::List(List::new(thin_vec![
                     atom("foo"),
@@ -2853,11 +2791,11 @@ mod parser_tests {
             "(quote (if 1 2))",
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
-                    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                    atom("if"),
                     int(1),
                     int(2),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -2868,11 +2806,11 @@ mod parser_tests {
             "'(if 1 2)",
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
-                    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                    atom("if"),
                     int(1),
                     int(2),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -2883,15 +2821,15 @@ mod parser_tests {
             "(quote (if (if 1 2) 3))",
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
-                    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                    atom("if"),
                     ExprKind::List(List::new(thin_vec![
-                        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                        atom("if"),
                         int(1),
                         int(2),
                     ])),
                     int(3),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -2902,15 +2840,15 @@ mod parser_tests {
             "'(if (if 1 2) 3)",
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
-                    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                    atom("if"),
                     ExprKind::List(List::new(thin_vec![
-                        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                        atom("if"),
                         int(1),
                         int(2),
                     ])),
                     int(3),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -2922,15 +2860,15 @@ mod parser_tests {
             &[
                 ExprKind::Quote(Box::new(Quote::new(
                     ExprKind::List(List::new(thin_vec![
-                        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                        atom("if"),
                         ExprKind::List(List::new(thin_vec![
-                            ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::If))),
+                            atom("if"),
                             int(1),
                             int(2),
                         ])),
                         int(3),
                     ])),
-                    SyntaxObject::default(TokenType::Quote),
+                    SyntaxObject::default(Datum::Quote),
                 ))),
                 ExprKind::List(List::new(thin_vec![
                     atom("+"),
@@ -2939,7 +2877,7 @@ mod parser_tests {
                         int(2),
                         int(3),
                         int(4),
-                        SyntaxObject::default(TokenType::If),
+                        SyntaxObject::default(Datum::If),
                     ))),
                     ExprKind::List(List::new(thin_vec![
                         atom("foo"),
@@ -2964,10 +2902,10 @@ mod parser_tests {
                     atom("applesauce"),
                     ExprKind::Quote(Box::new(Quote::new(
                         atom("one"),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     ))),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -2981,10 +2919,10 @@ mod parser_tests {
                     atom("applesauce"),
                     ExprKind::Quote(Box::new(Quote::new(
                         atom("one"),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     ))),
                 ])),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))],
         )
     }
@@ -3062,7 +3000,7 @@ mod parser_tests {
             &[ExprKind::Define(Box::new(Define::new(
                 atom("a"),
                 int(10),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3076,9 +3014,9 @@ mod parser_tests {
                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                     thin_vec![atom("x")],
                     ExprKind::List(List::new(thin_vec![atom("+"), atom("x"), int(10)])),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3092,9 +3030,9 @@ mod parser_tests {
                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                     thin_vec![atom("x"), atom("y"), atom("z")],
                     ExprKind::List(List::new(thin_vec![atom("+"), atom("x"), int(10)])),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3113,11 +3051,11 @@ mod parser_tests {
                             ExprKind::List(List::new(thin_vec![atom("+"), atom("y"), int(20)])),
                             ExprKind::List(List::new(thin_vec![atom("+"), atom("z"), int(30)])),
                         ],
-                        SyntaxObject::default(TokenType::Begin),
+                        SyntaxObject::default(Datum::Begin),
                     ))),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3137,25 +3075,25 @@ mod parser_tests {
                                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                                     thin_vec![],
                                     ExprKind::List(List::new(thin_vec![atom("bar")])),
-                                    SyntaxObject::default(TokenType::Lambda),
+                                    SyntaxObject::default(Datum::Lambda),
                                 ))),
-                                SyntaxObject::default(TokenType::Define),
+                                SyntaxObject::default(Datum::Define),
                             ))),
                             ExprKind::Define(Box::new(Define::new(
                                 atom("bar"),
                                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                                     thin_vec![],
                                     ExprKind::List(List::new(thin_vec![atom("foo")])),
-                                    SyntaxObject::default(TokenType::Lambda),
+                                    SyntaxObject::default(Datum::Lambda),
                                 ))),
-                                SyntaxObject::default(TokenType::Define),
+                                SyntaxObject::default(Datum::Define),
                             ))),
                         ],
-                        SyntaxObject::default(TokenType::Begin),
+                        SyntaxObject::default(Datum::Begin),
                     ))),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3166,7 +3104,7 @@ mod parser_tests {
             "(return! 10)",
             &[ExprKind::Return(Box::new(Return::new(
                 int(10),
-                SyntaxObject::default(TokenType::Return),
+                SyntaxObject::default(Datum::Return),
             )))],
         )
     }
@@ -3177,7 +3115,7 @@ mod parser_tests {
             "(begin 1 2 3)",
             &[ExprKind::Begin(Box::new(Begin::new(
                 vec![int(1), int(2), int(3)],
-                SyntaxObject::default(TokenType::Begin),
+                SyntaxObject::default(Datum::Begin),
             )))],
         )
     }
@@ -3189,7 +3127,7 @@ mod parser_tests {
             &[ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                 thin_vec![atom("x")],
                 int(10),
-                SyntaxObject::default(TokenType::Lambda),
+                SyntaxObject::default(Datum::Lambda),
             )))],
         )
     }
@@ -3202,7 +3140,7 @@ mod parser_tests {
                 LambdaFunction::new_maybe_rest(
                     thin_vec![atom("x"), atom("y")],
                     int(10),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                     true,
                 ),
             ))],
@@ -3217,7 +3155,7 @@ mod parser_tests {
                 LambdaFunction::new_maybe_rest(
                     thin_vec![atom("x")],
                     int(10),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                     true,
                 ),
             ))],
@@ -3232,7 +3170,7 @@ mod parser_tests {
                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                     thin_vec![atom("a")],
                     ExprKind::List(List::new(thin_vec![atom("+"), atom("a"), int(20)])),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
                 int(10),
             ]))],
@@ -3247,7 +3185,7 @@ mod parser_tests {
                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                     thin_vec![atom("a")],
                     ExprKind::List(List::new(thin_vec![atom("+"), atom("a"), int(20)])),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
                 int(10),
             ]))],
@@ -3262,17 +3200,17 @@ mod parser_tests {
                 Quote::new(
                     ExprKind::List(List::new(thin_vec![
                         ExprKind::Atom(Atom::new(SyntaxObject::default(
-                            TokenType::BooleanLiteral(false),
+                            Datum::BooleanLiteral(false),
                         ))),
                         ExprKind::Quote(
                             Quote::new(
                                 List::new(thin_vec![]).into(),
-                                SyntaxObject::default(TokenType::Quote),
+                                SyntaxObject::default(Datum::Quote),
                             )
                             .into(),
                         ),
                     ])),
-                    SyntaxObject::default(TokenType::Quote),
+                    SyntaxObject::default(Datum::Quote),
                 )
                 .into(),
             )],
@@ -3291,17 +3229,17 @@ mod parser_tests {
                     Quote::new(
                         ExprKind::List(List::new(thin_vec![
                             ExprKind::Atom(Atom::new(SyntaxObject::default(
-                                TokenType::BooleanLiteral(false),
+                                Datum::BooleanLiteral(false),
                             ))),
                             ExprKind::Quote(
                                 Quote::new(
                                     List::new(thin_vec![]).into(),
-                                    SyntaxObject::default(TokenType::Quote),
+                                    SyntaxObject::default(Datum::Quote),
                                 )
                                 .into(),
                             ),
                         ])),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )
                     .into(),
                 ),
@@ -3310,7 +3248,7 @@ mod parser_tests {
                     ExprKind::List(List::new(thin_vec![atom("car"), atom("contents")])),
                     ExprKind::List(List::new(thin_vec![atom("cdr"), atom("contents")])),
                 ])),
-                SyntaxObject::default(TokenType::If),
+                SyntaxObject::default(Datum::If),
             )))],
         );
     }
@@ -3327,17 +3265,17 @@ mod parser_tests {
                     Quote::new(
                         ExprKind::List(List::new(thin_vec![
                             ExprKind::Atom(Atom::new(SyntaxObject::default(
-                                TokenType::BooleanLiteral(false),
+                                Datum::BooleanLiteral(false),
                             ))),
                             ExprKind::Quote(
                                 Quote::new(
                                     List::new(thin_vec![]).into(),
-                                    SyntaxObject::default(TokenType::Quote),
+                                    SyntaxObject::default(Datum::Quote),
                                 )
                                 .into(),
                             ),
                         ])),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )
                     .into(),
                 ),
@@ -3346,7 +3284,7 @@ mod parser_tests {
                     ExprKind::List(List::new(thin_vec![atom("car"), atom("contents")])),
                     ExprKind::List(List::new(thin_vec![atom("cdr"), atom("contents")])),
                 ])),
-                SyntaxObject::default(TokenType::If),
+                SyntaxObject::default(Datum::If),
             )))],
         );
     }
@@ -3366,17 +3304,17 @@ mod parser_tests {
                         Quote::new(
                             ExprKind::List(List::new(thin_vec![
                                 ExprKind::Atom(Atom::new(SyntaxObject::default(
-                                    TokenType::BooleanLiteral(false),
+                                    Datum::BooleanLiteral(false),
                                 ))),
                                 ExprKind::Quote(
                                     Quote::new(
                                         List::new(thin_vec![]).into(),
-                                        SyntaxObject::default(TokenType::Quote),
+                                        SyntaxObject::default(Datum::Quote),
                                     )
                                     .into(),
                                 ),
                             ])),
-                            SyntaxObject::default(TokenType::Quote),
+                            SyntaxObject::default(Datum::Quote),
                         )
                         .into(),
                     ),
@@ -3385,7 +3323,7 @@ mod parser_tests {
                         ExprKind::List(List::new(thin_vec![atom("car"), atom("contents")])),
                         ExprKind::List(List::new(thin_vec![atom("cdr"), atom("contents")])),
                     ])),
-                    SyntaxObject::default(TokenType::If),
+                    SyntaxObject::default(Datum::If),
                 ))),
             ]))],
         );
@@ -3401,7 +3339,7 @@ mod parser_tests {
                     atom("var")
                 ])),
                 ExprKind::List(List::new(thin_vec![atom("car"), atom("ret-value")])),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }
@@ -3418,9 +3356,9 @@ mod parser_tests {
                 ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                     thin_vec![atom("arg")],
                     int(10),
-                    SyntaxObject::default(TokenType::Lambda),
+                    SyntaxObject::default(Datum::Lambda),
                 ))),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))],
         )
     }

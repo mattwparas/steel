@@ -72,19 +72,6 @@ pub enum TokenType<S> {
     QuasiQuoteSyntax,
     UnquoteSyntax,
     UnquoteSpliceSyntax,
-    If,
-    Define,
-    Let,
-    TestLet,
-    Return,
-    Begin,
-    Lambda,
-    Quote,
-    SyntaxRules,
-    DefineSyntax,
-    Ellipses,
-    Set,
-    Require,
     CharacterLiteral(char),
     DatumComment,
     Comment,
@@ -445,19 +432,6 @@ impl<'a> TokenType<Cow<'a, str>> {
             UnquoteSplice => UnquoteSplice,
             Comment => Comment,
             DatumComment => DatumComment,
-            If => If,
-            Define => Define,
-            Let => Let,
-            TestLet => TestLet,
-            Return => Return,
-            Begin => Begin,
-            Lambda => Lambda,
-            Quote => Quote,
-            DefineSyntax => DefineSyntax,
-            SyntaxRules => SyntaxRules,
-            Ellipses => Ellipses,
-            Set => Set,
-            Require => Require,
             QuasiQuoteSyntax => QuasiQuoteSyntax,
             UnquoteSyntax => UnquoteSyntax,
             QuoteSyntax => QuoteSyntax,
@@ -482,19 +456,6 @@ impl<'a> TokenType<Cow<'a, str>> {
             UnquoteSplice => UnquoteSplice,
             Comment => Comment,
             DatumComment => DatumComment,
-            If => If,
-            Define => Define,
-            Let => Let,
-            TestLet => TestLet,
-            Return => Return,
-            Begin => Begin,
-            Lambda => Lambda,
-            Quote => Quote,
-            DefineSyntax => DefineSyntax,
-            SyntaxRules => SyntaxRules,
-            Ellipses => Ellipses,
-            Set => Set,
-            Require => Require,
             QuasiQuoteSyntax => QuasiQuoteSyntax,
             UnquoteSyntax => UnquoteSyntax,
             QuoteSyntax => QuoteSyntax,
@@ -551,20 +512,141 @@ impl<T: Display> fmt::Display for TokenType<T> {
             UnquoteSpliceSyntax => write!(f, "#,@"),
             DatumComment => write!(f, "#;"),
             Comment => write!(f, ""),
-            If => write!(f, "if"),
-            Define => write!(f, "define"),
-            Let => write!(f, "let"),
-            TestLet => write!(f, "%plain-let"),
-            Return => write!(f, "return!"),
-            Begin => write!(f, "begin"),
-            Lambda => write!(f, "lambda"),
-            Quote => write!(f, "quote"),
-            DefineSyntax => write!(f, "define-syntax"),
-            SyntaxRules => write!(f, "syntax-rules"),
-            Ellipses => write!(f, "..."),
-            Set => write!(f, "set!"),
-            Require => write!(f, "require"),
             Dot => write!(f, "."),
+        }
+    }
+}
+
+/// What an atom of syntax is. The lexer's `TokenType` also has the reader's punctuation, which
+/// is never an atom.
+///
+/// The core form variants (`If` to `Require`) mark a head known to be that core form: one the
+/// compiler wrote, or one the expander resolved (an identifier spelled as a core form that nothing
+/// binds there). The reader only makes identifiers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Datum<S> {
+    If,
+    Define,
+    Let,
+    TestLet,
+    Return,
+    Begin,
+    Lambda,
+    Quote,
+    SyntaxRules,
+    DefineSyntax,
+    Ellipses,
+    Set,
+    Require,
+    CharacterLiteral(char),
+    BooleanLiteral(bool),
+    Identifier(S),
+    Keyword(S),
+    Number(InternedNumber),
+    StringLiteral(InternedString),
+}
+
+impl<T> Datum<T> {
+    pub fn identifier_mut(&mut self) -> Option<&mut T> {
+        if let Self::Identifier(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
+    pub fn identifier(&self) -> Option<&T> {
+        if let Self::Identifier(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
+}
+
+impl<S> From<NumberLiteral> for Datum<S> {
+    fn from(n: NumberLiteral) -> Self {
+        Datum::Number(n.into())
+    }
+}
+
+impl<S> From<RealLiteral> for Datum<S> {
+    fn from(value: RealLiteral) -> Self {
+        NumberLiteral::Real(value).into()
+    }
+}
+
+impl<S> From<IntLiteral> for Datum<S> {
+    fn from(value: IntLiteral) -> Self {
+        RealLiteral::Int(value).into()
+    }
+}
+
+impl<S> TokenType<S> {
+    /// The atom this token reads as, or `None` for punctuation
+    pub fn into_datum(self) -> Option<Datum<S>> {
+        Some(match self {
+            CharacterLiteral(c) => Datum::CharacterLiteral(c),
+            BooleanLiteral(b) => Datum::BooleanLiteral(b),
+            Identifier(s) => Datum::Identifier(s),
+            Keyword(s) => Datum::Keyword(s),
+            Number(n) => Datum::Number(n),
+            StringLiteral(s) => Datum::StringLiteral(s),
+            OpenParen(..) | CloseParen(_) | QuoteTick | QuasiQuote | Unquote | UnquoteSplice
+            | QuoteSyntax | QuasiQuoteSyntax | UnquoteSyntax | UnquoteSpliceSyntax
+            | DatumComment | Comment | Dot => return None,
+        })
+    }
+}
+
+impl<S: From<&'static str>> From<Datum<S>> for TokenType<S> {
+    fn from(datum: Datum<S>) -> Self {
+        match datum {
+            Datum::Ellipses => Identifier(S::from("...")),
+            Datum::CharacterLiteral(c) => CharacterLiteral(c),
+            Datum::BooleanLiteral(b) => BooleanLiteral(b),
+            Datum::Identifier(s) => Identifier(s),
+            Datum::Keyword(s) => Keyword(s),
+            Datum::Number(n) => Number(n),
+            Datum::StringLiteral(s) => StringLiteral(s),
+            // A core form is read as its name
+            keyword => Identifier(S::from(keyword.core_name().unwrap())),
+        }
+    }
+}
+
+impl<S> Datum<S> {
+    /// The name a core form's keyword is written as
+    pub fn core_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Datum::If => "if",
+            Datum::Define => "define",
+            Datum::Let => "let",
+            Datum::TestLet => "%plain-let",
+            Datum::Return => "return!",
+            Datum::Begin => "begin",
+            Datum::Lambda => "lambda",
+            Datum::Quote => "quote",
+            Datum::DefineSyntax => "define-syntax",
+            Datum::SyntaxRules => "syntax-rules",
+            Datum::Set => "set!",
+            Datum::Require => "require",
+            _ => return None,
+        })
+    }
+}
+
+impl<T: Display> fmt::Display for Datum<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Datum::CharacterLiteral(x) => character_special_display(*x, f),
+            Datum::BooleanLiteral(x) => write!(f, "#{x}"),
+            Datum::Identifier(x) => write!(f, "{x}"),
+            Datum::Number(x) => write!(f, "{x}"),
+            Datum::StringLiteral(x) => write!(f, "\"{x}\""),
+            Datum::Keyword(x) => write!(f, "{x}"),
+            Datum::Ellipses => write!(f, "..."),
+            keyword => write!(f, "{}", keyword.core_name().unwrap()),
         }
     }
 }

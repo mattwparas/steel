@@ -1,6 +1,6 @@
 use crate::{
     parser::{
-        parser::SyntaxObject, tokens::TokenType::*, tryfrom_visitor::TryFromExprKindForSteelVal,
+        parser::SyntaxObject, tokens::Datum::*, tryfrom_visitor::TryFromExprKindForSteelVal,
     },
     rvals::SteelComplex,
 };
@@ -120,12 +120,7 @@ impl TryFromSteelValVisitorForExprKind {
         } else if named(&["quasiquote"]) {
             self.qq_depth + 1
         } else if self.qq_depth > 0
-            && named(&[
-                "unquote",
-                "#%unquote",
-                "unquote-splicing",
-                "#%unquote-splicing",
-            ])
+            && named(&["unquote", "unquote-splicing"])
         {
             self.qq_depth - 1
         } else if self.qq_depth > 0 {

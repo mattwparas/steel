@@ -14,7 +14,7 @@ use crate::{
         ast::{self, Atom, ExprKind},
         parser::SyntaxObject,
         span::Span,
-        tokens::TokenType,
+        tokens::Datum,
     },
     primitives::numbers::realp,
     rerrs::{ErrorKind, SteelErr},
@@ -764,7 +764,7 @@ impl ast::TryFromSteelValVisitorForExprKind {
             // Mutual recursion case
             SyntaxObject(s) => self.visit_syntax_object(s),
             BoolV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::BooleanLiteral(*x),
+                Datum::BooleanLiteral(*x),
                 span,
             )))),
             NumV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
@@ -796,23 +796,23 @@ impl ast::TryFromSteelValVisitorForExprKind {
                 }))
             }
             StringV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::StringLiteral(x.as_str().into()),
+                Datum::StringLiteral(x.as_str().into()),
                 span,
             )))),
 
             SymbolV(x) if x.starts_with("#:") => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::Keyword(x.as_str().into()),
+                Datum::Keyword(x.as_str().into()),
                 span,
             )))),
             SymbolV(x) if keyword_argument_symbol(x).is_some() => {
                 Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                    TokenType::Keyword(keyword_argument_symbol(x).unwrap().into()),
+                    Datum::Keyword(keyword_argument_symbol(x).unwrap().into()),
                     span,
                 ))))
             }
 
             SymbolV(x) => {
-                let mut syn = SyntaxObject::new(TokenType::Identifier(x.as_str().into()), span);
+                let mut syn = SyntaxObject::new(Datum::Identifier(x.as_str().into()), span);
                 syn.scopes = value.scopes.clone();
                 Ok(ExprKind::Atom(Atom::new(syn)))
             }
@@ -896,7 +896,7 @@ impl ast::TryFromSteelValVisitorForExprKind {
                 ))
             }
             CharV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::CharacterLiteral(*x),
+                Datum::CharacterLiteral(*x),
                 span,
             )))),
             _ => stop!(ConversionError => "unable to convert {:?} to expression", &value.syntax),
@@ -1086,7 +1086,7 @@ impl Syntax {
             // Mutual recursion case
             SyntaxObject(s) => s.to_exprkind(),
             BoolV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(
-                TokenType::BooleanLiteral(*x),
+                Datum::BooleanLiteral(*x),
             )))),
             NumV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(
                 RealLiteral::Float((*x).into()).into(),
@@ -1112,12 +1112,12 @@ impl Syntax {
                 }))
             }
             StringV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(
-                TokenType::StringLiteral(x.as_str().into()),
+                Datum::StringLiteral(x.as_str().into()),
             )))),
             // LambdaV(_) => Err("Can't convert from Lambda to expression!"),
             // MacroV(_) => Err("Can't convert from Macro to expression!"),
             SymbolV(x) => {
-                let syn = SyntaxObject::default(TokenType::Identifier(x.as_str().into()));
+                let syn = SyntaxObject::default(Datum::Identifier(x.as_str().into()));
                 Ok(ExprKind::Atom(Atom::new(syn)))
             }
             ListV(l) => {
@@ -1133,7 +1133,7 @@ impl Syntax {
                 ))
             }
             CharV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(
-                TokenType::CharacterLiteral(*x),
+                Datum::CharacterLiteral(*x),
             )))),
             _ => stop!(ConversionError => "unable to convert {:?} to expression", value),
         }
@@ -1148,7 +1148,7 @@ impl Syntax {
             // Mutual recursion case
             SyntaxObject(s) => s.to_exprkind(),
             BoolV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::BooleanLiteral(*x),
+                Datum::BooleanLiteral(*x),
                 span,
             )))),
             NumV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
@@ -1181,13 +1181,13 @@ impl Syntax {
                 }))
             }
             StringV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::StringLiteral(x.as_str().into()),
+                Datum::StringLiteral(x.as_str().into()),
                 span,
             )))),
             // LambdaV(_) => Err("Can't convert from Lambda to expression!"),
             // MacroV(_) => Err("Can't convert from Macro to expression!"),
             SymbolV(x) => {
-                let mut syn = SyntaxObject::new(TokenType::Identifier(x.as_str().into()), span);
+                let mut syn = SyntaxObject::new(Datum::Identifier(x.as_str().into()), span);
                 syn.scopes = self.scopes.clone();
                 Ok(ExprKind::Atom(Atom::new(syn)))
             }
@@ -1208,7 +1208,7 @@ impl Syntax {
                 ))
             }
             CharV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::CharacterLiteral(*x),
+                Datum::CharacterLiteral(*x),
                 span,
             )))),
             _ => stop!(ConversionError => "unable to convert {:?} to expression", &self.syntax),

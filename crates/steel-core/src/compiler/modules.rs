@@ -16,7 +16,7 @@ use crate::{
             SyntaxObject,
         },
         spec_requests,
-        tokens::TokenType,
+        tokens::Datum,
     },
     steel_vm::{
         engine::{default_prelude_macros, ModuleContainer},
@@ -934,7 +934,7 @@ impl ModuleManager {
                                             ),
                                             ExprKind::Quote(Box::new(Quote::new(
                                                 name.clone(),
-                                                SyntaxObject::default(TokenType::Quote)
+                                                SyntaxObject::default(Datum::Quote)
                                             ))),
                                         ];
 
@@ -966,7 +966,7 @@ impl ModuleManager {
                                         let define = ExprKind::Define(Box::new(Define::new(
                                             owned_name,
                                             hash_get,
-                                            SyntaxObject::default(TokenType::Define),
+                                            SyntaxObject::default(Datum::Define),
                                         )));
 
                                         require_defines.push(define);
@@ -1003,7 +1003,7 @@ impl ModuleManager {
                                 ),
                                 ExprKind::Quote(Box::new(Quote::new(
                                     provide.clone(),
-                                    SyntaxObject::default(TokenType::Quote)
+                                    SyntaxObject::default(Datum::Quote)
                                 ))),
                             ];
 
@@ -1036,7 +1036,7 @@ impl ModuleManager {
                             let define = ExprKind::Define(Box::new(Define::new(
                                 owned_provide,
                                 hash_get,
-                                SyntaxObject::default(TokenType::Define),
+                                SyntaxObject::default(Datum::Define),
                             )));
 
                             require_defines.push(define);
@@ -1056,7 +1056,7 @@ impl ModuleManager {
                 require_defines.push(ExprKind::Define(Box::new(Define::new(
                     ExprKind::atom(local),
                     module_get(&module.prefix(), source),
-                    SyntaxObject::default(TokenType::Define),
+                    SyntaxObject::default(Datum::Define),
                 ))));
             }
         }
@@ -1771,7 +1771,7 @@ pub(crate) const BAD_REQUIRE_SPEC: &str = "require expects a module path, or a r
 
 pub(crate) fn is_require_spec(spec: &ExprKind) -> bool {
     match spec {
-        ExprKind::Atom(a) => matches!(a.syn.ty, TokenType::StringLiteral(_)),
+        ExprKind::Atom(a) => matches!(a.syn.ty, Datum::StringLiteral(_)),
         ExprKind::List(l) => l.first_ident().is_some_and(|x| {
             x.resolve() == "#%require-spec"
                 || (x.resolve() == "#%require-specs" && l.args[1..].iter().all(is_require_spec))
@@ -1916,7 +1916,7 @@ pub(crate) fn provided_by(spec: &ExprKind, out: &mut Vec<SteelVal>) -> Result<()
 
 fn spec_path(spec: &ExprKind) -> Option<&Atom> {
     match spec {
-        ExprKind::Atom(a) if matches!(a.syn.ty, TokenType::StringLiteral(_)) => Some(a),
+        ExprKind::Atom(a) if matches!(a.syn.ty, Datum::StringLiteral(_)) => Some(a),
         ExprKind::List(l) => l.args.iter().find_map(spec_path),
         _ => None,
     }
@@ -2021,7 +2021,7 @@ pub(crate) fn imports_to_require_spec(
     } in modules
     {
         let mut only = thin_vec![ExprKind::Atom(Atom::new(SyntaxObject::new(
-            TokenType::Keyword("#:only".into()),
+            Datum::Keyword("#:only".into()),
             span
         )))];
         only.extend(pairs);
@@ -2079,7 +2079,7 @@ impl FormInfo {
 
 fn template_path(spec: &ExprKind) -> Option<ScopeSetId> {
     match spec {
-        ExprKind::Atom(a) if matches!(a.syn.ty, TokenType::StringLiteral(_)) => a
+        ExprKind::Atom(a) if matches!(a.syn.ty, Datum::StringLiteral(_)) => a
             .syn
             .scopes
             .introduced()
@@ -2300,7 +2300,7 @@ pub(crate) fn has_require(form: &ExprKind) -> bool {
 fn require_head(l: &List) -> Option<&SyntaxObject> {
     l.first()
         .and_then(ExprKind::atom_syntax_object)
-        .filter(|x| x.ty == TokenType::Require || x.ty == TokenType::Identifier("require".into()))
+        .filter(|x| steel_parser::ast::CoreForm::Require.is(&x.ty) || x.ty == Datum::Identifier("require".into()))
 }
 
 pub(crate) fn as_require(form: &mut ExprKind) -> bool {
@@ -2417,7 +2417,7 @@ fn module_get(module_prefix: &str, name: InternedString) -> ExprKind {
         ExprKind::atom(CompactString::new(MODULE_PREFIX) + module_prefix),
         ExprKind::Quote(Box::new(Quote::new(
             ExprKind::atom(name),
-            SyntaxObject::default(TokenType::Quote)
+            SyntaxObject::default(Datum::Quote)
         ))),
     ]
 }
@@ -2725,7 +2725,7 @@ impl CompiledModule {
                                             ),
                                             ExprKind::Quote(Box::new(Quote::new(
                                                 name.clone(),
-                                                SyntaxObject::default(TokenType::Quote)
+                                                SyntaxObject::default(Datum::Quote)
                                             ))),
                                         ];
 
@@ -2759,7 +2759,7 @@ impl CompiledModule {
                                         let define = ExprKind::Define(Box::new(Define::new(
                                             owned_name,
                                             hash_get,
-                                            SyntaxObject::default(TokenType::Define),
+                                            SyntaxObject::default(Datum::Define),
                                         )));
 
                                         provide_definitions.push(define);
@@ -2831,10 +2831,10 @@ impl CompiledModule {
                                     ),
                                     ExprKind::Quote(Box::new(Quote::new(
                                         raw_provide.clone(),
-                                        SyntaxObject::default(TokenType::Quote)
+                                        SyntaxObject::default(Datum::Quote)
                                     )))
                                 ],
-                                SyntaxObject::default(TokenType::Define),
+                                SyntaxObject::default(Datum::Define),
                             )));
 
                             // if require_object.prefix.is_some() {
@@ -2859,7 +2859,7 @@ impl CompiledModule {
                 provide_definitions.push(ExprKind::Define(Box::new(Define::new(
                     ExprKind::atom(prefix.clone() + local.resolve()),
                     module_get(&other_module_prefix, source),
-                    SyntaxObject::default(TokenType::Define),
+                    SyntaxObject::default(Datum::Define),
                 ))));
             }
         }
@@ -2971,7 +2971,7 @@ impl CompiledModule {
                 if let ExprKind::Atom(_) = x {
                     ExprKind::Quote(Box::new(Quote::new(
                         x,
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )))
                 } else if let ExprKind::List(l) = x {
                     if let Some(qualifier) = l.first_ident() {
@@ -2982,7 +2982,7 @@ impl CompiledModule {
                             _ => {
                                 return ExprKind::Quote(Box::new(Quote::new(
                                     l.get(2).unwrap().clone(),
-                                    SyntaxObject::default(TokenType::Quote),
+                                    SyntaxObject::default(Datum::Quote),
                                 )))
                             }
                         }
@@ -2992,11 +2992,11 @@ impl CompiledModule {
 
                     ExprKind::Quote(Box::new(Quote::new(
                         l.get(2).unwrap().clone(),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     )))
                     // ExprKind::Quote(Box::new(Quote::new(
                     //     x,
-                    //     SyntaxObject::default(TokenType::Quote),
+                    //     SyntaxObject::default(Datum::Quote),
                     // )))
                 } else {
                     panic!("TODO this shouldn't be possible")
@@ -3008,7 +3008,7 @@ impl CompiledModule {
         let module_define = ExprKind::Define(Box::new(Define::new(
             ExprKind::atom(CompactString::new(MODULE_PREFIX) + &prefix),
             ExprKind::List(List::new(hash_body)),
-            SyntaxObject::default(TokenType::Quote),
+            SyntaxObject::default(Datum::Quote),
         )));
         // } else {
         //     println!("Didn't find any provides: {:?} - {}", self.name, prefix);
@@ -3101,7 +3101,7 @@ impl CompiledModule {
 
         let res = ExprKind::Begin(Box::new(Begin::new(
             exprs,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         // Don't include this... yet
@@ -3113,10 +3113,10 @@ impl CompiledModule {
     // Turn the module into the AST node that represents the macro module in the stdlib
     fn _to_module_ast_node(&self) -> ExprKind {
         let mut body = thin_vec![
-            ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+            ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                 "module".into(),
             )))),
-            ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+            ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                 ("___".to_string() + self.name.to_str().unwrap()).into(),
             )))),
         ];
@@ -3778,7 +3778,7 @@ fn defined_name_spans(form: &ExprKind, spans: &mut FxHashMap<InternedString, Spa
             .for_each(|x| defined_name_spans(x, spans)),
         form => {
             if let Some(syn) = define_syntax_name(form) {
-                if let TokenType::Identifier(name) = syn.ty {
+                if let Datum::Identifier(name) = syn.ty {
                     spans.insert(name, syn.span);
                 }
             }
@@ -3791,7 +3791,7 @@ fn check_begin_definitions(forms: &[ExprKind]) -> Result<()> {
     let mut seen = FxHashSet::default();
 
     for syn in forms.iter().filter_map(define_syntax_name) {
-        if let TokenType::Identifier(name) = syn.ty {
+        if let Datum::Identifier(name) = syn.ty {
             if !seen.insert(name) {
                 stop!(BadSyntax => format!("define-syntax: duplicate binding name: {name}"); syn.span);
             }
@@ -3825,12 +3825,12 @@ pub(crate) fn begin_forms(expr: &mut ExprKind) -> Option<Vec<ExprKind>> {
 fn as_written_top_level(form: &mut ExprKind) {
     if let ExprKind::List(l) = form {
         let head = l.first().and_then(ExprKind::atom_syntax_object);
-        if head.is_some_and(|x| x.ty == TokenType::DefineSyntax)
+        if head.is_some_and(|x| steel_parser::ast::CoreForm::DefineSyntax.is(&x.ty))
             && crate::parser::expand_visitor::procedural_macro_name(l).is_some()
         {
             let span = head.map(|x| x.span).unwrap_or_default();
             l.args[0] = ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::Identifier(*steel_parser::ast::DEFINE_SYNTAX),
+                Datum::Identifier(*steel_parser::ast::DEFINE_SYNTAX),
                 span,
             )));
         }
@@ -3863,15 +3863,9 @@ fn defines_macros(expr: &ExprKind) -> bool {
 
     // Also a procedural one with definitions in its transformer
     let written = expr.list().and_then(|l| l.first()).is_some_and(|head| {
-        matches!(
-            head,
-            ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: TokenType::DefineSyntax,
-                    ..
-                },
-            })
-        ) || head.atom_identifier().is_some_and(|x| {
+        head.atom_syntax_object()
+            .is_some_and(|x| steel_parser::ast::CoreForm::DefineSyntax.is(&x.ty))
+            || head.atom_identifier().is_some_and(|x| {
             matches!(
                 x.resolve(),
                 "define-syntax" | "define-syntax-rule" | "defmacro"
@@ -4414,7 +4408,7 @@ fn instantiate_for_syntax(
                     ExprKind::ident(&table),
                     ExprKind::Quote(Box::new(Quote::new(
                         ExprKind::atom(provided),
-                        SyntaxObject::default(TokenType::Quote),
+                        SyntaxObject::default(Datum::Quote),
                     ))),
                 ])),
             ])));
@@ -4766,7 +4760,7 @@ impl<'a> ModuleBuilder<'a> {
         let require = crate::parser::ast::Require::new(
             vec![spec.clone()],
             SyntaxObject::new(
-                TokenType::Require,
+                Datum::Require,
                 crate::parser::span_visitor::get_span(spec),
             ),
         );
@@ -4831,7 +4825,7 @@ impl<'a> ModuleBuilder<'a> {
                     .find(|x| x.ty.identifier() == Some(&local))
                     .map(|x| (*x).clone())
                     .unwrap_or_else(|| path.syn.clone());
-                syn.ty = TokenType::Identifier(local);
+                syn.ty = Datum::Identifier(local);
                 Ok(SteelVal::ListV(
                     vec![
                         to_value(ExprKind::Atom(Atom::new(syn)))?,
@@ -5522,7 +5516,7 @@ impl<'a> ModuleBuilder<'a> {
                     ExprKind::atom("#%prim.#%push-module-context"),
                     ExprKind::string_lit(path.to_str().unwrap().to_owned())
                 )],
-                SyntaxObject::default(TokenType::Begin),
+                SyntaxObject::default(Datum::Begin),
             ))),
         );
         Ok((code, true))
@@ -6599,9 +6593,9 @@ impl<'a> ModuleBuilder<'a> {
                                     )
                                 },
                             )?],
-                            SyntaxObject::default(TokenType::SyntaxRules),
+                            SyntaxObject::default(Datum::SyntaxRules),
                         )),
-                        SyntaxObject::default(TokenType::DefineSyntax),
+                        SyntaxObject::default(Datum::DefineSyntax),
                     )))?;
                     alias.mark_definition_resolved(&self.name.to_string_lossy());
                     Arc::make_mut(&mut self.macro_map).insert(exported, alias);
@@ -6610,7 +6604,7 @@ impl<'a> ModuleBuilder<'a> {
                     ast.push(ExprKind::Define(Box::new(Define::new(
                         ExprKind::atom(exported),
                         ExprKind::atom(*name),
-                        SyntaxObject::default(TokenType::Define),
+                        SyntaxObject::default(Datum::Define),
                     ))));
                 }
                 own_names.insert(exported);
@@ -6809,7 +6803,7 @@ impl<'a> ModuleBuilder<'a> {
                 // everything other for every macro definition
                 let mut taken_expr = ExprKind::Begin(Box::new(Begin::new(
                     Vec::new(),
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 )));
 
                 core::mem::swap(expr, &mut taken_expr);
@@ -6889,7 +6883,7 @@ impl<'a> ModuleBuilder<'a> {
                 ExprKind::List(l)
                     if l.first()
                         .and_then(ExprKind::atom_syntax_object)
-                        .is_some_and(|x| x.ty == TokenType::Begin)
+                        .is_some_and(|x| steel_parser::ast::CoreForm::Begin.is(&x.ty))
                         || l.first_ident()
                             .is_some_and(|x| x.resolve() == "#%provide-specs") =>
                 {
@@ -7083,7 +7077,7 @@ impl<'a> ModuleBuilder<'a> {
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::StringLiteral(s),
+                        ty: Datum::StringLiteral(s),
                         span,
                         ..
                     },

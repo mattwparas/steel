@@ -20,7 +20,7 @@ use crate::{
         ast::{Atom, ExprKind, List},
         parser::SyntaxObject,
         span_visitor::get_span,
-        tokens::TokenType,
+        tokens::Datum,
         tryfrom_visitor::TryFromExprKindForSteelVal,
         visitors::VisitorMut,
     },
@@ -66,23 +66,23 @@ fn eval_atom(t: &SyntaxObject) -> Result<SteelVal> {
 /// This is similar to eval_atom but does not allocate a string on a failed match.
 fn try_eval_atom(t: &SyntaxObject) -> Option<SteelVal> {
     match &t.ty {
-        TokenType::BooleanLiteral(b) => Some((*b).into()),
-        TokenType::Number(n) => n.resolve().into_steelval().ok(),
-        TokenType::StringLiteral(s) => Some(SteelVal::StringV(s.to_string().into())),
-        TokenType::CharacterLiteral(c) => Some(SteelVal::CharV(*c)),
+        Datum::BooleanLiteral(b) => Some((*b).into()),
+        Datum::Number(n) => n.resolve().into_steelval().ok(),
+        Datum::StringLiteral(s) => Some(SteelVal::StringV(s.to_string().into())),
+        Datum::CharacterLiteral(c) => Some(SteelVal::CharV(*c)),
         // TODO: Keywords shouldn't be misused as an expression - only in function calls are keywords allowed
-        TokenType::Keyword(k) => Some(crate::rvals::keyword_argument(k.resolve())),
+        Datum::Keyword(k) => Some(crate::rvals::keyword_argument(k.resolve())),
         _what => None,
     }
 }
 
 fn try_eval_atom_with_context(t: &SyntaxObject) -> Result<SteelVal> {
     match &t.ty {
-        TokenType::BooleanLiteral(b) => Ok((*b).into()),
-        TokenType::Number(n) => n.resolve().into_steelval().map_err(|e| e.with_span(t.span)),
-        TokenType::StringLiteral(s) => Ok(SteelVal::StringV(s.clone().into())),
-        TokenType::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
-        TokenType::Keyword(k) => Ok(crate::rvals::keyword_argument(k.resolve())),
+        Datum::BooleanLiteral(b) => Ok((*b).into()),
+        Datum::Number(n) => n.resolve().into_steelval().map_err(|e| e.with_span(t.span)),
+        Datum::StringLiteral(s) => Ok(SteelVal::StringV(s.clone().into())),
+        Datum::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
+        Datum::Keyword(k) => Ok(crate::rvals::keyword_argument(k.resolve())),
         _what => {
             stop!(UnexpectedToken => t.ty; t.span)
         }
@@ -202,7 +202,7 @@ impl<'a> CodeGenerator<'a> {
         }
 
         let value =
-            if let Some(TokenType::Number(n)) = l.args[2].atom_syntax_object().map(|x| &x.ty) {
+            if let Some(Datum::Number(n)) = l.args[2].atom_syntax_object().map(|x| &x.ty) {
                 if let NumberLiteral::Real(RealLiteral::Int(IntLiteral::Small(l))) = n.resolve() {
                     l
                 } else {
@@ -559,21 +559,21 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
                         self.push(
                             LabeledInstruction::builder(OpCode::COPYHEAPCAPTURECLOSURE)
                                 .payload(var.parent_heap_offset.unwrap() as _)
-                                .contents(SyntaxObject::default(TokenType::Identifier(*key))),
+                                .contents(SyntaxObject::default(Datum::Identifier(*key))),
                         );
                     } else {
                         // In this case we're gonna patch in the variable from the current captured scope
                         self.push(
                             LabeledInstruction::builder(OpCode::COPYCAPTURECLOSURE)
                                 .payload(var.capture_offset.unwrap() as _)
-                                .contents(SyntaxObject::default(TokenType::Identifier(*key))),
+                                .contents(SyntaxObject::default(Datum::Identifier(*key))),
                         );
                     }
                 } else if var.mutated {
                     self.push(
                         LabeledInstruction::builder(OpCode::FIRSTCOPYHEAPCAPTURECLOSURE)
                             .payload(var.heap_offset.unwrap() as _)
-                            .contents(SyntaxObject::default(TokenType::Identifier(*key))),
+                            .contents(SyntaxObject::default(Datum::Identifier(*key))),
                     );
                 } else {
                     // In this case, it hasn't yet been captured, so we'll just capture
@@ -581,7 +581,7 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
                     self.push(
                         LabeledInstruction::builder(OpCode::COPYCAPTURESTACK)
                             .payload(var.stack_offset.ok_or_else(crate::throw!(Generic => format!("Error compiling this function - are you missing an expression after a local define?"); lambda_function.location.span))? as _)
-                            .contents(SyntaxObject::default(TokenType::Identifier(*key))),
+                            .contents(SyntaxObject::default(Datum::Identifier(*key))),
                     );
                 }
             }
@@ -622,7 +622,7 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
                 self.push(
                     LabeledInstruction::builder(OpCode::ALLOC)
                         .payload(var.stack_offset.unwrap() as _)
-                        .contents(SyntaxObject::default(TokenType::Identifier(*key))),
+                        .contents(SyntaxObject::default(Datum::Identifier(*key))),
                 );
             }
         }
@@ -779,7 +779,7 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
             s.clone()
         } else {
             // TODO check span information here by coalescing the entire list
-            SyntaxObject::new(TokenType::Identifier("lambda".into()), get_span(&l.args[0]))
+            SyntaxObject::new(Datum::Identifier("lambda".into()), get_span(&l.args[0]))
         };
 
         if let Some(call_info) = self.analysis.call_info.get(&l.syntax_object_id) {

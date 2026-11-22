@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::ast::{Define, If, LambdaFunction, Let, List, Set};
-use steel_parser::tokens::TokenType;
+use steel_parser::tokens::Datum;
 use thin_vec::ThinVec;
 
 use crate::compiler::modules::{CompiledModule, MODULE_PREFIX};
@@ -269,7 +269,7 @@ fn specialize(
                     ExprKind::atom(output),
                 ]),
             ),
-            SyntaxObject::default(TokenType::Let),
+            SyntaxObject::default(Datum::Let),
         ))),
     };
 
@@ -292,7 +292,7 @@ fn specialize(
     let lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
         parameters.iter().map(|x| ExprKind::atom(*x)).collect(),
         body,
-        SyntaxObject::default(TokenType::Lambda),
+        SyntaxObject::default(Datum::Lambda),
     )));
 
     let original = core::mem::replace(value, ExprKind::atom(checked));
@@ -338,7 +338,7 @@ fn if_expr(test: ExprKind, then: ExprKind, otherwise: ExprKind) -> ExprKind {
         test,
         then,
         otherwise,
-        SyntaxObject::default(TokenType::If),
+        SyntaxObject::default(Datum::If),
     )))
 }
 
@@ -346,6 +346,6 @@ fn define(name: InternedString, body: ExprKind) -> ExprKind {
     ExprKind::Define(Box::new(Define::new(
         ExprKind::atom(name),
         body,
-        SyntaxObject::default(TokenType::Define),
+        SyntaxObject::default(Datum::Define),
     )))
 }

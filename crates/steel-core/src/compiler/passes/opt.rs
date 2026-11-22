@@ -3,7 +3,7 @@ use steel_parser::{
     ast::{Atom, ExprKind, Set},
     interner::InternedString,
     parser::SyntaxObject,
-    tokens::TokenType,
+    tokens::Datum,
 };
 
 use crate::compiler::program::PRIM_NOT;
@@ -78,7 +78,7 @@ fn expr_is_truthy(expr: &ExprKind) -> bool {
             &q.expr,
             ExprKind::Atom(Atom {
                 syn: SyntaxObject {
-                    ty: TokenType::BooleanLiteral(false),
+                    ty: Datum::BooleanLiteral(false),
                     ..
                 },
             })
@@ -89,8 +89,8 @@ fn expr_is_truthy(expr: &ExprKind) -> bool {
 
 fn is_truthy(t: &SyntaxObject) -> bool {
     match &t.ty {
-        TokenType::BooleanLiteral(b) => *b,
-        TokenType::Number(_) | TokenType::StringLiteral(_) | TokenType::CharacterLiteral(_) => true,
+        Datum::BooleanLiteral(b) => *b,
+        Datum::Number(_) | Datum::StringLiteral(_) | Datum::CharacterLiteral(_) => true,
         _ => false,
     }
 }

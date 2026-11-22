@@ -22,7 +22,7 @@ use crate::values::HashMap;
 use crate::{
     containers::RegisterValue,
     gc::Gc,
-    parser::{ast::ExprKind, interner::InternedString, parser::SyntaxObject, tokens::TokenType},
+    parser::{ast::ExprKind, interner::InternedString, parser::SyntaxObject, tokens::Datum},
     rvals::{
         Custom, FromSteelVal, FunctionSignature, IntoSteelVal, MutFunctionSignature, Result,
         SteelVal,
@@ -822,10 +822,10 @@ impl BuiltInModuleRepr {
                         module_name_expr.clone(),
                         ExprKind::Quote(Box::new(crate::parser::ast::Quote::new(
                             ExprKind::atom(x.to_string()),
-                            SyntaxObject::default(TokenType::Quote),
+                            SyntaxObject::default(Datum::Quote),
                         ))),
                     ])),
-                    SyntaxObject::default(TokenType::Define),
+                    SyntaxObject::default(Datum::Define),
                 )))
             })
             .collect::<Vec<_>>();
@@ -836,7 +836,7 @@ impl BuiltInModuleRepr {
 
         let res = ExprKind::Begin(Box::new(crate::parser::ast::Begin::new(
             defines,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         // Cache the generated expression

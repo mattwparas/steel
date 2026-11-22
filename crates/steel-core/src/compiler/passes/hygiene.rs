@@ -8,7 +8,7 @@ use crate::parser::{
 };
 
 use super::{mangle::is_prelude_builtin, VisitorMutRefUnit};
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 use crate::steel_vm::primitives::builtin_to_reserved;
 
 // Everything after expansion resolves variables by name, so this renames local binders where
@@ -213,7 +213,7 @@ impl ResolveByScopes {
             // No local binder: a global a template defined at the top level, a prelude builtin,
             // or a global. Any local of the same name in the way gets renamed
             if let Some(global) = self.template_global_of(name, scopes) {
-                a.syn.ty = TokenType::Identifier(global);
+                a.syn.ty = Datum::Identifier(global);
                 a.syn.unresolved = false;
                 return;
             }
@@ -221,7 +221,7 @@ impl ResolveByScopes {
             if scopes.has_module_except(steel_parser::scopes::Scope::module("top-level"))
                 && is_prelude_builtin(&name)
             {
-                a.syn.ty = TokenType::Identifier(builtin_to_reserved(name.resolve()));
+                a.syn.ty = Datum::Identifier(builtin_to_reserved(name.resolve()));
                 a.syn.unresolved = false;
                 return;
             }
@@ -247,7 +247,7 @@ impl ResolveByScopes {
         }
 
         if let Some(fresh) = self.renamed.get(&binder) {
-            a.syn.ty = TokenType::Identifier(*fresh);
+            a.syn.ty = Datum::Identifier(*fresh);
         }
     }
 

@@ -150,8 +150,9 @@ mod with_std {
         interner().get_or_intern_static(ident)
     }
 
+    // Nothing is interned before the interner is made
     pub(super) fn lookup(ident: &str) -> Option<Spur> {
-        INTERNER.get().unwrap().get(ident)
+        INTERNER.get()?.get(ident)
     }
 
     pub(super) fn resolve(key: &Spur) -> &str {

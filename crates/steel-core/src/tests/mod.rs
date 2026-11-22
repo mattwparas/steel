@@ -15,6 +15,7 @@ mod engine_isolation;
 mod engines_side_by_side;
 #[cfg(feature = "sync")]
 mod history;
+mod core_form_bindings;
 mod local_macros;
 mod macro_modules;
 mod malformed_bindings;

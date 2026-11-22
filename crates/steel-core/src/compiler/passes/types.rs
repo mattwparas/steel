@@ -3,7 +3,7 @@ use crate::parser::ast::{Atom, ExprKind, LambdaFunction, List};
 use crate::parser::interner::InternedString;
 use crate::parser::parser::{SourceId, SyntaxObjectId};
 use crate::parser::span::Span;
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 use crate::rvals::SteelVal;
 use crate::steel_vm::builtin::{
     get_function_metadata, BuiltInFunctionType, FunctionSignatureMetadata,
@@ -1245,7 +1245,7 @@ fn integer_literal(expr: &ExprKind) -> Option<usize> {
         return None;
     };
     match &atom.syn.ty {
-        TokenType::Number(number) => match number.resolve() {
+        Datum::Number(number) => match number.resolve() {
             NumberLiteral::Real(RealLiteral::Int(IntLiteral::Small(n))) => usize::try_from(n).ok(),
             _ => None,
         },
@@ -1536,17 +1536,17 @@ impl<'a> Inference<'a> {
 
     fn atom(&mut self, atom: &Atom, env: &Env) -> Ty {
         let ty = match &atom.syn.ty {
-            TokenType::Identifier(name) => match reference(self.analysis, atom) {
+            Datum::Identifier(name) => match reference(self.analysis, atom) {
                 Some(id) if self.facts.defined.contains(&id) => self.lookup(id, env),
                 // Bound to something outside what we analyzed.
                 Some(_) => Ty::TOP,
                 None if self.free_primitive(name.resolve()).is_some() => Ty::PROCEDURE,
                 None => Ty::TOP,
             },
-            TokenType::Number(number) => number_type(&number.resolve()),
-            TokenType::StringLiteral(_) => Ty::STRING,
-            TokenType::CharacterLiteral(_) => Ty::CHAR,
-            TokenType::BooleanLiteral(_) => Ty::BOOL,
+            Datum::Number(number) => number_type(&number.resolve()),
+            Datum::StringLiteral(_) => Ty::STRING,
+            Datum::CharacterLiteral(_) => Ty::CHAR,
+            Datum::BooleanLiteral(_) => Ty::BOOL,
             _ => Ty::TOP,
         };
         if atom.ident().is_some() {
@@ -2526,7 +2526,7 @@ pub fn hover_type(
 }
 
 fn is_false_literal(expr: &ExprKind) -> bool {
-    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, TokenType::BooleanLiteral(false)))
+    matches!(expr, ExprKind::Atom(atom) if matches!(atom.syn.ty, Datum::BooleanLiteral(false)))
 }
 
 fn number_type(number: &NumberLiteral) -> Ty {
@@ -2544,11 +2544,11 @@ fn number_type(number: &NumberLiteral) -> Ty {
 fn datum_type(expr: &ExprKind) -> Ty {
     match expr {
         ExprKind::Atom(atom) => match &atom.syn.ty {
-            TokenType::Identifier(_) => Ty::SYMBOL,
-            TokenType::Number(number) => number_type(&number.resolve()),
-            TokenType::StringLiteral(_) => Ty::STRING,
-            TokenType::CharacterLiteral(_) => Ty::CHAR,
-            TokenType::BooleanLiteral(_) => Ty::BOOL,
+            Datum::Identifier(_) => Ty::SYMBOL,
+            Datum::Number(number) => number_type(&number.resolve()),
+            Datum::StringLiteral(_) => Ty::STRING,
+            Datum::CharacterLiteral(_) => Ty::CHAR,
+            Datum::BooleanLiteral(_) => Ty::BOOL,
             _ => Ty::TOP,
         },
         // The `car` of an improper list is one of the elements before the dot.
@@ -4212,7 +4212,7 @@ mod tests {
                         required_checks.push(ExprKind::atom(tmp));
                         let call = std::mem::take(expr);
                         let location = crate::parser::parser::SyntaxObject::default(
-                            crate::parser::tokens::TokenType::Let,
+                            crate::parser::tokens::Datum::Let,
                         );
                         *expr = ExprKind::Let(Box::new(crate::parser::ast::Let::new(
                             vec![(ExprKind::atom(tmp), call)],

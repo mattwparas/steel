@@ -6,7 +6,7 @@ use crate::compiler::passes::{VisitorMutControlFlow, VisitorMutRefUnit};
 use crate::compiler::program::{ELLIPSES_SYMBOL, QUASISYNTAX_LOWERED, SYNTAX_SPAN};
 use crate::parser::parser::SyntaxObject;
 use crate::parser::span::Span;
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 use crate::{
     compiler::program::{DATUM_SYNTAX, SYNTAX_CONST_IF},
     parser::ast::ExprKind,
@@ -44,7 +44,7 @@ fn lower_quasisyntax(l: &mut super::ast::List) -> Option<ExprKind> {
     let quoted = |expr: ExprKind| {
         ExprKind::Quote(Box::new(super::ast::Quote::new(
             expr,
-            SyntaxObject::new(TokenType::Quote, span),
+            SyntaxObject::new(Datum::Quote, span),
         )))
     };
     let call = |args: ThinVec<ExprKind>| ExprKind::List(super::ast::List::new(args));
@@ -99,8 +99,8 @@ impl LiftUnsyntax {
         };
 
         let splicing = match crate::parser::kernel::form_name(l) {
-            Some("#%unsyntax") if l.args.len() == 2 => false,
-            Some("#%unsyntax-splicing") if l.args.len() == 2 => true,
+            Some("unsyntax") if l.args.len() == 2 => false,
+            Some("unsyntax-splicing") if l.args.len() == 2 => true,
             Some("quasisyntax") => {
                 self.depth += 1;
                 self.visit_elements(&mut l.args);
@@ -127,7 +127,7 @@ impl LiftUnsyntax {
         Hole::Lifted { splicing }
     }
 
-    // `(a . #,e)` reads as `(a #%unsyntax e)`, and the tail is the hole
+    // `(a . #,e)` reads as `(a unsyntax e)`, and the tail is the hole
     fn unsyntax_tail(&mut self, l: &mut super::ast::List) {
         if self.depth > 0 || l.improper || l.args.len() < 3 {
             return;
@@ -136,8 +136,7 @@ impl LiftUnsyntax {
         let unsyntax = l.args[l.args.len() - 2]
             .atom_syntax_object()
             .is_some_and(|x| match &x.ty {
-                TokenType::UnquoteSyntax => true,
-                TokenType::Identifier(name) => name.resolve() == "#%unsyntax",
+                Datum::Identifier(name) => name.resolve() == "unsyntax",
                 _ => false,
             });
 
@@ -251,7 +250,7 @@ pub fn expand_template_pair(
     } else {
         Ok(ExprKind::Begin(Box::new(steel_parser::ast::Begin::new(
             exprs,
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         ))))
     }
 }
@@ -292,13 +291,13 @@ fn check_ellipses(expr: &ExprKind) -> bool {
         expr,
         ExprKind::Atom(Atom {
             syn: SyntaxObject {
-                ty: TokenType::Ellipses,
+                ty: Datum::Ellipses,
                 ..
             },
         })
     ) || matches!(expr, ExprKind::Atom(Atom {
             syn: SyntaxObject {
-                ty: TokenType::Identifier(t),
+                ty: Datum::Identifier(t),
                 ..
             }
         }) if *t == *ELLIPSES_SYMBOL)
@@ -419,7 +418,7 @@ impl<'a> ReplaceExpressions<'a> {
     //     // Overwrite the span on any atoms
     //     // expr.syn.set_span(self.span);
 
-    //     if let TokenType::Identifier(s) = &expr.syn.ty {
+    //     if let Datum::Identifier(s) = &expr.syn.ty {
     //         if let Some(body) = self.bindings.get(s) {
     //             return body.clone();
     //         }
@@ -510,7 +509,7 @@ impl<'a> ReplaceExpressions<'a> {
                 ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(var),
+                            ty: Datum::Identifier(var),
                             introduced_via_macro,
                             ..
                         },
@@ -660,7 +659,7 @@ impl<'a> ReplaceExpressions<'a> {
             Some(ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(check),
+                        ty: Datum::Identifier(check),
                         ..
                     },
             })) if *check == *SYNTAX_CONST_IF => {
@@ -678,11 +677,11 @@ impl<'a> ReplaceExpressions<'a> {
                 {
                     // TODO -> what happens if reserved tokens are in here
                     match ty {
-                        TokenType::BooleanLiteral(_)
-                        | TokenType::CharacterLiteral(_)
-                        | TokenType::Number(_)
-                        | TokenType::StringLiteral(_) => return Ok(Some(then_expr.clone())),
-                        TokenType::Identifier(s) => {
+                        Datum::BooleanLiteral(_)
+                        | Datum::CharacterLiteral(_)
+                        | Datum::Number(_)
+                        | Datum::StringLiteral(_) => return Ok(Some(then_expr.clone())),
+                        Datum::Identifier(s) => {
                             if let Some(ExprKind::Atom(Atom {
                                 syn: SyntaxObject { ty, .. },
                             })) = self.bindings.get(s)
@@ -691,10 +690,10 @@ impl<'a> ReplaceExpressions<'a> {
 
                                 if matches!(
                                     ty,
-                                    TokenType::BooleanLiteral(_)
-                                        | TokenType::Number(_)
-                                        | TokenType::CharacterLiteral(_)
-                                        | TokenType::StringLiteral(_)
+                                    Datum::BooleanLiteral(_)
+                                        | Datum::Number(_)
+                                        | Datum::CharacterLiteral(_)
+                                        | Datum::StringLiteral(_)
                                 ) {
                                     return Ok(Some(then_expr.clone()));
                                 }
@@ -721,8 +720,8 @@ impl<'a> ReplaceExpressions<'a> {
             .and_then(ExprKind::atom_syntax_object)
             .map(|x| &x.ty)
         {
-            Some(TokenType::Lambda) => "lambda",
-            Some(TokenType::Let) => "let",
+            Some(Datum::Lambda) => "lambda",
+            Some(Datum::Let) => "let",
             _ => crate::parser::kernel::form_name(l)?,
         };
         // A syntax template is data, apart from its holes
@@ -733,7 +732,7 @@ impl<'a> ReplaceExpressions<'a> {
                 self.templates -= 1;
                 return Some(result);
             }
-            "#%unsyntax" | "#%unsyntax-splicing" if self.templates > 0 => {
+            "unsyntax" | "unsyntax-splicing" if self.templates > 0 => {
                 self.templates -= 1;
                 let result = self.visit_elements(&mut l.args);
                 self.templates += 1;
@@ -816,7 +815,7 @@ impl<'a> ReplaceExpressions<'a> {
             Some(ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(check),
+                        ty: Datum::Identifier(check),
                         ..
                     },
             })) if *check == *DATUM_SYNTAX
@@ -868,7 +867,7 @@ impl<'a> ReplaceExpressions<'a> {
                         }
                     }
 
-                    let syn = SyntaxObject::default(TokenType::Identifier(buffer.into()));
+                    let syn = SyntaxObject::default(Datum::Identifier(buffer.into()));
 
                     Ok(Some(ExprKind::Atom(Atom::new(syn))))
                 } else {
@@ -890,7 +889,7 @@ impl<'a> ReplaceExpressions<'a> {
             Some(ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(check),
+                        ty: Datum::Identifier(check),
                         ..
                     },
             })) if *check == *SYNTAX_SPAN => {
@@ -911,7 +910,7 @@ impl<'a> ReplaceExpressions<'a> {
 
                 Ok(Some(ExprKind::Quote(Box::new(super::ast::Quote::new(
                     ExprKind::List(super::ast::List::new(thin_vec![start, end, source_id])),
-                    SyntaxObject::default(TokenType::Quote),
+                    SyntaxObject::default(Datum::Quote),
                 )))))
 
                 // Ok(Some(ExprKind::List(List::new(vec![
@@ -941,7 +940,7 @@ impl<'a> VisitorMutRef for ReplaceExpressions<'a> {
                 ExprKind::Macro(m) => self.visit_macro(m),
                 ExprKind::Atom(a) => {
                     let input = crate::parser::kernel::is_macro_input(&a.syn);
-                    if let TokenType::Identifier(s) = &mut a.syn.ty {
+                    if let Datum::Identifier(s) = &mut a.syn.ty {
                         // A variable of the transformer code, not the pattern variable
                         if self.shadowed.contains(s) {
                             *s = s.resolve().trim_start_matches("##").into();
@@ -1302,18 +1301,18 @@ mod replace_expressions_tests {
     }
 
     fn atom_identifier(s: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             s.into(),
         ))))
     }
 
     fn ellipses() -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Ellipses)))
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Ellipses)))
     }
 
     // TODO -> move this to ExprKind
     // fn atom_int(n: isize) -> ExprKind {
-    //     ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::IntegerLiteral(
+    //     ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::IntegerLiteral(
     //         n,
     //     ))))
     // }
@@ -1334,10 +1333,10 @@ mod replace_expressions_tests {
     //             atom_identifier("bananas"),
     //             atom_identifier("number"),
     //             atom_identifier("z"),
-    //             SyntaxObject::default(TokenType::Transduce),
+    //             SyntaxObject::default(Datum::Transduce),
     //         ))),
     //         atom_identifier("else-condition"),
-    //         SyntaxObject::default(TokenType::If),
+    //         SyntaxObject::default(Datum::If),
     //     )));
 
     //     let post_condition = ExprKind::If(Box::new(If::new(
@@ -1347,10 +1346,10 @@ mod replace_expressions_tests {
     //             atom_identifier("y"),
     //             atom_int(1),
     //             atom_identifier("z"),
-    //             SyntaxObject::default(TokenType::Transduce),
+    //             SyntaxObject::default(Datum::Transduce),
     //         ))),
     //         atom_identifier("else-condition"),
-    //         SyntaxObject::default(TokenType::If),
+    //         SyntaxObject::default(Datum::If),
     //     )));
 
     //     let output = ReplaceExpressions::new(&bindings).visit(expr).unwrap();
@@ -1429,14 +1428,14 @@ mod replace_expressions_tests {
         let mut expr: ExprKind = LambdaFunction::new(
             thin_vec![atom_identifier("many"), ellipses()],
             atom_identifier("apple"),
-            SyntaxObject::default(TokenType::Lambda),
+            SyntaxObject::default(Datum::Lambda),
         )
         .into();
 
         let post_condition = LambdaFunction::new(
             thin_vec![atom_identifier("first-arg"), atom_identifier("second-arg")],
             atom_identifier("x"),
-            SyntaxObject::default(TokenType::Lambda),
+            SyntaxObject::default(Datum::Lambda),
         )
         .into();
 

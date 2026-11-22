@@ -87,7 +87,7 @@ use steel_gen::OpCode;
 use steel_parser::{
     ast::List,
     parser::{SourceId, SyntaxObject},
-    tokens::{IntLiteral, TokenType},
+    tokens::{IntLiteral, Datum},
 };
 
 #[cfg(all(feature = "sync", feature = "biased", not(feature = "triomphe")))]
@@ -2663,12 +2663,12 @@ impl Engine {
     fn load_raw_program(&mut self, mut program: RawProgramWithSymbols) {
         fn eval_atom(t: &SyntaxObject) -> Result<SteelVal> {
             match &t.ty {
-                TokenType::BooleanLiteral(b) => Ok((*b).into()),
-                TokenType::Number(n) => n.resolve().into_steelval(),
-                TokenType::StringLiteral(s) => Ok(SteelVal::StringV(s.clone().into())),
-                TokenType::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
+                Datum::BooleanLiteral(b) => Ok((*b).into()),
+                Datum::Number(n) => n.resolve().into_steelval(),
+                Datum::StringLiteral(s) => Ok(SteelVal::StringV(s.clone().into())),
+                Datum::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
                 // TODO: Keywords shouldn't be misused as an expression - only in function calls are keywords allowed
-                TokenType::Keyword(k) => Ok(SteelVal::SymbolV((*k).into())),
+                Datum::Keyword(k) => Ok(SteelVal::SymbolV((*k).into())),
                 what => {
                     // println!("getting here in the eval_atom - code_gen");
                     stop!(UnexpectedToken => what; t.span)

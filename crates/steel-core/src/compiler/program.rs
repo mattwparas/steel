@@ -16,7 +16,7 @@ use crate::{
         ast::ExprKind,
         interner::InternedString,
         parser::{RawSyntaxObject, SyntaxObject},
-        tokens::TokenType,
+        tokens::Datum,
     },
     rvals::IntoSteelVal,
 };
@@ -37,12 +37,12 @@ use super::{compiler::DebruijnIndicesInterner, map::SymbolMap};
 /// Evaluates an atom expression in given environment.
 fn eval_atom(t: &SyntaxObject) -> Result<SteelVal> {
     match &t.ty {
-        TokenType::BooleanLiteral(b) => Ok((*b).into()),
-        TokenType::Number(n) => n.resolve().into_steelval(),
-        TokenType::StringLiteral(s) => Ok(SteelVal::StringV(s.to_string().into())),
-        TokenType::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
+        Datum::BooleanLiteral(b) => Ok((*b).into()),
+        Datum::Number(n) => n.resolve().into_steelval(),
+        Datum::StringLiteral(s) => Ok(SteelVal::StringV(s.to_string().into())),
+        Datum::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
         // TODO: Keywords shouldn't be misused as an expression - only in function calls are keywords allowed
-        TokenType::Keyword(k) => Ok(crate::rvals::keyword_argument(k.resolve())),
+        Datum::Keyword(k) => Ok(crate::rvals::keyword_argument(k.resolve())),
         what => {
             // println!("getting here in the eval_atom - code_generator");
             stop!(UnexpectedToken => what; t.span)
@@ -141,7 +141,7 @@ pub fn specialize_constants(instructions: &mut [Instruction]) -> Result<()> {
                     op_code: OpCode::PUSHCONST,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(_),
+                            ty: Datum::Identifier(_),
                             ..
                         })),
                     ..
@@ -307,7 +307,7 @@ pub fn unbox_function_call(instructions: &mut [Instruction]) {
 
                 let call_kind = unbox_call.unwrap().op_code;
 
-                if let TokenType::Identifier(ident) = ident.ty {
+                if let Datum::Identifier(ident) = ident.ty {
                     match ident {
                         _ if ident == *UNBOX || ident == *PRIM_UNBOX && arity == 1 => {
                             if let Some(x) = instructions.get_mut(i) {
@@ -365,7 +365,7 @@ pub fn convert_call_globals(instructions: &mut [Instruction]) {
                 #[cfg(feature = "jit2")]
                 let mut builtin = false;
 
-                if let TokenType::Identifier(ident) = ident.ty {
+                if let Datum::Identifier(ident) = ident.ty {
                     #[cfg(feature = "jit2")]
                     {
                         builtin = ident.resolve().starts_with("#%prim.");
@@ -524,7 +524,7 @@ pub fn convert_call_globals(instructions: &mut [Instruction]) {
                 let index = *index;
                 let tail_op = *tail_op;
 
-                if let TokenType::Identifier(ident) = ident.ty {
+                if let Datum::Identifier(ident) = ident.ty {
                     match ident {
                         _ if ident == *PRIM_CONS_SYMBOL => {
                             if let Some(x) = instructions.get_mut(i) {
@@ -680,16 +680,12 @@ define_symbols! {
     SYNTAX_CONST_IF => "syntax-const-if",
     UNQUOTE => "unquote",
     UNQUOTE_COMMA => "#%unquote-comma",
-    RAW_UNQUOTE => "#%unquote",
     UNQUOTE_SPLICING => "unquote-splicing",
-    RAW_UNQUOTE_SPLICING => "#%unquote-splicing",
     QUASIQUOTE => "quasiquote",
     RAW_QUOTE => "#%quote",
     QUASISYNTAX => "quasisyntax",
     UNSYNTAX => "unsyntax",
-    RAW_UNSYNTAX => "#%unsyntax",
     UNSYNTAX_SPLICING => "unsyntax-splicing",
-    RAW_UNSYNTAX_SPLICING => "#%unsyntax-splicing",
     SYNTAX_QUOTE => "syntax",
     CONS_SYMBOL => "cons",
     PRIM_CONS_SYMBOL => "#%prim.cons",
@@ -761,7 +757,7 @@ pub fn inline_num_operations(instructions: &mut [Instruction]) {
                 op_code: op @ OpCode::FUNC | op @ OpCode::TAILCALL,
                 contents:
                     Some(Expr::Atom(RawSyntaxObject {
-                        ty: TokenType::Identifier(ident),
+                        ty: Datum::Identifier(ident),
                         ..
                     })),
                 payload_size,

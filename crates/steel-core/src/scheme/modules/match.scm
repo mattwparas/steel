@@ -22,8 +22,8 @@
   (define (quoted? x)
     (and (list? x) (not (null? x)) (equal? (car x) 'quote)))
 
-  (define unquote-names '(unquote #%unquote))
-  (define unquote-splicing-names '(unquote-splicing #%unquote-splicing))
+  (define unquote-names '(unquote))
+  (define unquote-splicing-names '(unquote-splicing))
 
   (define pattern-heads '(list list-rest list* cons vector box and or not))
 

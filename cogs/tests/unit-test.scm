@@ -48,7 +48,7 @@
   (displayln-color "FAILED" #:fg 'red))
 
 (define-syntax check-equal?
-  (syntax-rules ()
+  (syntax-rules (quote)
     [(check-equal? 'skip rest ...) (mark-skipped)]
     [(check-equal? name input expected)
      (with-handler (lambda (err)

@@ -45,7 +45,7 @@ use crate::{
         parser::{RawSyntaxObject, SyntaxObject, SyntaxObjectId},
         span::Span,
         span_visitor::get_span,
-        tokens::TokenType,
+        tokens::Datum,
     },
     steel_vm::primitives::{builtin_to_reserved, MODULE_IDENTIFIERS},
     stop, throw, SteelErr, SteelVal,
@@ -3451,7 +3451,7 @@ fn small_int(expr: &ExprKind) -> Option<usize> {
         return None;
     };
     match &a.syn.ty {
-        TokenType::Number(n) => match n.resolve() {
+        Datum::Number(n) => match n.resolve() {
             NumberLiteral::Real(RealLiteral::Int(IntLiteral::Small(i))) => usize::try_from(i).ok(),
             _ => None,
         },
@@ -4131,7 +4131,7 @@ impl<'a> VisitorMutRefUnit for RemoveUnusedDefineImports<'a> {
                 if self.is_unused(d) {
                     *expr = ExprKind::Begin(Box::new(Begin::new(
                         vec![],
-                        RawSyntaxObject::default(TokenType::Begin),
+                        RawSyntaxObject::default(Datum::Begin),
                     )));
                 }
             }
@@ -4172,7 +4172,7 @@ impl<'a> VisitorMutRefUnit for RemoveUnusedDefineImports<'a> {
             if begin.exprs.is_empty() {
                 begin.exprs.push(ExprKind::Quote(Box::new(Quote::new(
                     ExprKind::atom("void"),
-                    RawSyntaxObject::default(TokenType::Quote),
+                    RawSyntaxObject::default(Datum::Quote),
                 ))));
             }
 
@@ -4221,7 +4221,7 @@ impl<'a> VisitorMutRefUnit for RemovedUnusedImports<'a> {
                             Some(ExprKind::List(l)) => l.is_a_builtin_expr(),
                             Some(ExprKind::Quote(_)) => true,
                             Some(ExprKind::Atom(a)) => match &a.syn.ty {
-                                TokenType::Number(n) => match n.resolve() {
+                                Datum::Number(n) => match n.resolve() {
                                     NumberLiteral::Real(r) => match r {
                                         RealLiteral::Int(IntLiteral::Small(_))
                                         | RealLiteral::Float(_) => true,
@@ -4549,7 +4549,7 @@ fn call_keyword(expr: &ExprKind) -> Option<&InternedString> {
         ExprKind::Atom(Atom {
             syn:
                 SyntaxObject {
-                    ty: TokenType::Keyword(s),
+                    ty: Datum::Keyword(s),
                     ..
                 },
         }) => Some(s),
@@ -5688,7 +5688,7 @@ impl<'a> LiftClosuresToGlobalScope<'a> {
                                 let define = ExprKind::Define(Box::new(Define::new(
                                     replacer.ident.clone(),
                                     dummy,
-                                    SyntaxObject::new(TokenType::Define, span),
+                                    SyntaxObject::new(Datum::Define, span),
                                 )));
 
                                 // Check that, if during the course of the action,
@@ -6145,7 +6145,7 @@ impl<'a> VisitorMutRefUnit for LiftClosuresToGlobalScope<'a> {
 }
 
 fn atom(name: String) -> ExprKind {
-    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+    ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
         name.into(),
     ))))
 }
@@ -6210,7 +6210,7 @@ impl<'a> VisitorMutRefUnit for LiftPureFunctionsToGlobalScope<'a> {
                                     ExprKind::Define(Box::new(Define::new(
                                         atom(constructed_name.clone()),
                                         dummy,
-                                        SyntaxObject::default(TokenType::Define),
+                                        SyntaxObject::default(Datum::Define),
                                     )));
 
                                 self.lifted_functions.push(constructed_definition);
@@ -6673,7 +6673,7 @@ impl<'a> VisitorMutRefUnit for LiftLocallyDefinedFunctions<'a> {
             // let mut dummy_define = ExprKind::Define(Box::new(Define::new(
             //     ExprKind::atom(name),
             //     ExprKind::atom(constructed_name),
-            //     SyntaxObject::default(TokenType::Define),
+            //     SyntaxObject::default(Datum::Define),
             // )));
 
             // let mut removed_function = begin.exprs.get_mut(index).unwrap();
@@ -6693,7 +6693,7 @@ struct CollectReferences {
 impl<'a> VisitorMutUnitRef<'a> for CollectReferences {
     fn visit_atom(&mut self, a: &'a Atom) {
         // println!("collect references: {}", a);
-        if let TokenType::Identifier(ident) = a.syn.ty {
+        if let Datum::Identifier(ident) = a.syn.ty {
             // TODO: Figure out a better way to do this. Perhaps have 2 different interned
             // string namespaces? That way we don't have to mangle the strings?
             if ident.resolve().starts_with(MANGLER_PREFIX) {
@@ -6735,7 +6735,7 @@ struct CollectIdentifiers {
 
 impl<'a> VisitorMutUnitRef<'a> for CollectIdentifiers {
     fn visit_atom(&mut self, a: &'a Atom) {
-        if let TokenType::Identifier(ident) = a.syn.ty {
+        if let Datum::Identifier(ident) = a.syn.ty {
             self.idents.insert(ident);
         }
     }
@@ -7475,7 +7475,7 @@ impl SetBoxValueFirst {
         let n = SET_BOX_VALUE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let binding = ExprKind::atom(InternedString::from(format!("##%set-box-value{n}")));
 
-        let mut location = SyntaxObject::default(TokenType::Let);
+        let mut location = SyntaxObject::default(Datum::Let);
         location.set_span(l.location);
         let value = core::mem::replace(&mut l.args[index], binding.clone());
         let set = core::mem::replace(expr, ExprKind::empty());
@@ -7842,7 +7842,7 @@ impl HoistCarBeforeCdr {
         let name = InternedString::from(format!("##%car-hoist{n}"));
         let binding = ExprKind::atom(name);
 
-        let mut location = SyntaxObject::default(TokenType::Let);
+        let mut location = SyntaxObject::default(Datum::Let);
         let mut replacer = ReplaceCarOf {
             var: &var,
             replacement: &binding,
@@ -8470,7 +8470,7 @@ struct ReferencedNames {
 
 impl<'a> VisitorMutUnitRef<'a> for ReferencedNames {
     fn visit_atom(&mut self, a: &'a Atom) {
-        if let TokenType::Identifier(ident) = &a.syn.ty {
+        if let Datum::Identifier(ident) = &a.syn.ty {
             self.names.insert(*ident);
         }
     }
@@ -10715,7 +10715,7 @@ impl<'a> SemanticAnalysis<'a> {
                     let set = self.analysis.get(so).is_some_and(|x| x.set_bang);
                     // A rest list passes keywords on, as through apply
                     if !set && !l.rest && !takes_keywords(l) {
-                        if let TokenType::Identifier(name) = so.ty {
+                        if let Datum::Identifier(name) = so.ty {
                             plain.insert(name);
                         }
                     }
@@ -10734,10 +10734,10 @@ impl<'a> SemanticAnalysis<'a> {
                 if self.error.is_none() {
                     let head = l.first().and_then(ExprKind::atom_syntax_object);
                     let global = head.filter(|x| match x.ty {
-                        TokenType::Identifier(name) if name.resolve().starts_with("#%prim.") => {
+                        Datum::Identifier(name) if name.resolve().starts_with("#%prim.") => {
                             !takes_keyword(name.resolve())
                         }
-                        TokenType::Identifier(name) => {
+                        Datum::Identifier(name) => {
                             self.plain.contains(&name)
                                 && self
                                     .analysis

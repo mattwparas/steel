@@ -585,7 +585,7 @@ impl Backend {
                 name: ident,
                 body: ExprKind::empty(),
                 location: steel_parser::parser::SyntaxObject::default(
-                    steel_parser::tokens::TokenType::Define,
+                    steel_parser::tokens::Datum::Define,
                 ),
             }));
 

@@ -1,5 +1,5 @@
 use super::parser::SyntaxObject;
-use super::tokens::TokenType;
+use super::tokens::Datum;
 use super::{ast::*, interner::InternedString};
 use crate::parser::parser::Parser;
 use crate::parser::span::Span;
@@ -59,7 +59,7 @@ fn if_vec_strategy(
             x[0].clone(),
             x[1].clone(),
             x[2].clone(),
-            SyntaxObject::default(TokenType::If),
+            SyntaxObject::default(Datum::If),
         )))
     })
 }
@@ -75,7 +75,7 @@ fn define_vec_strategy(
             ExprKind::Define(Box::new(Define::new(
                 identifier,
                 ExprKind::try_from(ThinVec::from(vector)).unwrap(),
-                SyntaxObject::default(TokenType::Define),
+                SyntaxObject::default(Datum::Define),
             )))
         })
 }
@@ -86,7 +86,7 @@ fn begin_vec_strategy(
     prop::collection::vec(inner, 0..10).prop_map(|x| {
         ExprKind::Begin(Box::new(Begin::new(
             x,
-            SyntaxObject::new(TokenType::Begin, Span::new(0, 0, SourceId::none())),
+            SyntaxObject::new(Datum::Begin, Span::new(0, 0, SourceId::none())),
         )))
     })
 }
@@ -98,7 +98,7 @@ fn naive_list_vec_strategy(
         if x.is_empty() {
             ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(x.into())),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             )))
         } else {
             ExprKind::List(List::new(x.into()))
@@ -134,7 +134,7 @@ prop_compose! {
         then_expr in exprkind_strategy(),
         else_expr in exprkind_strategy()
     ) -> If {
-        If::new(test_expr, then_expr, else_expr, SyntaxObject::default(TokenType::If))
+        If::new(test_expr, then_expr, else_expr, SyntaxObject::default(Datum::If))
     }
 }
 
@@ -143,12 +143,12 @@ prop_compose! {
         name in atom_identifier_strategy().prop_map(ExprKind::Atom),
         body in exprkind_strategy()
     ) -> Define {
-        Define::new(name, body, SyntaxObject::default(TokenType::Define))
+        Define::new(name, body, SyntaxObject::default(Datum::Define))
     }
 }
 
-fn tokentype_strategy() -> impl Strategy<Value = TokenType<InternedString>> {
-    use TokenType::*;
+fn tokentype_strategy() -> impl Strategy<Value = Datum<InternedString>> {
+    use Datum::*;
     prop_oneof![
         any::<char>().prop_map(CharacterLiteral),
         string_strategy().prop_map(|x| StringLiteral(x.into())),
@@ -177,7 +177,7 @@ prop_compose! {
 
 prop_compose! {
     fn atom_identifier_strategy()(
-        identifier in ident_strategy().prop_map(TokenType::Identifier)
+        identifier in ident_strategy().prop_map(Datum::Identifier)
     ) -> Atom {
         Atom::new(SyntaxObject::default(identifier))
     }

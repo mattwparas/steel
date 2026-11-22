@@ -101,7 +101,7 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
 
     fn visit_define(&mut self, mut define: Box<super::ast::Define>) -> Self::Output {
         // HACK: For some reason, these tokens are incorrect coming in to here
-        define.location.ty = steel_parser::tokens::TokenType::Define;
+        define.location.ty = steel_parser::tokens::Datum::Define;
 
         let expr = [
             // TODO: This needs to get converted into a syntax object,
@@ -118,7 +118,7 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
         mut lambda_function: Box<super::ast::LambdaFunction>,
     ) -> Self::Output {
         // HACK: For some reason, these tokens are incorrect coming in to here
-        lambda_function.location.ty = steel_parser::tokens::TokenType::Lambda;
+        lambda_function.location.ty = steel_parser::tokens::Datum::Lambda;
 
         let args = lambda_function
             .args
@@ -137,7 +137,7 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
 
     fn visit_begin(&mut self, mut begin: Box<super::ast::Begin>) -> Self::Output {
         // HACK: For some reason, these tokens are incorrect coming in to here
-        begin.location.ty = steel_parser::tokens::TokenType::Begin;
+        begin.location.ty = steel_parser::tokens::Datum::Begin;
 
         let mut exprs = vec![SteelVal::try_from(begin.location)?];
         for expr in begin.exprs {
@@ -175,7 +175,7 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
     fn visit_atom(&mut self, a: Atom) -> Self::Output {
         // Outside a quote a keyword is a keyword argument
         match &a.syn.ty {
-            steel_parser::tokens::TokenType::Keyword(k) if !self.inside_quote => {
+            steel_parser::tokens::Datum::Keyword(k) if !self.inside_quote => {
                 Ok(crate::rvals::keyword_argument(k.resolve()))
             }
             _ => SteelVal::try_from(a.syn),
@@ -909,7 +909,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
 
 #[cfg(test)]
 mod tests {
-    use crate::parser::{ast::Quote, parser::SyntaxObject, tokens::TokenType};
+    use crate::parser::{ast::Quote, parser::SyntaxObject, tokens::Datum};
 
     use super::*;
 
@@ -919,18 +919,18 @@ mod tests {
     fn nested_quotes_handled_correctly() {
         let expr = ExprKind::Quote(Box::new(Quote::new(
             ExprKind::List(crate::parser::ast::List::new(thin_vec![
-                ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Define))),
-                ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+                ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Define))),
+                ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                     "applesauce".into(),
                 )))),
                 ExprKind::Quote(Box::new(Quote::new(
-                    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+                    ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                         "bananas".into(),
                     )))),
-                    SyntaxObject::default(TokenType::Quote),
+                    SyntaxObject::default(Datum::Quote),
                 ))),
             ])),
-            SyntaxObject::default(TokenType::Quote),
+            SyntaxObject::default(Datum::Quote),
         )));
 
         let result = TryFromExprKindForSteelVal::try_from_expr_kind(expr);

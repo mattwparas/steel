@@ -5,7 +5,7 @@ use std::{
 };
 use steel::{
     compiler::modules::{BUILT_INS, PRELUDE_MODULES},
-    parser::{ast::ExprKind, interner::InternedString, parser::Parser, tokens::TokenType},
+    parser::{ast::ExprKind, interner::InternedString, parser::Parser, tokens::Datum},
     steel_vm::engine::Engine,
 };
 
@@ -145,7 +145,7 @@ fn docs_for_scheme_module(name: &str, module: &str) -> Vec<(String, Option<Inter
             continue;
         };
 
-        let TokenType::Identifier(ident) = atom.syn.ty else {
+        let Datum::Identifier(ident) = atom.syn.ty else {
             continue;
         };
 
@@ -154,7 +154,7 @@ fn docs_for_scheme_module(name: &str, module: &str) -> Vec<(String, Option<Inter
                 continue;
             };
 
-            let TokenType::StringLiteral(doc) = &doc.syn.ty else {
+            let Datum::StringLiteral(doc) = &doc.syn.ty else {
                 continue;
             };
 
@@ -164,7 +164,7 @@ fn docs_for_scheme_module(name: &str, module: &str) -> Vec<(String, Option<Inter
                         continue;
                     };
 
-                    let TokenType::Identifier(define) = define.syn.ty else {
+                    let Datum::Identifier(define) = define.syn.ty else {
                         continue;
                     };
 
@@ -199,7 +199,7 @@ fn docs_for_scheme_module(name: &str, module: &str) -> Vec<(String, Option<Inter
                     continue;
                 };
 
-                let TokenType::Identifier(ident) = arg.syn.ty else {
+                let Datum::Identifier(ident) = arg.syn.ty else {
                     continue;
                 };
 

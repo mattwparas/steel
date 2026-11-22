@@ -12,7 +12,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 #[cfg(feature = "sync")]
 use once_cell::sync::Lazy;
 use steel_parser::ast::{QUASIQUOTE, QUOTE, RAW_QUOTE};
-use steel_parser::tokens::TokenType;
+use steel_parser::tokens::Datum;
 
 use crate::{
     compiler::{
@@ -186,7 +186,7 @@ impl Phase1Import {
                 ExprKind::ident(table),
                 ExprKind::Quote(Box::new(Quote::new(
                     ExprKind::atom(name),
-                    SyntaxObject::default(TokenType::Quote)
+                    SyntaxObject::default(Datum::Quote)
                 ))),
             ],
         }
@@ -395,30 +395,9 @@ impl Phase1Expander<'_> {
         self.locals.iter().any(|x| x.contains(name))
     }
 
+    // A quasi template is data, apart from its holes
     fn visit_template(&mut self, l: &mut super::ast::List) -> Result<()> {
-        for expr in l.args.iter_mut() {
-            match expr {
-                ExprKind::List(inner)
-                    if form_name(inner).is_some_and(|x| {
-                        UNQUOTE_FORMS.contains(&x) || UNSYNTAX_FORMS.contains(&x)
-                    }) =>
-                {
-                    for expr in inner.args.iter_mut().skip(1) {
-                        self.visit(expr)?;
-                    }
-                }
-                ExprKind::List(inner) => self.visit_template(inner)?,
-                // The holes in quoted data and vectors are code too
-                ExprKind::Quote(q) => self.visit_unsyntax_holes(&mut q.expr)?,
-                ExprKind::Vector(v) => v
-                    .args
-                    .iter_mut()
-                    .try_for_each(|x| self.visit_unsyntax_holes(x))?,
-                _ => {}
-            }
-        }
-
-        Ok(())
+        quasi_holes(l, &mut |x| self.visit(x))
     }
 }
 
@@ -490,27 +469,162 @@ fn keeps_pattern_variables(l: &mut super::ast::List) {
 const QUOTE_FORMS: &[&str] = &["quote", "#%quote", "syntax", "quote-syntax"];
 const QUASI_FORMS: &[&str] = &["quasiquote", "quasisyntax"];
 
-// The forms the reader makes from `,` and `#,`. Spelled out as `unquote` and so on, they are
-// data, the way quasiquote and quasisyntax treat them.
-const UNQUOTE_FORMS: &[&str] = &["#%unquote", "#%unquote-splicing"];
-const UNSYNTAX_FORMS: &[&str] = &["#%unsyntax", "#%unsyntax-splicing"];
+// A quasi form, and the forms that unquote its template
+#[derive(Clone, Copy)]
+pub(crate) enum Quasi {
+    Quote,
+    Syntax,
+}
 
-// The name of a list's head. This includes the forms the reader makes from `'`, `#'` and
-// the like, which aren't identifiers.
+impl Quasi {
+    // The kind of quasi form a list is
+    pub(crate) fn of(l: &super::ast::List) -> Option<Quasi> {
+        match form_name(l)? {
+            "quasiquote" => Some(Quasi::Quote),
+            "quasisyntax" | "#%quasisyntax" => Some(Quasi::Syntax),
+            _ => None,
+        }
+    }
+
+    fn unquotes(self, name: &str) -> bool {
+        match self {
+            Quasi::Quote => matches!(name, "unquote" | "unquote-splicing"),
+            Quasi::Syntax => matches!(name, "unsyntax" | "unsyntax-splicing"),
+        }
+    }
+}
+
+// Calls `hole` on the code in a quasi form's template: what each unquote at the template's own
+// depth holds. A nested quasi form of the same kind adds a level, and other quoting is data.
+pub(crate) fn quasi_holes<E>(
+    form: &mut super::ast::List,
+    hole: &mut impl FnMut(&mut ExprKind) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    let Some(kind) = Quasi::of(form) else {
+        return Ok(());
+    };
+    form.args
+        .iter_mut()
+        .skip(1)
+        .try_for_each(|x| template_holes(x, kind, 1, hole))
+}
+
+// What a list in a quasi template at `depth` is
+enum Step {
+    // An unquote at the template's depth: its expression is code
+    Hole,
+    // Data, its parts at this depth, with an unquoted tail `(a . ,e)` (read as
+    // `(a unquote e)`) when `tail`
+    Data { depth: usize, tail: bool },
+}
+
+fn step(l: &super::ast::List, kind: Quasi, depth: usize) -> Step {
+    let depth = match form_name(l) {
+        Some(name) if kind.unquotes(name) && l.args.len() == 2 => {
+            if depth == 1 {
+                return Step::Hole;
+            }
+            depth - 1
+        }
+        _ if Quasi::of(l).is_some_and(|x| x as u8 == kind as u8) => depth + 1,
+        _ => depth,
+    };
+    let len = l.args.len();
+    let tail = depth == 1
+        && !l.improper
+        && len >= 3
+        && l.args[len - 2]
+            .atom_identifier()
+            .is_some_and(|x| kind.unquotes(x.resolve()));
+    Step::Data { depth, tail }
+}
+
+// Visits a quasi form with a renaming visitor: the template's identifiers are renamed like
+// code, but quoted data in it only has its holes renamed
+pub(crate) fn rename_quasi<V: VisitorMutRefUnit>(visitor: &mut V, form: &mut super::ast::List) {
+    let Some(kind) = Quasi::of(form) else {
+        return form.args.iter_mut().for_each(|x| visitor.visit(x));
+    };
+    visitor.visit(&mut form.args[0]);
+    form.args
+        .iter_mut()
+        .skip(1)
+        .for_each(|x| rename_template(visitor, x, kind, 1));
+}
+
+fn rename_template<V: VisitorMutRefUnit>(
+    visitor: &mut V,
+    expr: &mut ExprKind,
+    kind: Quasi,
+    depth: usize,
+) {
+    match expr {
+        ExprKind::List(l) => match step(l, kind, depth) {
+            Step::Hole => l.args.iter_mut().for_each(|x| visitor.visit(x)),
+            Step::Data { depth, tail } => {
+                let len = l.args.len();
+                let end = if tail { len - 2 } else { len };
+                for x in l.args[..end].iter_mut() {
+                    rename_template(visitor, x, kind, depth);
+                }
+                if tail {
+                    l.args[len - 2..].iter_mut().for_each(|x| visitor.visit(x));
+                }
+            }
+        },
+        ExprKind::Vector(v) => v
+            .args
+            .iter_mut()
+            .for_each(|x| rename_template(visitor, x, kind, depth)),
+        ExprKind::Quote(q) => {
+            let _ = template_holes::<()>(&mut q.expr, kind, depth, &mut |x| {
+                visitor.visit(x);
+                Ok(())
+            });
+        }
+        other => visitor.visit(other),
+    }
+}
+
+// `depth` is how many quasi forms of `kind` the data is in, net of unquotes
+pub(crate) fn template_holes<E>(
+    expr: &mut ExprKind,
+    kind: Quasi,
+    depth: usize,
+    hole: &mut impl FnMut(&mut ExprKind) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    match expr {
+        ExprKind::List(l) => match step(l, kind, depth) {
+            Step::Hole => hole(&mut l.args[1]),
+            Step::Data { depth, tail } => {
+                let len = l.args.len();
+                let end = if tail { len - 2 } else { len };
+                l.args[..end]
+                    .iter_mut()
+                    .try_for_each(|x| template_holes(x, kind, depth, hole))?;
+                if tail {
+                    hole(&mut l.args[len - 1])?;
+                }
+                Ok(())
+            }
+        },
+        ExprKind::Vector(v) => v
+            .args
+            .iter_mut()
+            .try_for_each(|x| template_holes(x, kind, depth, hole)),
+        ExprKind::Quote(q) => template_holes(&mut q.expr, kind, depth, hole),
+        _ => Ok(()),
+    }
+}
+
+// The name of a list's head, including the core form keywords
 pub(crate) fn form_name(l: &super::ast::List) -> Option<&str> {
     let head = l.first().and_then(ExprKind::atom_syntax_object)?;
 
     match &head.ty {
-        TokenType::Identifier(name) => Some(name.resolve()),
-        TokenType::Begin => Some("begin"),
-        TokenType::Quote | TokenType::QuoteTick => Some("quote"),
-        TokenType::QuasiQuote => Some("quasiquote"),
-        TokenType::Unquote => Some("#%unquote"),
-        TokenType::UnquoteSplice => Some("#%unquote-splicing"),
-        TokenType::QuoteSyntax => Some("syntax"),
-        TokenType::QuasiQuoteSyntax => Some("quasisyntax"),
-        TokenType::UnquoteSyntax => Some("#%unsyntax"),
-        TokenType::UnquoteSpliceSyntax => Some("#%unsyntax-splicing"),
+        Datum::Identifier(name) => Some(name.resolve()),
+        Datum::Begin => Some("begin"),
+        Datum::Quote => Some("quote"),
         _ => None,
     }
 }
@@ -532,28 +646,6 @@ impl Phase1Expander<'_> {
         result
     }
 
-    fn visit_unsyntax_holes(&mut self, expr: &mut ExprKind) -> Result<()> {
-        match expr {
-            // Inside a quote, `#,` reads as `unsyntax`
-            ExprKind::List(l)
-                if form_name(l).is_some_and(|x| {
-                    UNSYNTAX_FORMS.contains(&x) || x == "unsyntax" || x == "unsyntax-splicing"
-                }) =>
-            {
-                l.args.iter_mut().skip(1).try_for_each(|x| self.visit(x))
-            }
-            ExprKind::List(l) => l
-                .args
-                .iter_mut()
-                .try_for_each(|x| self.visit_unsyntax_holes(x)),
-            ExprKind::Vector(v) => v
-                .args
-                .iter_mut()
-                .try_for_each(|x| self.visit_unsyntax_holes(x)),
-            ExprKind::Quote(q) => self.visit_unsyntax_holes(&mut q.expr),
-            _ => Ok(()),
-        }
-    }
 }
 
 impl VisitorMutRef for Phase1Expander<'_> {
@@ -675,9 +767,9 @@ impl VisitorMutRef for Phase1Expander<'_> {
         self.visit(&mut r.expr)
     }
 
-    // A quote in a quasisyntax template is data, apart from its `#,` holes
-    fn visit_quote(&mut self, quote: &mut Quote) -> Result<()> {
-        self.visit_unsyntax_holes(&mut quote.expr)
+    // Quoted data, holes in a template are found from the template
+    fn visit_quote(&mut self, _quote: &mut Quote) -> Result<()> {
+        Ok(())
     }
 
     fn visit_macro(&mut self, _m: &mut super::ast::Macro) -> Result<()> {
@@ -685,7 +777,7 @@ impl VisitorMutRef for Phase1Expander<'_> {
     }
 
     fn visit_atom(&mut self, a: &mut Atom) -> Result<()> {
-        if let TokenType::Identifier(name) = &mut a.syn.ty {
+        if let Datum::Identifier(name) = &mut a.syn.ty {
             if !self.is_phase1_local(name) {
                 if let Some(global) = self.renames.get(name) {
                     *name = *global;
@@ -755,11 +847,7 @@ impl VisitorMutRef for Phase1Expander<'_> {
                 Ok(())
             }
             Some("#%syntax-without-patterns") => Ok(()),
-            Some(head) if QUOTE_FORMS.contains(&head) => l
-                .args
-                .iter_mut()
-                .skip(1)
-                .try_for_each(|x| self.visit_unsyntax_holes(x)),
+            Some(head) if QUOTE_FORMS.contains(&head) => Ok(()),
             Some(head) if QUASI_FORMS.contains(&head) => self.visit_template(l),
             // Clause patterns aren't code. The expander leaves `syntax-case` alone, so in an
             // expression it's renamed to the kernel's own macro. The define-syntax takes apart
@@ -907,7 +995,7 @@ impl VisitorMutRef for Phase1Expander<'_> {
                 if l.args.len() == 3 && !self.is_local(&"datum->syntax".into()) =>
             {
                 if let Some(ExprKind::Atom(head)) = l.args.first_mut() {
-                    head.syn.ty = TokenType::Identifier("#%datum->syntax".into());
+                    head.syn.ty = Datum::Identifier("#%datum->syntax".into());
                 }
 
                 for expr in l.args.iter_mut().skip(1) {
@@ -969,7 +1057,7 @@ fn instance_value(name: &str) -> String {
 fn quoted(name: InternedString) -> ExprKind {
     ExprKind::Quote(Box::new(Quote::new(
         ExprKind::atom(name),
-        SyntaxObject::default(TokenType::Quote),
+        SyntaxObject::default(Datum::Quote),
     )))
 }
 
@@ -1111,24 +1199,6 @@ fn remove_unused_imports(body: &mut ThinVec<ExprKind>) {
     *body = exprs.into_iter().collect();
 }
 
-// Visits the code in quoted data, which is the unquote and unsyntax holes of a template
-fn visit_holes<V: VisitorMutRefUnit>(visitor: &mut V, expr: &mut ExprKind) {
-    match expr {
-        ExprKind::List(l) => {
-            let hole = form_name(l)
-                .is_some_and(|x| UNQUOTE_FORMS.contains(&x) || UNSYNTAX_FORMS.contains(&x));
-            if hole {
-                l.args.iter_mut().skip(1).for_each(|x| visitor.visit(x));
-            } else {
-                l.args.iter_mut().for_each(|x| visit_holes(visitor, x));
-            }
-        }
-        ExprKind::Vector(v) => v.args.iter_mut().for_each(|x| visit_holes(visitor, x)),
-        ExprKind::Quote(q) => visit_holes(visitor, &mut q.expr),
-        _ => {}
-    }
-}
-
 // Renames identifiers that match a name exactly
 struct RenameExactly<'a> {
     names: &'a FxHashMap<InternedString, InternedString>,
@@ -1136,16 +1206,18 @@ struct RenameExactly<'a> {
 
 impl VisitorMutRefUnit for RenameExactly<'_> {
     fn visit_atom(&mut self, a: &mut Atom) {
-        if let TokenType::Identifier(name) = &mut a.syn.ty {
+        if let Datum::Identifier(name) = &mut a.syn.ty {
             if let Some(new) = self.names.get(name) {
                 *name = *new;
             }
         }
     }
 
-    fn visit_quote(&mut self, quote: &mut Quote) {
-        visit_holes(self, &mut quote.expr);
+    fn visit_list(&mut self, l: &mut super::ast::List) {
+        rename_quasi(self, l);
     }
+
+    fn visit_quote(&mut self, _quote: &mut Quote) {}
 }
 
 // Renames identifiers in a module instance's code to the instance's names
@@ -1155,7 +1227,7 @@ pub(crate) struct RenameInstance<'a> {
 
 impl VisitorMutRefUnit for RenameInstance<'_> {
     fn visit_atom(&mut self, a: &mut Atom) {
-        if let TokenType::Identifier(name) = &mut a.syn.ty {
+        if let Datum::Identifier(name) = &mut a.syn.ty {
             let resolved = name.resolve();
 
             if let Some((from, to)) = self
@@ -1168,10 +1240,11 @@ impl VisitorMutRefUnit for RenameInstance<'_> {
         }
     }
 
-    // Template holes are the instance's code too
-    fn visit_quote(&mut self, quote: &mut Quote) {
-        visit_holes(self, &mut quote.expr);
+    fn visit_list(&mut self, l: &mut super::ast::List) {
+        rename_quasi(self, l);
     }
+
+    fn visit_quote(&mut self, _quote: &mut Quote) {}
 }
 
 pub(crate) fn pattern_variables(pattern: &ExprKind, variables: &mut Vec<ExprKind>) {
@@ -1229,9 +1302,9 @@ pub(crate) fn rename_template_binders(
                 .and_then(ExprKind::atom_syntax_object)
                 .map(|x| &x.ty)
             {
-                Some(TokenType::Let) => Some("let"),
-                Some(TokenType::Lambda) => Some("lambda"),
-                Some(TokenType::Define) => Some("define"),
+                Some(Datum::Let) => Some("let"),
+                Some(Datum::Lambda) => Some("lambda"),
+                Some(Datum::Define) => Some("define"),
                 _ => form_name(l),
             };
             match head {
@@ -1265,7 +1338,7 @@ pub(crate) fn rename_template_binders(
 
     impl VisitorMutRefUnit for Rename<'_> {
         fn visit_atom(&mut self, a: &mut Atom) {
-            if let TokenType::Identifier(name) = &mut a.syn.ty {
+            if let Datum::Identifier(name) = &mut a.syn.ty {
                 if self.0.contains(name) && a.syn.scopes.contains(self.1) {
                     *name = format!("##{}#{}", name.resolve(), self.1.time()).into();
                 }
@@ -1570,7 +1643,7 @@ struct Binders<'a> {
 impl Binders<'_> {
     fn bind(&mut self, name: &ExprKind) {
         if let Some(syn) = name.atom_syntax_object() {
-            if let TokenType::Identifier(_) = syn.ty {
+            if let Datum::Identifier(_) = syn.ty {
                 if !self.input.wrote(syn) {
                     self.binders.insert(syn.syntax_object_id);
                 }
@@ -1688,13 +1761,13 @@ impl VisitorMutRefUnit for Introduced<'_> {
 
     fn visit_atom(&mut self, a: &mut Atom) {
         // A module path the macro wrote is the macro's, like its identifiers
-        if let TokenType::StringLiteral(_) = a.syn.ty {
+        if let Datum::StringLiteral(_) = a.syn.ty {
             if self.input.hygienic && !self.input.wrote(&a.syn) {
                 a.syn.scopes = a.syn.scopes.union(&self.captures.scopes).add(self.scope);
             }
             return;
         }
-        let TokenType::Identifier(_) = a.syn.ty else {
+        let Datum::Identifier(_) = a.syn.ty else {
             return;
         };
 
@@ -1806,7 +1879,7 @@ impl VisitorMutRefUnit for Introduced<'_> {
             }
 
             fn visit_atom(&mut self, a: &mut Atom) {
-                if let TokenType::Identifier(name) = a.syn.ty {
+                if let Datum::Identifier(name) = a.syn.ty {
                     self.0.insert(name);
                 }
             }
@@ -1819,7 +1892,7 @@ impl VisitorMutRefUnit for Introduced<'_> {
         }
         impl VisitorMutRefUnit for TemplateNames<'_> {
             fn visit_atom(&mut self, a: &mut Atom) {
-                if let TokenType::Identifier(name) = a.syn.ty {
+                if let Datum::Identifier(name) = a.syn.ty {
                     if !self.input.wrote(&a.syn) && !self.variables.contains(&name) {
                         self.mangler.visit_atom(a);
                     }
@@ -1856,7 +1929,7 @@ impl VisitorMutRefUnit for Introduced<'_> {
         let quoted = l
             .first()
             .and_then(ExprKind::atom_syntax_object)
-            .is_some_and(|head| head.ty == TokenType::Quote)
+            .is_some_and(|head| steel_parser::ast::CoreForm::Quote.is(&head.ty))
             || l.first_ident()
                 .is_some_and(|head| [*QUOTE, *RAW_QUOTE, *QUASIQUOTE].contains(head));
 
@@ -2820,7 +2893,7 @@ impl Kernel {
             ExprKind::Set(Box::new(Set::new(
                 var,
                 expr,
-                SyntaxObject::default(TokenType::Set),
+                SyntaxObject::default(Datum::Set),
             )))
         }
 
@@ -2832,10 +2905,10 @@ impl Kernel {
             self.constants.insert(*ident);
 
             let set_ident = ExprKind::Atom(Atom::new(SyntaxObject::default(
-                TokenType::Identifier(ident.clone()),
+                Datum::Identifier(ident.clone()),
             )));
             let memoize_expr = expr_list!(
-                ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+                ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                     memoize.clone()
                 )))),
                 set_ident.clone()
@@ -4132,7 +4205,7 @@ fn without_pattern_variables(template: ExprKind, names: &[InternedString]) -> Ex
             bindings,
             ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::ident(name.resolve()),
-                SyntaxObject::default(TokenType::Quote),
+                SyntaxObject::default(Datum::Quote),
             ))),
         ]);
     }

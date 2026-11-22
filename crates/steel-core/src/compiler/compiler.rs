@@ -47,7 +47,7 @@ use crate::parser::ast::ExprKind;
 use crate::parser::expander::SteelMacro;
 use crate::parser::parser::SyntaxObject;
 use crate::parser::parser::{ParseError, Parser};
-use crate::parser::tokens::TokenType;
+use crate::parser::tokens::Datum;
 
 // use crate::core::instructions::{densify, DenseInstruction};
 
@@ -104,7 +104,7 @@ impl DebruijnIndicesInterner {
                         op_code: OpCode::BIND,
                         contents:
                             Some(Expr::Atom(SyntaxObject {
-                                ty: TokenType::Identifier(s),
+                                ty: Datum::Identifier(s),
                                 // span,
                                 ..
                             })),
@@ -144,7 +144,7 @@ impl DebruijnIndicesInterner {
                         op_code: OpCode::BIND,
                         contents:
                             Some(Expr::Atom(SyntaxObject {
-                                ty: TokenType::Identifier(s),
+                                ty: Datum::Identifier(s),
                                 span,
                                 ..
                             })),
@@ -188,7 +188,7 @@ impl DebruijnIndicesInterner {
                             OpCode::CALLGLOBAL | OpCode::CALLGLOBALNOARITY | OpCode::CALLPRIMITIVE,
                         contents:
                             Some(Expr::Atom(SyntaxObject {
-                                ty: TokenType::Identifier(s),
+                                ty: Datum::Identifier(s),
                                 ..
                             })),
                         ..
@@ -245,7 +245,7 @@ impl DebruijnIndicesInterner {
                     op_code: OpCode::BIND,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             ..
                         })),
                     ..
@@ -261,7 +261,7 @@ impl DebruijnIndicesInterner {
                     op_code: OpCode::PUSH,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         })),
@@ -271,7 +271,7 @@ impl DebruijnIndicesInterner {
                     op_code: OpCode::SET,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         })),
@@ -341,7 +341,7 @@ impl DebruijnIndicesInterner {
                     op_code: OpCode::CALLGLOBAL | OpCode::CALLGLOBALNOARITY | OpCode::CALLPRIMITIVE,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         })),
@@ -351,7 +351,7 @@ impl DebruijnIndicesInterner {
                     op_code: OpCode::CALLGLOBALTAIL | OpCode::CALLGLOBALTAILNOARITY,
                     contents:
                         Some(Expr::Atom(SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         })),

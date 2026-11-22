@@ -1,3 +1,4 @@
+use steel_parser::ast::CoreForm;
 use crate::compiler::process_tables::{
     LOCAL_MACRO_NAMES, PRELUDE_ALIASES, REGISTERED_PROCEDURAL, STRUCT_INFO,
 };
@@ -12,7 +13,7 @@ use quickscope::ScopeSet;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use steel_parser::ast::{
-    self, parse_lambda, Begin, BEGIN, DEFINE_SYNTAX, QUOTE, SYNTAX_CASE, SYNTAX_RULES,
+    self, parse_lambda, Begin, DEFINE_SYNTAX, QUOTE, SYNTAX_CASE, SYNTAX_RULES,
 };
 use steel_parser::parser::{lower_macro_and_require_definitions, SourceId};
 use steel_parser::tokens::NumberLiteral;
@@ -20,11 +21,11 @@ use steel_parser::tokens::NumberLiteral;
 use crate::compiler::modules::{RequiredModuleMacros, PRELUDE_MODULES};
 use crate::compiler::passes::mangle::NameMangler;
 use crate::compiler::passes::VisitorMutRefUnit;
-use crate::compiler::program::{DEFINE, LAMBDA, LAMBDA_FN, LAMBDA_SYMBOL, LET};
+use crate::compiler::program::{DEFINE, LAMBDA, LAMBDA_SYMBOL};
 use crate::parser::ast::ExprKind;
 use crate::parser::parser::{SyntaxObject, SyntaxObjectId};
 use crate::steel_vm::engine::ModuleContainer;
-use crate::{compiler::program::AS_KEYWORD, parser::tokens::TokenType};
+use crate::{compiler::program::AS_KEYWORD, parser::tokens::Datum};
 use crate::{compiler::program::REQUIRE_BUILTIN, rvals::Result};
 
 use steel_parser::expr_list;
@@ -70,7 +71,7 @@ fn take_macro_defs<B: BodyForms>(
 
 fn binder_name(syn: &SyntaxObject) -> Option<InternedString> {
     match &syn.ty {
-        TokenType::Identifier(name) => Some(*name),
+        Datum::Identifier(name) => Some(*name),
         _ => None,
     }
 }
@@ -192,7 +193,7 @@ fn define_generated_macro_forms(
                 expr,
                 ExprKind::Begin(Box::new(Begin::new(
                     Vec::new(),
-                    SyntaxObject::default(TokenType::Begin),
+                    SyntaxObject::default(Datum::Begin),
                 ))),
             );
 
@@ -247,7 +248,7 @@ fn defined_procedural_macros(expr: &ExprKind, names: &mut Vec<InternedString>) {
         // A syntax-rules definition already parsed
         ExprKind::Macro(m) => {
             if let Some(syn) = m.name.atom_syntax_object() {
-                if let TokenType::Identifier(name) = syn.ty {
+                if let Datum::Identifier(name) = syn.ty {
                     names.push(name);
                 }
             }
@@ -259,7 +260,7 @@ fn defined_procedural_macros(expr: &ExprKind, names: &mut Vec<InternedString>) {
             };
 
             if let Some(syn) = name.and_then(ExprKind::atom_syntax_object) {
-                if let TokenType::Identifier(name) = syn.ty {
+                if let Datum::Identifier(name) = syn.ty {
                     names.push(name);
                 }
             }
@@ -327,7 +328,7 @@ pub fn extract_macro_defs(
             // everything other for every macro definition
             let mut taken_expr = ExprKind::Begin(Box::new(Begin::new(
                 Vec::new(),
-                SyntaxObject::default(TokenType::Begin),
+                SyntaxObject::default(Datum::Begin),
             )));
 
             core::mem::swap(expr, &mut taken_expr);
@@ -563,53 +564,22 @@ pub fn expand_with_source_id(
 }
 
 pub(crate) fn is_lambda_head(head: &ExprKind) -> bool {
-    match head {
-        ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::Lambda,
-                    ..
-                },
-        }) => true,
-        ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::Identifier(i),
-                    ..
-                },
-        }) => *i == *LAMBDA || *i == *LAMBDA_SYMBOL || *i == *LAMBDA_FN,
-        _ => false,
-    }
+    head.atom_syntax_object()
+        .is_some_and(|x| steel_parser::ast::CoreForm::Lambda.is(&x.ty))
 }
 
 pub(crate) fn is_let_head(head: &ExprKind) -> bool {
-    match head {
-        ExprKind::Atom(Atom {
-            syn: SyntaxObject {
-                ty: TokenType::Let, ..
-            },
-        }) => true,
-        ExprKind::Atom(Atom {
-            syn:
-                SyntaxObject {
-                    ty: TokenType::Identifier(i),
-                    ..
-                },
-        }) => *i == *LET,
-        _ => false,
-    }
+    head.atom_syntax_object()
+        .is_some_and(|x| steel_parser::ast::CoreForm::Let.is(&x.ty))
 }
 
-// The parser gives `define` its own token, while code built from data has it as an identifier
+// By its head's spelling, as the reader wrote it, or its keyword once the expander resolved it
 pub(crate) fn is_define(l: &List) -> bool {
-    l.first()
-        .and_then(ExprKind::atom_syntax_object)
-        .is_some_and(|head| head.ty == TokenType::Define)
-        || l.first_ident() == Some(&*DEFINE)
+    l.head_form() == Some(steel_parser::ast::CoreForm::Define)
 }
 
 pub(crate) fn is_begin(l: &List) -> bool {
-    l.is_begin() || l.first_ident().is_some_and(|x| *x == *BEGIN)
+    l.is_begin()
 }
 
 // A procedural macro replaces a syntax-rules one of its name for the forms after it
@@ -773,7 +743,7 @@ fn template_macro_names(forms: &[ExprKind], names: &mut TemplateNames, global: b
                     name => name,
                 };
                 if let Some(syn) = name.and_then(ExprKind::atom_syntax_object) {
-                    if let TokenType::Identifier(name) = syn.ty {
+                    if let Datum::Identifier(name) = syn.ty {
                         // Skip names that came from the macro's input, not its template
                         let written = if global {
                             syn.scopes.from_template()
@@ -799,7 +769,7 @@ struct RenameTemplateMacros<'a> {
 
 impl VisitorMutRefUnit for RenameTemplateMacros<'_> {
     fn visit_atom(&mut self, a: &mut Atom) {
-        if let TokenType::Identifier(name) = &mut a.syn.ty {
+        if let Datum::Identifier(name) = &mut a.syn.ty {
             if !self.names.iter().any(|x| x.0 == *name) {
                 return;
             }
@@ -842,14 +812,15 @@ pub(crate) fn rename_template_definitions(forms: &mut [ExprKind]) {
             .and_then(ExprKind::atom_syntax_object)
             .map(|x| &x.ty);
 
+        let form = head.and_then(steel_parser::ast::CoreForm::of);
         match head {
-            Some(TokenType::Begin) => l.args.iter().skip(1).for_each(|x| collect(x, names)),
-            Some(TokenType::Identifier(name))
-                if matches!(name.resolve(), "begin" | "begin-for-syntax") =>
-            {
+            _ if form == Some(steel_parser::ast::CoreForm::Begin) => {
                 l.args.iter().skip(1).for_each(|x| collect(x, names))
             }
-            Some(TokenType::Define) => match l.get(1) {
+            Some(Datum::Identifier(name)) if name.resolve() == "begin-for-syntax" => {
+                l.args.iter().skip(1).for_each(|x| collect(x, names))
+            }
+            _ if form == Some(steel_parser::ast::CoreForm::Define) => match l.get(1) {
                 Some(ExprKind::List(f)) => {
                     if let Some(name) = f.first() {
                         collect_name(name, names)
@@ -864,7 +835,7 @@ pub(crate) fn rename_template_definitions(forms: &mut [ExprKind]) {
 
     fn collect_name(name: &ExprKind, names: &mut TemplateNames) {
         if let Some(syn) = name.atom_syntax_object() {
-            if let TokenType::Identifier(name) = syn.ty {
+            if let Datum::Identifier(name) = syn.ty {
                 // A name the template wrote, not one the use passed in
                 if syn.scopes.from_template()
                     && template_macro_written_name(name.resolve()).is_none()
@@ -1201,6 +1172,7 @@ pub(crate) fn global_binding(
     module: InternedString,
     name: InternedString,
 ) -> Option<(Option<InternedString>, InternedString)> {
+    let top_level = InternedString::from_static("top-level");
     MODULE_BINDINGS.with(|x| {
         let bindings = x.borrow();
         let (mut module, mut name) = (module, name);
@@ -1217,6 +1189,11 @@ pub(crate) fn global_binding(
                 Some((from, original)) => {
                     module = *from;
                     name = *original;
+                }
+                // What a module doesn't define or import is the prelude's, which the top
+                // level defines
+                None if module != top_level && bindings.contains_key(&top_level) => {
+                    module = top_level;
                 }
                 None => return Some((None, name)),
             }
@@ -1267,7 +1244,7 @@ pub(crate) fn template_import_alias(
 
 fn rename_template_import(syn: &mut SyntaxObject, imports: &[TemplateImport]) {
     if let Some(alias) = template_import_alias(syn, imports) {
-        syn.ty = TokenType::Identifier(alias);
+        syn.ty = Datum::Identifier(alias);
     }
 }
 
@@ -1280,18 +1257,6 @@ pub(crate) fn rename_template_imports(forms: &mut [ExprKind], imports: &[Templat
             .map(|x| x.ty.to_string())
     }
 
-    fn unquoted(renamer: &mut Renamer, expr: &mut ExprKind) {
-        let ExprKind::List(l) = expr else {
-            return;
-        };
-        match head(l).as_deref() {
-            Some("unquote" | "unquote-splicing" | "#%unquote" | "#%unquote-splicing") => {
-                l.args.iter_mut().skip(1).for_each(|x| renamer.visit(x))
-            }
-            _ => l.args.iter_mut().for_each(|x| unquoted(renamer, x)),
-        }
-    }
-
     impl VisitorMutRefUnit for Renamer<'_> {
         fn visit_atom(&mut self, a: &mut Atom) {
             rename_template_import(&mut a.syn, self.0);
@@ -1300,7 +1265,12 @@ pub(crate) fn rename_template_imports(forms: &mut [ExprKind], imports: &[Templat
         fn visit_list(&mut self, l: &mut List) {
             match head(l).as_deref() {
                 Some("quote") => {}
-                Some("quasiquote") => l.args.iter_mut().skip(1).for_each(|x| unquoted(self, x)),
+                Some("quasiquote") => {
+                    let _ = super::kernel::quasi_holes::<()>(l, &mut |x| {
+                        self.visit(x);
+                        Ok(())
+                    });
+                }
                 _ => l.args.iter_mut().for_each(|x| self.visit(x)),
             }
         }
@@ -1845,7 +1815,7 @@ fn names_procedural(expr: &ExprKind, in_scope: &ScopeSet<InternedString, FxBuild
         return false;
     };
 
-    let TokenType::Identifier(s) = &syn.ty else {
+    let Datum::Identifier(s) = &syn.ty else {
         return false;
     };
 
@@ -1896,13 +1866,17 @@ impl ThreadExpanderState {
         ForeignMark(FOREIGN_EXPANSIONS.with(|x| x.borrow().order.len()))
     }
 
-    /// This thread's state for `modules`, and the foreign expansions recorded
-    /// since `before`
+    /// This thread's state for `modules` and the top level, where the prelude is
+    /// compiled, and the foreign expansions recorded since `before`
     pub(crate) fn capture(
         modules: impl IntoIterator<Item = InternedString>,
         before: &ForeignMark,
     ) -> Self {
-        let modules: Vec<InternedString> = modules.into_iter().collect();
+        let top_level = InternedString::from_static("top-level");
+        let mut modules: Vec<InternedString> = modules.into_iter().collect();
+        if !modules.contains(&top_level) {
+            modules.push(top_level);
+        }
         ThreadExpanderState {
             module_bindings: MODULE_BINDINGS.with(|x| {
                 let bindings = x.borrow();
@@ -1928,18 +1902,32 @@ impl ThreadExpanderState {
         }
     }
 
-    /// Adds the state to this thread's, where it isn't there already
+    /// Adds the state to this thread's, where it isn't there already. The top level
+    /// is added to what this thread has, since images and programs each add to it.
     pub(crate) fn install(&self) {
+        let top_level = InternedString::from_static("top-level");
         MODULE_BINDINGS.with(|x| {
             let mut bindings = x.borrow_mut();
             for (module, recorded) in &self.module_bindings {
-                bindings.entry(*module).or_insert_with(|| recorded.clone());
+                let entry = bindings.entry(*module).or_insert_with(|| recorded.clone());
+                if *module == top_level {
+                    entry.own.extend(recorded.own.iter().copied());
+                    // A later import of a name replaces an earlier one, as when booting
+                    entry.imports.extend(recorded.imports.iter().map(|(k, v)| (*k, *v)));
+                }
             }
         });
         DEFINED_NAMES.with(|x| {
             let mut names = x.borrow_mut();
             for (module, defined) in &self.defined_names {
-                names.entry(*module).or_insert_with(|| defined.clone());
+                let entry = names.entry(*module).or_insert_with(|| defined.clone());
+                if *module == top_level {
+                    for name in defined {
+                        if !entry.contains(name) {
+                            entry.push(*name);
+                        }
+                    }
+                }
             }
         });
         FOREIGN_EXPANSIONS.with(|x| {
@@ -2006,7 +1994,7 @@ static MACRO_REDEFINITION: &str = "#%macro-redefinition:";
 fn macro_redefinition_marker(index: usize) -> ExprKind {
     ExprKind::Quote(Box::new(Quote::new(
         ExprKind::ident(&format!("{MACRO_REDEFINITION}{index}")),
-        SyntaxObject::default(TokenType::Quote),
+        SyntaxObject::default(Datum::Quote),
     )))
 }
 
@@ -2065,7 +2053,7 @@ impl MacroRedefinitions {
 
         *expr = ExprKind::Begin(Box::new(Begin::new(
             Vec::new(),
-            SyntaxObject::default(TokenType::Begin),
+            SyntaxObject::default(Datum::Begin),
         )));
 
         true
@@ -2153,14 +2141,14 @@ fn kernel_local_macro_marker(
     span: steel_parser::span::Span,
     scopes: steel_parser::scopes::ScopeSetId,
 ) -> ExprKind {
-    let mut name = SyntaxObject::new(TokenType::Identifier(name), span);
+    let mut name = SyntaxObject::new(Datum::Identifier(name), span);
     name.scopes = scopes;
     ExprKind::Quote(Box::new(Quote::new(
         ExprKind::List(List::new(thin_vec![
             ExprKind::ident_with_span(KERNEL_LOCAL_MACRO, span),
             ExprKind::Atom(Atom::new(name)),
         ])),
-        SyntaxObject::new(TokenType::Quote, span),
+        SyntaxObject::new(Datum::Quote, span),
     )))
 }
 
@@ -2188,7 +2176,7 @@ fn kernel_local_macro_entry(
         [head, name] if head.atom_identifier()?.resolve() == KERNEL_LOCAL_MACRO => {
             let syn = name.atom_syntax_object()?;
             match syn.ty {
-                TokenType::Identifier(name) => Some((name, syn.span, syn.scopes.clone())),
+                Datum::Identifier(name) => Some((name, syn.span, syn.scopes.clone())),
                 _ => None,
             }
         }
@@ -2275,7 +2263,7 @@ pub(crate) fn uncurry_define(l: &mut List) {
 
         let mut lambda = thin_vec![
             ExprKind::Atom(Atom::new(SyntaxObject::new(
-                TokenType::Identifier(*LAMBDA),
+                Datum::Identifier(*LAMBDA),
                 span,
             ))),
             ExprKind::List(List::new_maybe_improper(
@@ -3183,6 +3171,40 @@ impl<'a> Expander<'a> {
         largest
     }
 
+    // The core form a list is here, before its head is resolved: what `resolve_core_head` will
+    // make of it
+    fn list_form(&self, l: &List) -> Option<CoreForm> {
+        let Some(ExprKind::Atom(head)) = l.args.first() else {
+            return None;
+        };
+        match head.syn.ty {
+            Datum::Identifier(name) => CoreForm::named(name).filter(|_| {
+                // Its scopes as they will be once it's stamped
+                let mut syn = head.syn.clone();
+                syn.scopes = self.scope_chain.stamped(&head.syn);
+                matches!(self.meaning(&syn), Meaning::Unbound)
+            }),
+            ref other => CoreForm::of(other),
+        }
+    }
+
+    // A head spelled as a core form (`if`, `fn`, ...) is that form unless something here binds
+    // the name. It's given the form's keyword, which says so to everything after.
+    fn resolve_core_head(&self, l: &mut List) {
+        let Some(ExprKind::Atom(head)) = l.args.first_mut() else {
+            return;
+        };
+        let Datum::Identifier(name) = head.syn.ty else {
+            return;
+        };
+        let Some(form) = CoreForm::named(name) else {
+            return;
+        };
+        if matches!(self.meaning(&head.syn), Meaning::Unbound) {
+            head.syn.ty = form.keyword();
+        }
+    }
+
     // Whether a name refers to a macro here, local or global, that a use of it would expand
     fn names_macro(&self, syn: &SyntaxObject) -> bool {
         let Some(s) = syn.ty.identifier() else {
@@ -3250,7 +3272,7 @@ impl<'a> Expander<'a> {
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
-                        ty: TokenType::Identifier(s),
+                        ty: Datum::Identifier(s),
                         ..
                     },
             }) => Some(*s),
@@ -3596,29 +3618,6 @@ impl<'a> Expander<'a> {
         result
     }
 
-    // Visits the `#,` holes of a quasisyntax template, which are code
-    fn visit_unsyntax_holes(&mut self, expr: &mut ExprKind) -> Result<()> {
-        match expr {
-            ExprKind::List(l)
-                if matches!(
-                    super::kernel::form_name(l),
-                    Some("#%unsyntax" | "#%unsyntax-splicing" | "unsyntax" | "unsyntax-splicing")
-                ) =>
-            {
-                l.args.iter_mut().skip(1).try_for_each(|x| self.visit(x))
-            }
-            ExprKind::List(l) => l
-                .args
-                .iter_mut()
-                .try_for_each(|x| self.visit_unsyntax_holes(x)),
-            ExprKind::Vector(v) => v
-                .args
-                .iter_mut()
-                .try_for_each(|x| self.visit_unsyntax_holes(x)),
-            ExprKind::Quote(q) => self.visit_unsyntax_holes(&mut q.expr),
-            _ => Ok(()),
-        }
-    }
 
     // Defines the syntax-rules macros in a body form that a macro produced. A begin's belong to
     // the body, as if it were spliced.
@@ -3665,17 +3664,7 @@ impl<'a> Expander<'a> {
                 }
                 ExprKind::Begin(b) => self.define_body_variables(&b.exprs)?,
                 ExprKind::List(l) if is_begin(l) => self.define_body_variables(&l.args[1..])?,
-                ExprKind::List(l)
-                    if l.args.len() > 1
-                        && matches!(
-                            l.first(),
-                            Some(ExprKind::Atom(Atom {
-                                syn: SyntaxObject {
-                                    ty: TokenType::Define,
-                                    ..
-                                },
-                            }))
-                        ) =>
+                ExprKind::List(l) if l.args.len() > 1 && self.list_form(l) == Some(CoreForm::Define) =>
                 {
                     let target = define_target(&l.args[1]);
                     let binder = match target {
@@ -3722,7 +3711,7 @@ impl<'a> Expander<'a> {
                         head @ ExprKind::Atom(Atom {
                             syn:
                                 SyntaxObject {
-                                    ty: TokenType::Identifier(s),
+                                    ty: Datum::Identifier(s),
                                     ..
                                 },
                         }),
@@ -3731,7 +3720,9 @@ impl<'a> Expander<'a> {
                         return Ok(expanded);
                     };
 
-                    if [*LAMBDA_SYMBOL, *LAMBDA, *QUOTE, *SYNTAX_CASE, *SYNTAX_RULES].contains(s)
+                    // A core form isn't a macro use
+                    if self.list_form(l).is_some()
+                        || [*LAMBDA_SYMBOL, *LAMBDA, *QUOTE, *SYNTAX_CASE, *SYNTAX_RULES].contains(s)
                         || *s == *DEFINE_SYNTAX
                         || is_let_head(head)
                         || defines_local_macro(l)
@@ -3887,6 +3878,7 @@ impl<'a> Expander<'a> {
                     self.scope_chain.stamp(&mut a.syn);
                     rename_template_import(&mut a.syn, self.template_imports);
                 }
+                self.resolve_core_head(l);
 
                 if defines_local_macro(l) {
                     if let Some(kernel) = self.kernel.as_mut() {
@@ -3903,7 +3895,7 @@ impl<'a> Expander<'a> {
                 if let (Some(ExprKind::Atom(head)), Some(ExprKind::Atom(target))) =
                     (l.first(), l.get(1))
                 {
-                    let set = head.syn.ty == TokenType::Set
+                    let set = head.syn.ty == Datum::Set
                         || head.ident().is_some_and(|x| {
                             x.resolve() == "set!" && !self.in_scope_values.contains(x)
                         });
@@ -3922,10 +3914,10 @@ impl<'a> Expander<'a> {
 
                 // `define` as a plain identifier, as in code built from syntax objects, defines too
                 if let Some(ExprKind::Atom(Atom { syn })) = l.args.first_mut() {
-                    if syn.ty == TokenType::Identifier(*DEFINE)
+                    if syn.ty == Datum::Identifier(*DEFINE)
                         && !self.in_scope_values.contains(&DEFINE)
                     {
-                        syn.ty = TokenType::Define;
+                        syn.ty = Datum::Define;
                     }
                 }
 
@@ -3935,11 +3927,7 @@ impl<'a> Expander<'a> {
                     match super::kernel::form_name(l) {
                         Some("syntax" | "quote-syntax" | "#%expand-syntax-case") => return Ok(()),
                         Some("quasisyntax" | "#%quasisyntax") => {
-                            return l
-                                .args
-                                .iter_mut()
-                                .skip(1)
-                                .try_for_each(|x| self.visit_unsyntax_holes(x));
+                            return super::kernel::quasi_holes(l, &mut |x| self.visit(x));
                         }
                         Some("with-syntax")
                             if !self.in_scope_values.contains(&"with-syntax".into()) =>
@@ -3960,36 +3948,10 @@ impl<'a> Expander<'a> {
                 }
 
                 match l.first() {
-                    // TODO: Come back to this?
-                    Some(ExprKind::Atom(
-                        ident @ Atom {
-                            syn:
-                                SyntaxObject {
-                                    ty: TokenType::Identifier(s),
-                                    ..
-                                },
-                        },
-                    )) if *s == *LAMBDA_SYMBOL || *s == *LAMBDA => {
-                        if let ExprKind::LambdaFunction(mut lambda) =
-                            parse_lambda(ident.clone(), l.args.clone())?
-                        {
-                            self.visit_lambda_function(&mut lambda)?;
-
-                            *expr = ExprKind::LambdaFunction(lambda);
-
-                            return Ok(());
-
-                            // return self.visit_lambda_function(&mut lambda);
-
-                            // return self.visit_lambda_function(lambda);
-                        } else {
-                            unreachable!()
-                        }
-                    }
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Quote,
+                                ty: Datum::Quote,
                                 ..
                             },
                     })) => return Ok(()),
@@ -3997,7 +3959,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Identifier(i),
+                                ty: Datum::Identifier(i),
                                 ..
                             },
                     })) if *i == *QUOTE => return Ok(()),
@@ -4005,7 +3967,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Identifier(i),
+                                ty: Datum::Identifier(i),
                                 ..
                             },
                     })) if *i == *SYNTAX_CASE && !self.in_scope_values.contains(i) => {
@@ -4058,7 +4020,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Begin,
+                                ty: Datum::Begin,
                                 ..
                             },
                     })) => {
@@ -4110,7 +4072,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Identifier(i),
+                                ty: Datum::Identifier(i),
                                 ..
                             },
                     })) if *i == *SYNTAX_RULES && !self.in_scope_values.contains(i) => {
@@ -4125,7 +4087,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Identifier(i),
+                                ty: Datum::Identifier(i),
                                 ..
                             },
                     })) if *i == *DEFINE_SYNTAX && !self.in_scope_values.contains(i) => {
@@ -4192,7 +4154,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::DefineSyntax,
+                                ty: Datum::DefineSyntax,
                                 ..
                             },
                     })) if !self.in_scope_values.contains(&DEFINE_SYNTAX) => {
@@ -4228,7 +4190,7 @@ impl<'a> Expander<'a> {
                                 .map(|x| x.span)
                                 .unwrap_or_default();
                             l.args[0] = ExprKind::Atom(Atom::new(SyntaxObject::new(
-                                TokenType::Identifier(*DEFINE_SYNTAX),
+                                Datum::Identifier(*DEFINE_SYNTAX),
                                 span,
                             )));
                             if let Some(map) = self.map.macros_mut().filter(|_| top_level) {
@@ -4266,7 +4228,7 @@ impl<'a> Expander<'a> {
                         ident @ Atom {
                             syn:
                                 SyntaxObject {
-                                    ty: TokenType::Lambda,
+                                    ty: Datum::Lambda,
                                     ..
                                 },
                         },
@@ -4291,7 +4253,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Define,
+                                ty: Datum::Define,
                                 ..
                             },
                     })) if l.args.len() > 1 => {
@@ -4440,7 +4402,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: TokenType::Identifier(s),
+                                ty: Datum::Identifier(s),
                                 span: sp,
                                 unresolved,
                                 ..
@@ -4666,7 +4628,7 @@ impl<'a> Expander<'a> {
                     .first()
                     .and_then(ExprKind::atom_syntax_object)
                     .is_some_and(|x| {
-                        x.ty == TokenType::Require
+                        x.ty == Datum::Require
                             || x.ty.identifier().is_some_and(|x| x.resolve() == "require")
                     });
                 for (i, expr) in l.args.iter_mut().enumerate() {
@@ -5339,7 +5301,7 @@ impl<'a> KernelExpander<'a> {
                     let key = written.and_then(local_key);
                     let written_scopes = written.map(|x| x.scopes.without_use_sites());
                     let defined = written.and_then(|x| match x.ty {
-                        TokenType::Identifier(name) => Some(name),
+                        Datum::Identifier(name) => Some(name),
                         _ => None,
                     });
 
@@ -5370,7 +5332,7 @@ impl<'a> KernelExpander<'a> {
                             other => other,
                         };
                         if let Some(ExprKind::Atom(a)) = written {
-                            a.syn.ty = TokenType::Identifier(internal);
+                            a.syn.ty = Datum::Identifier(internal);
                         }
 
                         // Names its templates write resolve where the definition is written,
@@ -5436,7 +5398,7 @@ impl<'a> KernelExpander<'a> {
                 [ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::StringLiteral(s),
+                            ty: Datum::StringLiteral(s),
                             span,
                             ..
                         },
@@ -5456,7 +5418,7 @@ impl<'a> KernelExpander<'a> {
                 [ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         },
@@ -5471,20 +5433,20 @@ impl<'a> KernelExpander<'a> {
                 [ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::StringLiteral(s),
+                            ty: Datum::StringLiteral(s),
                             span,
                             ..
                         },
                 }), ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(az),
+                            ty: Datum::Identifier(az),
                             ..
                         },
                 }), ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(prefix),
+                            ty: Datum::Identifier(prefix),
                             ..
                         },
                 })] if *az == *AS_KEYWORD => {
@@ -5500,20 +5462,20 @@ impl<'a> KernelExpander<'a> {
                 [ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(s),
+                            ty: Datum::Identifier(s),
                             span,
                             ..
                         },
                 }), ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(az),
+                            ty: Datum::Identifier(az),
                             ..
                         },
                 }), ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: TokenType::Identifier(prefix),
+                            ty: Datum::Identifier(prefix),
                             ..
                         },
                 })] if *az == *AS_KEYWORD => {
@@ -5637,7 +5599,7 @@ impl<'a> KernelExpander<'a> {
 }
 
 fn expr_usize(value: usize) -> ExprKind {
-    ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Number(
+    ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Number(
         NumberLiteral::Real(steel_parser::tokens::RealLiteral::Int(
             steel_parser::tokens::IntLiteral::Small(value as _),
         ))
@@ -5865,7 +5827,7 @@ fn expand_keyword_and_default_arguments(
             x,
             ExprKind::Atom(Atom {
                 syn: SyntaxObject {
-                    ty: TokenType::Keyword(_),
+                    ty: Datum::Keyword(_),
                     ..
                 }
             })
@@ -5881,7 +5843,7 @@ fn expand_keyword_and_default_arguments(
                 x,
                 ExprKind::Atom(Atom {
                     syn: SyntaxObject {
-                        ty: TokenType::Keyword(_),
+                        ty: Datum::Keyword(_),
                         ..
                     }
                 }) | ExprKind::List(_)
@@ -5913,7 +5875,7 @@ fn expand_keyword_and_default_arguments(
             next,
             ExprKind::Atom(Atom {
                 syn: SyntaxObject {
-                    ty: TokenType::Keyword(_),
+                    ty: Datum::Keyword(_),
                     ..
                 }
             })
@@ -6052,7 +6014,7 @@ fn expand_keyword_and_default_arguments(
                             expr_usize(index),
                         ],
                         default_value.clone(),
-                        SyntaxObject::default(TokenType::If),
+                        SyntaxObject::default(Datum::If),
                     )))
                 };
 
@@ -6126,7 +6088,7 @@ fn expand_keyword_and_default_arguments(
                         ExprKind::bool_lit(false),
                     ],
                     expr,
-                    SyntaxObject::default(TokenType::If),
+                    SyntaxObject::default(Datum::If),
                 )))
             };
 
@@ -6164,7 +6126,7 @@ fn expand_keyword_and_default_arguments(
                     ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                         thin_vec![name.clone()],
                         body,
-                        SyntaxObject::default(TokenType::Lambda),
+                        SyntaxObject::default(Datum::Lambda),
                     ))),
                     value.clone(),
                 ]))
@@ -6174,7 +6136,7 @@ fn expand_keyword_and_default_arguments(
             thin_vec![ExprKind::LambdaFunction(Box::new(LambdaFunction::new(
                 bindings.iter().map(|x| x.0.clone()).collect(),
                 lambda_function.body.clone(),
-                SyntaxObject::default(TokenType::Lambda),
+                SyntaxObject::default(Datum::Lambda),
             )))];
 
         inner_application.extend(bindings.iter().map(|x| x.1.clone()));
@@ -6228,7 +6190,7 @@ fn expand_keyword_and_default_arguments(
                     .unwrap_or_else(|| ExprKind::ident("anonymous function")),
             ))
         ],
-        SyntaxObject::default(TokenType::If),
+        SyntaxObject::default(Datum::If),
     )));
 
     // Check keywords before arity, so an unexpected keyword is what gets reported
@@ -6236,13 +6198,13 @@ fn expand_keyword_and_default_arguments(
         keyword_check,
         arity_check_condition,
         ExprKind::bool_lit(false),
-        SyntaxObject::default(TokenType::If),
+        SyntaxObject::default(Datum::If),
     )));
 
     *lambda_function = LambdaFunction::new_with_rest_arg(
         non_keyword_or_default_args.into_iter().collect(),
         arity_check_condition,
-        SyntaxObject::default(TokenType::Lambda),
+        SyntaxObject::default(Datum::Lambda),
     );
 
     Ok(())
@@ -6254,9 +6216,9 @@ fn _define_quoted_ast_node(ast_name: ExprKind, expanded_expr: &ExprKind) -> Expr
         ast_name,
         ExprKind::Quote(Box::new(Quote::new(
             expanded_expr.clone(),
-            SyntaxObject::default(TokenType::Quote),
+            SyntaxObject::default(Datum::Quote),
         ))),
-        SyntaxObject::default(TokenType::Define),
+        SyntaxObject::default(Datum::Define),
     )))
 }
 
@@ -6288,16 +6250,16 @@ mod expansion_tests {
 
     use crate::parser::ast::{Begin, If, List};
     use crate::parser::expander::PatternList;
-    use crate::parser::tokens::TokenType;
+    use crate::parser::tokens::Datum;
 
     fn atom_identifier(s: &str) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Identifier(
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
             s.into(),
         ))))
     }
 
     fn ellipses() -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(TokenType::Ellipses)))
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Ellipses)))
     }
 
     #[test]
@@ -6319,11 +6281,11 @@ mod expansion_tests {
                     atom_identifier("a"),
                     Begin::new(
                         vec![atom_identifier("b"), ellipses()],
-                        SyntaxObject::default(TokenType::Begin),
+                        SyntaxObject::default(Datum::Begin),
                     )
                     .into(),
                     atom_identifier("void"),
-                    SyntaxObject::default(TokenType::If),
+                    SyntaxObject::default(Datum::If),
                 )
                 .into(),
             )],
@@ -6344,11 +6306,11 @@ mod expansion_tests {
             atom_identifier("blagh"),
             Begin::new(
                 vec![atom_identifier("do-thing")],
-                SyntaxObject::default(TokenType::Begin),
+                SyntaxObject::default(Datum::Begin),
             )
             .into(),
             atom_identifier("void"),
-            SyntaxObject::default(TokenType::If),
+            SyntaxObject::default(Datum::If),
         )
         .into();
 
