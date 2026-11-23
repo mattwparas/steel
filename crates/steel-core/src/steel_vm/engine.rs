@@ -917,8 +917,13 @@ impl Engine {
         #[cfg(feature = "profiling")]
         let mut now = crate::time::Instant::now();
 
-        // The stdlib as a module, which the top level imports as any program's does
-        let core_libraries = [crate::compiler::modules::STDLIB_REQUIRE];
+        // The stdlib as a module, which the top level imports as any program's does. The macro
+        // kernel's code (kernel.scm) also uses parameters and ports.
+        let core_libraries = [
+            crate::compiler::modules::STDLIB_REQUIRE,
+            "(require \"#%private/steel/control\")",
+            "(require \"#%private/steel/ports\")",
+        ];
 
         for core in core_libraries.into_iter() {
             match vm.compile_and_run_keeping(core, &mut closures) {

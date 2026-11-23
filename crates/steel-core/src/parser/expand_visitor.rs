@@ -434,12 +434,12 @@ pub fn expand(
         head_only: false,
         head_expanded: false,
         head_covered: false,
-        prelude_only: false,
+        transformer_code: false,
         head_body: true,
         scope_chain: ScopeChain::default(),
         variables: None,
         template_imports: &[],
-        prelude_base: 0,
+        transformer_base: 0,
         answerer: None,
         spec_nesting: 0,
         form: None,
@@ -546,12 +546,12 @@ pub fn expand_with_source_id(
         head_only: false,
         head_expanded: false,
         head_covered: false,
-        prelude_only: false,
+        transformer_code: false,
         head_body: true,
         scope_chain: ScopeChain::default(),
         variables: None,
         template_imports: &[],
-        prelude_base: 0,
+        transformer_base: 0,
         answerer: None,
         spec_nesting: 0,
         form: None,
@@ -2091,21 +2091,6 @@ impl MacroRedefinitions {
     }
 }
 
-// Whether transformer code expands a required module's macros here. The stdlib's are left for
-// the kernel to expand where the transformer runs, since their templates name the prelude's
-// top-level definitions there.
-fn transformer_visible(overlay: &RequiredMacroMap<'_>) -> bool {
-    let name = overlay.map.module_name.as_str();
-    PRELUDE_MODULES.contains(&name) && name != crate::compiler::modules::STDLIB_MODULE
-}
-
-// The same for a macro the top level imported from a prelude module
-fn transformer_visible_macro(m: &SteelMacro) -> bool {
-    m.module().is_some_and(|name| {
-        PRELUDE_MODULES.contains(&name) && name != crate::compiler::modules::STDLIB_MODULE
-    })
-}
-
 // Removes a macro the code shadows
 pub(crate) fn remove_macro(
     map: &mut FxHashMap<InternedString, SteelMacro>,
@@ -2714,10 +2699,11 @@ pub struct Expander<'a> {
     head_covered: bool,
     // The first pass is over a body's forms, not those of a begin in an expression
     head_body: bool,
-    // Expanding transformer code, which only sees the prelude's phase 0 macros plus the ones it
-    // defines itself (`local_macros` from `prelude_base` on)
-    prelude_only: bool,
-    prelude_base: usize,
+    // Expanding transformer code, which is phase 1. Here it only expands the macros it defines
+    // itself (`local_macros` from `transformer_base` on); the kernel expands the ones its
+    // for-syntax requires give it, the language's included.
+    transformer_code: bool,
+    transformer_base: usize,
     // Define procedural macros that an expansion produces at the top level right where they're
     // made, and record their names for the code that checks definitions
     pub(crate) define_top_level_procedural: bool,
@@ -2748,7 +2734,7 @@ pub type ExpanderMany<'a> = Expander<'a>;
 pub(crate) struct ExpanderState {
     scope_chain: ScopeChain,
     local_macros: LocalMacros,
-    prelude_base: usize,
+    transformer_base: usize,
 }
 
 // An expander's macros: a shared read-only map, or its own
@@ -2813,12 +2799,12 @@ impl<'a> Expander<'a> {
             head_only: false,
             head_expanded: false,
             head_covered: false,
-            prelude_only: false,
+            transformer_code: false,
             head_body: true,
             scope_chain: ScopeChain::default(),
             variables: None,
             template_imports: &[],
-            prelude_base: 0,
+            transformer_base: 0,
             answerer: None,
             spec_nesting: 0,
             form: None,
@@ -2851,12 +2837,12 @@ impl<'a> Expander<'a> {
             head_only: false,
             head_expanded: false,
             head_covered: false,
-            prelude_only: false,
+            transformer_code: false,
             head_body: true,
             scope_chain: ScopeChain::default(),
             variables: None,
             template_imports: &[],
-            prelude_base: 0,
+            transformer_base: 0,
             answerer: None,
             spec_nesting: 0,
             form: None,
@@ -2883,7 +2869,7 @@ impl<'a> Expander<'a> {
         ExpanderState {
             scope_chain: self.scope_chain,
             local_macros: self.local_macros,
-            prelude_base: self.prelude_base,
+            transformer_base: self.transformer_base,
         }
     }
 
@@ -2901,7 +2887,7 @@ impl<'a> Expander<'a> {
         if let Some(state) = state {
             self.scope_chain = state.scope_chain;
             self.local_macros = state.local_macros;
-            self.prelude_base = state.prelude_base;
+            self.transformer_base = state.transformer_base;
         }
         self
     }
@@ -2940,7 +2926,7 @@ impl<'a> Expander<'a> {
         body_form: bool,
     ) -> Result<()> {
         // Identifiers in transformer code are phase 1
-        if self.prelude_only {
+        if self.transformer_code {
             return Ok(());
         }
 
@@ -3226,25 +3212,33 @@ impl<'a> Expander<'a> {
             return true;
         }
 
-        // Found the way a use finds it: the required modules' macros, then the code's own
-        let prelude_only = self.prelude_only;
+        // Found the way a use finds it: the required modules' macros, then the code's own.
+        // Transformer code gets module macros from its for-syntax requires, in the kernel.
+        if self.transformer_code {
+            return false;
+        }
         let Some(m) = self
             .overlays
             .iter()
-            .filter(|x| !prelude_only || transformer_visible(x))
             .find_map(|x| x.map.in_scope_macros.get(name))
-            .or_else(|| {
-                self.map
-                    .get(name)
-                    .filter(|m| !prelude_only || transformer_visible_macro(m))
-            })
+            .or_else(|| self.map.get(name))
         else {
             return false;
         };
         let visible = head.unresolved
             || self.source_id.is_none()
             || head.span.source_id() == m.location.source_id();
+        // A head another module's template wrote means that module's binding, such as the
+        // core `let` in the stdlib's `or`
+        let written_elsewhere = head
+            .scopes
+            .modules()
+            .into_iter()
+            .rev()
+            .find_map(|x| x.module_name())
+            .is_some_and(|module| Some(module.as_str()) != m.module());
         visible
+            && !written_elsewhere
             && !m.is_core()
             && form.map_or(true, |form| {
                 form.source_id() != m.location.source_id() || m.location.start < form.start
@@ -3632,13 +3626,13 @@ impl<'a> Expander<'a> {
         self.kernel.as_ref().is_some_and(|x| x.locals.depth() > 1)
     }
 
-    // Expands the prelude's macros in transformer code, since phase 1 has them too. The code's
-    // own macros are phase 0. `definition` is the define-syntax form; for
-    // `(define-syntax (name stx) body ...)` its forms from the third on are the body.
-    fn expand_prelude_macros(&mut self, definition: &mut ThinVec<ExprKind>) -> Result<()> {
+    // Expands the macros transformer code defines itself, which can expand to ones from its
+    // for-syntax requires. The code's own macros are phase 0. `definition` is the define-syntax
+    // form; for `(define-syntax (name stx) body ...)` its forms from the third on are the body.
+    fn expand_transformer_body(&mut self, definition: &mut ThinVec<ExprKind>) -> Result<()> {
         let kernel = self.kernel.take();
-        let prelude_only = core::mem::replace(&mut self.prelude_only, true);
-        let base = core::mem::replace(&mut self.prelude_base, self.local_macros.macros.len());
+        let transformer_code = core::mem::replace(&mut self.transformer_code, true);
+        let base = core::mem::replace(&mut self.transformer_base, self.local_macros.macros.len());
         // Transformer code has its own phase 1 top level
         let top_level = core::mem::take(&mut self.scope_chain.top_level);
         let template_top_level = core::mem::take(&mut self.scope_chain.template_top_level);
@@ -3663,8 +3657,8 @@ impl<'a> Expander<'a> {
 
         self.scope_chain.top_level = top_level;
         self.scope_chain.template_top_level = template_top_level;
-        self.prelude_base = base;
-        self.prelude_only = prelude_only;
+        self.transformer_base = base;
+        self.transformer_code = transformer_code;
         self.kernel = kernel;
         result
     }
@@ -3759,15 +3753,13 @@ impl<'a> Expander<'a> {
             match form {
                 ExprKind::List(l) if is_begin(l) => return Ok(expanded),
                 ExprKind::List(l) => {
-                    let Some(
-                        head @ ExprKind::Atom(Atom {
-                            syn:
-                                SyntaxObject {
-                                    ty: Datum::Identifier(s),
-                                    ..
-                                },
-                        }),
-                    ) = l.first()
+                    let Some(ExprKind::Atom(Atom {
+                        syn:
+                            SyntaxObject {
+                                ty: Datum::Identifier(s),
+                                ..
+                            },
+                    })) = l.first()
                     else {
                         return Ok(expanded);
                     };
@@ -3777,7 +3769,6 @@ impl<'a> Expander<'a> {
                         || [*LAMBDA_SYMBOL, *LAMBDA, *QUOTE, *SYNTAX_CASE, *SYNTAX_RULES]
                             .contains(s)
                         || *s == *DEFINE_SYNTAX
-                        || is_let_head(head)
                         || defines_local_macro(l)
                     {
                         return Ok(expanded);
@@ -3993,7 +3984,7 @@ impl<'a> Expander<'a> {
                     if set
                         && self.kernel.is_some()
                         && !procedural
-                        && !self.prelude_only
+                        && !self.transformer_code
                         && !target.syn.scopes.introduced()
                         && matches!(self.meaning(&target.syn), Meaning::Unbound)
                         && target
@@ -4009,7 +4000,7 @@ impl<'a> Expander<'a> {
 
                 // In transformer code a template is output, not code to expand (apart from its
                 // holes), and a with-syntax pattern isn't code either
-                if self.prelude_only {
+                if self.transformer_code {
                     match super::kernel::form_name(l) {
                         Some("syntax" | "quote-syntax" | "#%expand-syntax-case") => return Ok(()),
                         Some("quasisyntax" | "#%quasisyntax") => {
@@ -4072,7 +4063,11 @@ impl<'a> Expander<'a> {
                         return Ok(());
                     }
 
-                    Some(head) if is_let_head(head) => {
+                    // Resolved above: a `let` the code's own macro replaces is still an
+                    // identifier
+                    Some(ExprKind::Atom(Atom {
+                        syn: SyntaxObject { ty: Datum::Let, .. },
+                    })) => {
                         let hidden = match self.kernel.as_mut() {
                             Some(kernel) => {
                                 let named =
@@ -4205,7 +4200,7 @@ impl<'a> Expander<'a> {
                             if let Some(map) = self.map.macros_mut().filter(|_| top_level) {
                                 forget_replaced_macro(map, l);
                             }
-                            self.expand_prelude_macros(&mut l.args)?;
+                            self.expand_transformer_body(&mut l.args)?;
                             if let Some(expanded) =
                                 self.kernel_use(l, top_level, body_form, UseKind::Form)?
                             {
@@ -4221,7 +4216,7 @@ impl<'a> Expander<'a> {
                         // transformer defines is its own, and hides none of the code's macros.
                         // A transformer is phase 1 code, which sees the prelude's macros.
                         if procedural_macro_name(l).is_some() {
-                            self.expand_prelude_macros(&mut l.args)?;
+                            self.expand_transformer_body(&mut l.args)?;
                         } else if let Some(arg) = l.args.get_mut(2) {
                             self.in_scope_values.push_layer();
                             let result = self.visit(arg);
@@ -4283,7 +4278,7 @@ impl<'a> Expander<'a> {
                             if let Some(map) = self.map.macros_mut().filter(|_| top_level) {
                                 forget_replaced_macro(map, l);
                             }
-                            self.expand_prelude_macros(&mut l.args)?;
+                            self.expand_transformer_body(&mut l.args)?;
                             if let Some(expanded) =
                                 self.kernel_use(l, top_level, body_form, UseKind::Form)?
                             {
@@ -4297,7 +4292,7 @@ impl<'a> Expander<'a> {
 
                         // What the transformer defines is its own. It's phase 1 code.
                         if procedural_macro_name(l).is_some() {
-                            self.expand_prelude_macros(&mut l.args)?;
+                            self.expand_transformer_body(&mut l.args)?;
                         } else if let Some(arg) = l.args.get_mut(2) {
                             self.in_scope_values.push_layer();
                             let result = self.visit(arg);
@@ -4495,7 +4490,7 @@ impl<'a> Expander<'a> {
                     })) => {
                         let mut found_index = None;
 
-                        let prelude_only = self.prelude_only;
+                        let transformer_code = self.transformer_code;
 
                         // Resolve the head by its scopes
                         let meaning = l
@@ -4546,7 +4541,7 @@ impl<'a> Expander<'a> {
                             LITERAL_SCOPES.with(|x| *x.borrow_mut() = literals);
                             drop(binders);
                             let (mut expanded, introduction) = expanded?;
-                            if self.prelude_only {
+                            if self.transformer_code {
                                 crate::parser::kernel::rename_template_binders(
                                     &mut expanded,
                                     introduction,
@@ -4574,11 +4569,13 @@ impl<'a> Expander<'a> {
 
                             return Ok(());
                         } else if let Some(m) = self
-                            // Look in the required modules' macros, then the code's own
+                            // Look in the required modules' macros, then the code's own.
+                            // Transformer code gets those from its for-syntax requires, which
+                            // the kernel expands.
                             .overlays
                             .iter()
                             .enumerate()
-                            .filter(|(_, x)| !prelude_only || transformer_visible(x))
+                            .filter(|_| !transformer_code)
                             .find_map(|(index, x)| {
                                 let found = x.map.in_scope_macros.get(s);
                                 if found.is_some() {
@@ -4587,11 +4584,7 @@ impl<'a> Expander<'a> {
 
                                 found
                             })
-                            .or_else(|| {
-                                self.map
-                                    .get(s)
-                                    .filter(|m| !prelude_only || transformer_visible_macro(m))
-                            })
+                            .or_else(|| self.map.get(s).filter(|_| !transformer_code))
                         {
                             // Interweave the macro expansion, unless a local hides it
                             if !self.exclusions.contains(s) {
@@ -4614,7 +4607,7 @@ impl<'a> Expander<'a> {
                                     )?;
                                     drop(binders);
                                     // Transformer code becomes data, without the scopes
-                                    if self.prelude_only {
+                                    if self.transformer_code {
                                         crate::parser::kernel::rename_template_binders(
                                             &mut expanded,
                                             introduction,

@@ -2250,22 +2250,7 @@ impl Kernel {
 
         register_transformer_functions(&mut engine, &transformers);
 
-        // Load in parameters.
-        // TODO: Merge this with the path in modules.rs
-        if let Err(err) =
-            engine.compile_and_run_raw_program(include_str!("../scheme/modules/parameters.scm"))
-        {
-            engine.raise_error(err);
-            panic!("Kernel failed to load: This shouldn't happen!");
-        }
-
-        if let Err(err) =
-            engine.compile_and_run_raw_program(include_str!("../scheme/modules/ports.scm"))
-        {
-            engine.raise_error(err);
-            panic!("Kernel failed to load: This shouldn't happen!");
-        }
-
+        // The kernel image imports the stdlib, control and ports modules, which kernel.scm uses
         // Run the script for building the core interface for structs
         if let Err(err) = engine.compile_and_run_raw_program(KERNEL) {
             engine.raise_error(err);

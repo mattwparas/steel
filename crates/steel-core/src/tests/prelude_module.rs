@@ -81,6 +81,45 @@ const CASES: &[Case] = &[
         "3",
         Now,
     ),
+    // A macro named `let` replaces the core form, for code but not for the prelude's templates
+    case(
+        r##"(define-syntax let (syntax-rules () [(_ . r) 'toplet]))
+           (define (f) (let ([x 1]) x))
+           (list (let () 3) (f) (or #f 2) (let* ([a 1]) a))"##,
+        "(toplet toplet 2 1)",
+        Now,
+    ),
+    Case {
+        modules: &[(
+            "named-let",
+            "(provide let) (define-syntax let (syntax-rules () [(_ . r) 'module-let]))",
+        )],
+        program: r##"(require "named-let") (list (let () 3) (or #f 9))"##,
+        expected: "(module-let 9)",
+        works: Now,
+    },
+    case(
+        "(list (let loop ([i 0]) (if (= i 3) i (loop (+ i 1)))) ((lambda (let) (let 1)) list))",
+        "(3 (1))",
+        Now,
+    ),
+    // Keyword arguments, through the prelude's `define` renamed and through one that forwards
+    // to it
+    case(
+        r##"(require (only-in "#%private/steel/stdlib" [define base:define]))
+           (base:define (g a #:x [x 10]) (list a x))
+           (list (g 1) (g 1 #:x 2))"##,
+        "((1 10) (1 2))",
+        Now,
+    ),
+    case(
+        r##"(require (only-in "#%private/steel/stdlib" [define base:define]))
+           (define-syntax define (syntax-rules () [(_ . r) (base:define . r)]))
+           (define (h a #:x [x 10]) (list a x))
+           (list (h 1) (h 1 #:x 2))"##,
+        "((1 10) (1 2))",
+        Now,
+    ),
     // An imported variable can't be set, as in Racket; one defined here or bound locally can
     case("(set! map 1)", "error", Now),
     Case {
