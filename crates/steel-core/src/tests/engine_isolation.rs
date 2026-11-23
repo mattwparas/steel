@@ -109,11 +109,15 @@ fn mutable_state_from_the_prelude_is_per_engine() {
     let mut a = Engine::new();
     let mut b = Engine::new();
 
-    // A box defined at the top level of the stdlib
-    last(&mut a, "(set-box! #%will-executor-running 'changed-in-a)");
+    // A parameter the stdlib defines
+    last(&mut a, "(#%syntax-bindings 'changed-in-a)");
     assert_eq!(
-        last(&mut b, "(unbox #%will-executor-running)"),
-        SteelVal::BoolV(false)
+        last(&mut a, "(#%syntax-bindings)"),
+        SteelVal::SymbolV("changed-in-a".into())
+    );
+    assert_eq!(
+        last(&mut b, "(hash-empty? (#%syntax-bindings))"),
+        SteelVal::BoolV(true)
     );
 
     // A parameter defined by a stdlib module: a's output goes to a string port,

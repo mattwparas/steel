@@ -3790,7 +3790,10 @@ fn syntax_module() -> BuiltInModule {
         .register_fn("#%struct-info", struct_info_of)
         .register_native_fn_definition(crate::parser::spec_requests::SPEC_CHECK_DEFINITION)
         .register_fn("#%transformer-host", crate::parser::spec_requests::host)
-        .register_fn("#%set-transformer-host!", crate::parser::spec_requests::set_host)
+        .register_fn(
+            "#%set-transformer-host!",
+            crate::parser::spec_requests::set_host,
+        )
         .register_fn(
             "#%imports->require-spec",
             crate::compiler::modules::imports_to_require_spec,

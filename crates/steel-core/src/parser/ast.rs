@@ -1,7 +1,5 @@
 use crate::{
-    parser::{
-        parser::SyntaxObject, tokens::Datum::*, tryfrom_visitor::TryFromExprKindForSteelVal,
-    },
+    parser::{parser::SyntaxObject, tokens::Datum::*, tryfrom_visitor::TryFromExprKindForSteelVal},
     rvals::SteelComplex,
 };
 
@@ -119,9 +117,7 @@ impl TryFromSteelValVisitorForExprKind {
             self.qq_depth
         } else if named(&["quasiquote"]) {
             self.qq_depth + 1
-        } else if self.qq_depth > 0
-            && named(&["unquote", "unquote-splicing"])
-        {
+        } else if self.qq_depth > 0 && named(&["unquote", "unquote-splicing"]) {
             self.qq_depth - 1
         } else if self.qq_depth > 0 {
             self.qq_depth
@@ -286,10 +282,13 @@ impl TryFromSteelValVisitorForExprKind {
                     return Ok(ExprKind::List(List::new(items?)));
                 }
 
-                Ok(l.into_iter()
+                // Code stays a list, like written code, so its head means what it's bound to
+                // where it's expanded, not what it's spelled like
+                let items = l
+                    .into_iter()
                     .map(|x| self.visit(x))
-                    .collect::<core::result::Result<ThinVec<_>, _>>()?
-                    .try_into()?)
+                    .collect::<core::result::Result<ThinVec<_>, _>>()?;
+                Ok(ExprKind::List(List::new(items)))
 
                 // If we're not quoted, we need to just return this pushed down to an ast
                 // let items: core::result::Result<Vec<ExprKind>, &'static str> =

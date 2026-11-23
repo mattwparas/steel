@@ -645,7 +645,6 @@ impl Phase1Expander<'_> {
         self.depth -= 1;
         result
     }
-
 }
 
 impl VisitorMutRef for Phase1Expander<'_> {
@@ -1045,6 +1044,12 @@ impl VisitorMutRef for Phase1Expander<'_> {
     }
 }
 
+// The global holding an environment's transformers. Named apart from the program's globals, as a
+// module can be called `hash`.
+fn transformers_global(environment: &str) -> String {
+    format!("#%transformers:{environment}")
+}
+
 // Where an environment's phase 1 bindings are kept in the kernel
 fn phase1_table(environment: &str) -> String {
     format!("#%phase1:{environment}")
@@ -1395,7 +1400,9 @@ fn phase1_definitions(expr: &ExprKind, names: &mut Vec<InternedString>) {
     };
 
     if is_define(l) {
-        let name = l.get(1).and_then(steel_parser::ast::CoreForm::define_target);
+        let name = l
+            .get(1)
+            .and_then(steel_parser::ast::CoreForm::define_target);
         names.extend(name.and_then(ExprKind::atom_identifier));
     } else if form_name(l) == Some("begin") {
         l.args
@@ -1713,6 +1720,8 @@ struct Introduced<'a> {
     defined: FxHashSet<SyntaxObjectId>,
     mangler: Option<&'a mut NameMangler>,
     quoted: usize,
+    // Inside a `#%require-spec`, whose names are another module's, not the macro module's
+    spec: usize,
     // Set for a macro defined in a function, so its other identifiers can refer to the
     // function's locals
     local: bool,
@@ -1793,7 +1802,7 @@ impl VisitorMutRefUnit for Introduced<'_> {
             a.syn.unresolved = !self.local && !self.defined.contains(&a.syn.syntax_object_id);
         }
 
-        if self.quoted == 0 {
+        if self.quoted == 0 && self.spec == 0 {
             if let Some(mangler) = self.mangler.as_deref_mut() {
                 mangler.visit_atom(a);
             }
@@ -1930,8 +1939,12 @@ impl VisitorMutRefUnit for Introduced<'_> {
                 .is_some_and(|head| [*QUOTE, *RAW_QUOTE, *QUASIQUOTE].contains(head));
 
         let unquoted = l.first_ident().is_some_and(is_unquote);
+        let spec = l
+            .first_ident()
+            .is_some_and(|x| x.resolve() == "#%require-spec");
 
         let outer = self.quoted;
+        self.spec += spec as usize;
 
         if quoted {
             self.quoted += 1;
@@ -1961,6 +1974,7 @@ impl VisitorMutRefUnit for Introduced<'_> {
         }
 
         self.quoted = outer;
+        self.spec -= spec as usize;
     }
 }
 
@@ -2464,7 +2478,9 @@ impl Kernel {
         // More code for an environment extends it. The top level's persists across compiles.
         let extending = !self.loaded.insert(environment.clone());
         let update = if environment == "top-level" {
-            self.engine.extract_value("top-level").is_ok()
+            self.engine
+                .extract_value(&transformers_global("top-level"))
+                .is_ok()
         } else {
             extending
         };
@@ -2473,7 +2489,7 @@ impl Kernel {
         }
 
         def_macro_exprs.push(ExprKind::atom(macro_of_choice));
-        def_macro_exprs.push(ExprKind::ident(&environment));
+        def_macro_exprs.push(ExprKind::ident(&transformers_global(&environment)));
 
         let has_provides = !def_macro_expr_indices.is_empty();
 
@@ -2900,9 +2916,9 @@ impl Kernel {
         for ident in result.keys() {
             self.constants.insert(*ident);
 
-            let set_ident = ExprKind::Atom(Atom::new(SyntaxObject::default(
-                Datum::Identifier(ident.clone()),
-            )));
+            let set_ident = ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
+                ident.clone(),
+            ))));
             let memoize_expr = expr_list!(
                 ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
                     memoize.clone()
@@ -2967,7 +2983,11 @@ impl Kernel {
         for (key, name) in done {
             self.instances.remove(&key);
 
-            for global in [instance_value(&name), phase1_table(&name), name] {
+            for global in [
+                instance_value(&name),
+                phase1_table(&name),
+                transformers_global(&name),
+            ] {
                 if self.engine.extract_value(&global).is_ok() {
                     self.engine.register_value(&global, SteelVal::Void);
                 }
@@ -3408,7 +3428,7 @@ impl Kernel {
         code.extend([
             expr_list![
                 ExprKind::ident("#%define"),
-                ExprKind::ident(&name),
+                ExprKind::ident(&transformers_global(&name)),
                 expr_list![
                     ExprKind::ident("hash-ref"),
                     ExprKind::ident(&value),
@@ -3769,7 +3789,12 @@ impl Kernel {
         MACRO_INPUTS.with(|x| x.borrow_mut().push(input));
         // Rooted by the call's arguments from here
         let continuation = continuation.value().clone();
-        let result = self.call_transformer(resume, vec![continuation, answer], &finish.environment, true);
+        let result = self.call_transformer(
+            resume,
+            vec![continuation, answer],
+            &finish.environment,
+            true,
+        );
         self.finish_expansion(result, finish, mangler)
     }
 
@@ -3962,7 +3987,9 @@ impl Kernel {
 
         let instance;
 
-        let environment = if environment == "default" {
+        // The transformer comes from the module's instance for the module being compiled. Its
+        // literals and what it introduces are still the defining module's.
+        let instance_environment = if environment == "default" {
             environment
         } else {
             instance = self.instance_of(environment)?;
@@ -3975,7 +4002,10 @@ impl Kernel {
             self.engine.extract_value(ident.resolve())?
         } else {
             // Check if there is anything to expand in this environment
-            if let Ok(SteelVal::HashMapV(map)) = self.engine.extract_value(environment) {
+            if let Ok(SteelVal::HashMapV(map)) = self
+                .engine
+                .extract_value(&transformers_global(instance_environment))
+            {
                 if let Some(func) = map.get(&SteelVal::SymbolV(ident.resolve().to_string().into()))
                 {
                     in_environment = true;
@@ -4142,6 +4172,7 @@ impl Kernel {
                 defined: FxHashSet::default(),
                 mangler: mangler.filter(|_| in_environment),
                 quoted: 0,
+                spec: 0,
                 local,
                 captures: captures.unwrap_or_default(),
                 scope: introduction,

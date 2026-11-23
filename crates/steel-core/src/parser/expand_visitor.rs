@@ -1,13 +1,10 @@
-use steel_parser::ast::CoreForm;
-use crate::compiler::process_tables::{
-    LOCAL_MACRO_NAMES, PRELUDE_ALIASES, REGISTERED_PROCEDURAL, STRUCT_INFO,
-};
+use crate::compiler::process_tables::{LOCAL_MACRO_NAMES, REGISTERED_PROCEDURAL, STRUCT_INFO};
 use crate::compiler::session::{
     BINDER_TABLES, BODY_USE_SITES, COMPILES, CURRENT_MODULE, FORM_SCOPES, LAST_USE_SITE,
     LITERAL_MODULE, LITERAL_SCOPES, PATHS, PROCEDURAL_HEADS, SUFFIXES, USE_CHAIN,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
+use steel_parser::ast::CoreForm;
 
 use quickscope::ScopeSet;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -597,12 +594,7 @@ pub(crate) fn forget_replaced_macro(map: &mut FxHashMap<InternedString, SteelMac
         return;
     };
 
-    if let Some(previous) = map.remove(&name) {
-        if previous.is_prelude() {
-            PRELUDE_ALIASES.store(true, Ordering::Relaxed);
-            map.entry(prelude_macro_alias(&name)).or_insert(previous);
-        }
-    }
+    map.remove(&name);
 }
 
 fn procedural_name_span(l: &List) -> Option<steel_parser::span::Span> {
@@ -826,7 +818,10 @@ pub(crate) fn rename_template_definitions(forms: &mut [ExprKind]) {
                 l.args.iter().skip(1).for_each(|x| collect(x, names))
             }
             Some(head) if steel_parser::ast::CoreForm::is_define_head(head) => {
-                if let Some(name) = l.get(1).and_then(steel_parser::ast::CoreForm::define_target) {
+                if let Some(name) = l
+                    .get(1)
+                    .and_then(steel_parser::ast::CoreForm::define_target)
+                {
                     collect_name(name, names)
                 }
             }
@@ -1040,6 +1035,31 @@ steel_parser::process_state! {
 }
 
 // Added to what's known, since the top level is compiled a piece at a time
+// Whether a module's name is one it imports rather than defines
+pub(crate) fn is_imported(module: InternedString, name: InternedString) -> bool {
+    MODULE_BINDINGS.with(|x| {
+        x.borrow()
+            .get(&module)
+            .is_some_and(|entry| !entry.own.contains(&name) && entry.imports.contains_key(&name))
+    })
+}
+
+// Names the top level imports refer to the import from then on, rather than to what earlier
+// code defined there (the prelude's top-level copy included). `keep` are the program's own.
+pub(crate) fn imports_replace_definitions(
+    module: InternedString,
+    imports: &FxHashMap<InternedString, (InternedString, InternedString)>,
+    keep: &FxHashSet<InternedString>,
+) {
+    MODULE_BINDINGS.with(|x| {
+        if let Some(entry) = x.borrow_mut().get_mut(&module) {
+            entry
+                .own
+                .retain(|name| keep.contains(name) || !imports.contains_key(name));
+        }
+    })
+}
+
 pub(crate) fn record_module_bindings(module: InternedString, bindings: ModuleBindings) {
     MODULE_BINDINGS.with(|x| {
         let mut modules = x.borrow_mut();
@@ -1914,7 +1934,9 @@ impl ThreadExpanderState {
                 if *module == top_level {
                     entry.own.extend(recorded.own.iter().copied());
                     // A later import of a name replaces an earlier one, as when booting
-                    entry.imports.extend(recorded.imports.iter().map(|(k, v)| (*k, *v)));
+                    entry
+                        .imports
+                        .extend(recorded.imports.iter().map(|(k, v)| (*k, *v)));
                 }
             }
         });
@@ -2069,63 +2091,35 @@ impl MacroRedefinitions {
     }
 }
 
-// The name a prelude macro is kept under when a definition replaces it
-pub(crate) fn prelude_macro_alias(name: &InternedString) -> InternedString {
-    steel_parser::process_state! {
-        #[state(Cache, local)]
-        thread_local! {
-            static ALIASES: core::cell::RefCell<FxHashMap<InternedString, InternedString>> =
-                core::cell::RefCell::new(FxHashMap::default());
-        }
-    }
-    ALIASES.with(|aliases| {
-        *aliases
-            .borrow_mut()
-            .entry(*name)
-            .or_insert_with(|| format!("#%prelude-macro.{}", name.resolve()).into())
+// Whether transformer code expands a required module's macros here. The stdlib's are left for
+// the kernel to expand where the transformer runs, since their templates name the prelude's
+// top-level definitions there.
+fn transformer_visible(overlay: &RequiredMacroMap<'_>) -> bool {
+    let name = overlay.map.module_name.as_str();
+    PRELUDE_MODULES.contains(&name) && name != crate::compiler::modules::STDLIB_MODULE
+}
+
+// The same for a macro the top level imported from a prelude module
+fn transformer_visible_macro(m: &SteelMacro) -> bool {
+    m.module().is_some_and(|name| {
+        PRELUDE_MODULES.contains(&name) && name != crate::compiler::modules::STDLIB_MODULE
     })
 }
 
-// Removes a macro the code shadows, keeping a prelude macro for the prelude's templates
+// Removes a macro the code shadows
 pub(crate) fn remove_macro(
     map: &mut FxHashMap<InternedString, SteelMacro>,
     name: &InternedString,
 ) -> Option<SteelMacro> {
-    let previous = map.remove(name)?;
-
-    if previous.is_prelude() {
-        PRELUDE_ALIASES.store(true, Ordering::Relaxed);
-        map.entry(prelude_macro_alias(name))
-            .or_insert_with(|| previous.clone());
-    }
-
-    Some(previous)
+    map.remove(name)
 }
 
-// Defines a macro, keeping a prelude macro it replaces for the prelude's templates
 pub(crate) fn define_macro(
     map: &mut FxHashMap<InternedString, SteelMacro>,
     name: InternedString,
     m: SteelMacro,
 ) {
-    if let Some(previous) = map.insert(name, m) {
-        if previous.is_prelude() {
-            PRELUDE_ALIASES.store(true, Ordering::Relaxed);
-            map.entry(prelude_macro_alias(&name)).or_insert(previous);
-        }
-    }
-}
-
-/// Whether some prelude macro is kept under an alias (`prelude_macro_alias`),
-/// for a boot image
-pub(crate) fn prelude_aliases() -> bool {
-    PRELUDE_ALIASES.load(Ordering::Relaxed)
-}
-
-pub(crate) fn restore_prelude_aliases(set: bool) {
-    if set {
-        PRELUDE_ALIASES.store(true, Ordering::Relaxed);
-    }
+    map.insert(name, m);
 }
 
 pub(crate) fn is_local_macro_definition(expr: &ExprKind) -> bool {
@@ -3000,13 +2994,8 @@ impl<'a> Expander<'a> {
         let Some(s) = syn.ty.identifier() else {
             return false;
         };
-        // Names written by the prelude's or a required module's macros refer to where those
-        // macros are defined
-        if syn.unresolved
-            || syn.scopes.contains(steel_parser::scopes::Scope::prelude())
-            || is_foreign(&syn.scopes)
-            || self.exclusions.contains(s)
-        {
+        // Names written by a required module's macros refer to where those macros are defined
+        if syn.unresolved || is_foreign(&syn.scopes) || self.exclusions.contains(s) {
             return false;
         }
 
@@ -3211,10 +3200,7 @@ impl<'a> Expander<'a> {
         let Some(name) = head.ty.identifier() else {
             return false;
         };
-        if head.scopes.contains(steel_parser::scopes::Scope::prelude())
-            || is_foreign(&head.scopes)
-            || self.exclusions.contains(name)
-        {
+        if is_foreign(&head.scopes) || self.exclusions.contains(name) {
             return false;
         }
 
@@ -3223,7 +3209,10 @@ impl<'a> Expander<'a> {
             .iter()
             .any(|x| x.map.provided_kernel_macros.contains_key(name))
             || self.kernel.as_ref().is_some_and(|kernel| {
-                kernel.required.iter().any(|x| x.provided.contains_key(name))
+                kernel
+                    .required
+                    .iter()
+                    .any(|x| x.provided.contains_key(name))
                     || kernel
                         .map
                         .as_ref()
@@ -3242,9 +3231,13 @@ impl<'a> Expander<'a> {
         let Some(m) = self
             .overlays
             .iter()
-            .filter(|x| !prelude_only || PRELUDE_MODULES.contains(&x.map.module_name.as_str()))
+            .filter(|x| !prelude_only || transformer_visible(x))
             .find_map(|x| x.map.in_scope_macros.get(name))
-            .or_else(|| (!prelude_only).then(|| self.map.get(name)).flatten())
+            .or_else(|| {
+                self.map
+                    .get(name)
+                    .filter(|m| !prelude_only || transformer_visible_macro(m))
+            })
         else {
             return false;
         };
@@ -3442,7 +3435,10 @@ impl<'a> Expander<'a> {
 
     // Answers what a spec's transformer asked. Specs it asks about are expanded here, with
     // what the spec it's in is expanded with.
-    fn answer(&mut self, request: &crate::parser::spec_requests::SpecRequest) -> Result<crate::rvals::SteelVal> {
+    fn answer(
+        &mut self,
+        request: &crate::parser::spec_requests::SpecRequest,
+    ) -> Result<crate::rvals::SteelVal> {
         use crate::parser::spec_requests::SpecRequest;
         let (SpecRequest::Import(stx)
         | SpecRequest::Export(stx)
@@ -3673,7 +3669,6 @@ impl<'a> Expander<'a> {
         result
     }
 
-
     // Defines the syntax-rules macros in a body form that a macro produced. A begin's belong to
     // the body, as if it were spliced.
     fn define_generated_macros(&mut self, form: &mut ExprKind) -> Result<()> {
@@ -3719,8 +3714,7 @@ impl<'a> Expander<'a> {
                 }
                 ExprKind::Begin(b) => self.define_body_variables(&b.exprs)?,
                 ExprKind::List(l) if is_begin(l) => self.define_body_variables(&l.args[1..])?,
-                ExprKind::List(l) if l.args.len() > 1 && self.defines_here(l) =>
-                {
+                ExprKind::List(l) if l.args.len() > 1 && self.defines_here(l) => {
                     let target = define_target(&l.args[1]);
                     let binder = match target {
                         ExprKind::List(signature) => signature.first(),
@@ -3780,7 +3774,8 @@ impl<'a> Expander<'a> {
 
                     // A core form isn't a macro use
                     if self.list_form(l).is_some()
-                        || [*LAMBDA_SYMBOL, *LAMBDA, *QUOTE, *SYNTAX_CASE, *SYNTAX_RULES].contains(s)
+                        || [*LAMBDA_SYMBOL, *LAMBDA, *QUOTE, *SYNTAX_CASE, *SYNTAX_RULES]
+                            .contains(s)
                         || *s == *DEFINE_SYNTAX
                         || is_let_head(head)
                         || defines_local_macro(l)
@@ -3985,6 +3980,31 @@ impl<'a> Expander<'a> {
                         }
                         stop!(BadSyntax => format!("set!: cannot mutate syntax identifier: {}", ty); span);
                     }
+                    // An imported variable belongs to the module that defines it, as in Racket.
+                    // A procedural macro may take the set! instead, which only an expansion
+                    // with the kernel knows.
+                    let procedural = target.syn.ty.identifier().is_some_and(|name| {
+                        self.kernel.as_ref().is_some_and(|k| k.may_name_macro(name))
+                            || self
+                                .overlays
+                                .iter()
+                                .any(|x| x.map.provided_kernel_macros.contains_key(name))
+                    });
+                    if set
+                        && self.kernel.is_some()
+                        && !procedural
+                        && !self.prelude_only
+                        && !target.syn.scopes.introduced()
+                        && matches!(self.meaning(&target.syn), Meaning::Unbound)
+                        && target
+                            .syn
+                            .ty
+                            .identifier()
+                            .zip(current_module())
+                            .is_some_and(|(name, module)| is_imported(module, *name))
+                    {
+                        stop!(BadSyntax => format!("set!: cannot mutate module-required identifier: {}", target.syn.ty); target.syn.span);
+                    }
                 }
 
                 // In transformer code a template is output, not code to expand (apart from its
@@ -4017,8 +4037,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: Datum::Quote,
-                                ..
+                                ty: Datum::Quote, ..
                             },
                     })) => return Ok(()),
 
@@ -4086,8 +4105,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: Datum::Begin,
-                                ..
+                                ty: Datum::Begin, ..
                             },
                     })) => {
                         // A begin in a body splices into it, one in an expression is its own body
@@ -4201,7 +4219,10 @@ impl<'a> Expander<'a> {
 
                         // The name isn't a macro use, even when it names a macro. What the
                         // transformer defines is its own, and hides none of the code's macros.
-                        if let Some(arg) = l.args.get_mut(2) {
+                        // A transformer is phase 1 code, which sees the prelude's macros.
+                        if procedural_macro_name(l).is_some() {
+                            self.expand_prelude_macros(&mut l.args)?;
+                        } else if let Some(arg) = l.args.get_mut(2) {
                             self.in_scope_values.push_layer();
                             let result = self.visit(arg);
                             self.in_scope_values.pop_layer();
@@ -4274,8 +4295,10 @@ impl<'a> Expander<'a> {
                             }
                         }
 
-                        // What the transformer defines is its own
-                        if let Some(arg) = l.args.get_mut(2) {
+                        // What the transformer defines is its own. It's phase 1 code.
+                        if procedural_macro_name(l).is_some() {
+                            self.expand_prelude_macros(&mut l.args)?;
+                        } else if let Some(arg) = l.args.get_mut(2) {
                             self.in_scope_values.push_layer();
                             let result = self.visit(arg);
                             self.in_scope_values.pop_layer();
@@ -4294,8 +4317,7 @@ impl<'a> Expander<'a> {
                         ident @ Atom {
                             syn:
                                 SyntaxObject {
-                                    ty: Datum::Lambda,
-                                    ..
+                                    ty: Datum::Lambda, ..
                                 },
                         },
                     )) if l.args.len() >= 3 => {
@@ -4319,8 +4341,7 @@ impl<'a> Expander<'a> {
                     Some(ExprKind::Atom(Atom {
                         syn:
                             SyntaxObject {
-                                ty: Datum::Define,
-                                ..
+                                ty: Datum::Define, ..
                             },
                     })) if l.args.len() > 1 => {
                         // Record the defined name. A function's parameters and body get the
@@ -4472,25 +4493,7 @@ impl<'a> Expander<'a> {
                                 ..
                             },
                     })) => {
-                        // A head from a prelude template refers to the prelude's macro, which is
-                        // kept under an alias when a macro of the same name is defined here. The
-                        // same goes for a head a required module's procedural macro wrote.
                         let mut found_index = None;
-                        let prelude_template = l
-                            .first()
-                            .and_then(ExprKind::atom_syntax_object)
-                            .is_some_and(|x| {
-                                x.scopes.contains(steel_parser::scopes::Scope::prelude())
-                                    || is_foreign(&x.scopes)
-                            });
-                        let alias = (prelude_template && PRELUDE_ALIASES.load(Ordering::Relaxed))
-                            .then(|| prelude_macro_alias(s))
-                            .filter(|alias| self.map.contains_key(alias));
-                        // Otherwise use the prelude's own macro, when no alias was kept here
-                        let prelude_macros = (prelude_template && alias.is_none())
-                            .then(crate::steel_vm::engine::default_prelude_macros);
-                        let prelude_macro = prelude_macros.as_ref().and_then(|x| x.get(s));
-                        let s = alias.as_ref().unwrap_or(s);
 
                         let prelude_only = self.prelude_only;
 
@@ -4570,25 +4573,26 @@ impl<'a> Expander<'a> {
                             *expr = expanded;
 
                             return Ok(());
-                        } else if let Some(m) = prelude_macro.or_else(|| {
+                        } else if let Some(m) = self
                             // Look in the required modules' macros, then the code's own
-                            self.overlays
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, x)| {
-                                    !prelude_only
-                                        || PRELUDE_MODULES.contains(&x.map.module_name.as_str())
-                                })
-                                .find_map(|(index, x)| {
-                                    let found = x.map.in_scope_macros.get(s);
-                                    if found.is_some() {
-                                        found_index = Some(index);
-                                    }
+                            .overlays
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, x)| !prelude_only || transformer_visible(x))
+                            .find_map(|(index, x)| {
+                                let found = x.map.in_scope_macros.get(s);
+                                if found.is_some() {
+                                    found_index = Some(index);
+                                }
 
-                                    found
-                                })
-                                .or_else(|| (!prelude_only).then(|| self.map.get(s)).flatten())
-                        }) {
+                                found
+                            })
+                            .or_else(|| {
+                                self.map
+                                    .get(s)
+                                    .filter(|m| !prelude_only || transformer_visible_macro(m))
+                            })
+                        {
                             // Interweave the macro expansion, unless a local hides it
                             if !self.exclusions.contains(s) {
                                 let visible = self.source_id.is_none()
@@ -5032,12 +5036,16 @@ impl KernelUse {
         from: ManglerFrom,
     ) -> Self {
         match expansion {
-            crate::parser::kernel::Expansion::Done(expr) => KernelUse::Expanded { expr, definition },
-            crate::parser::kernel::Expansion::Suspended(suspension) => KernelUse::Waiting(Waiting {
-                suspension,
-                definition,
-                from,
-            }),
+            crate::parser::kernel::Expansion::Done(expr) => {
+                KernelUse::Expanded { expr, definition }
+            }
+            crate::parser::kernel::Expansion::Suspended(suspension) => {
+                KernelUse::Waiting(Waiting {
+                    suspension,
+                    definition,
+                    from,
+                })
+            }
         }
     }
 }

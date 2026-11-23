@@ -319,16 +319,6 @@ pub fn run(clap_args: SteelCliArgs) -> Result<(), Box<dyn Error>> {
                 }),
             ..
         } => {
-            let core_libraries = &[steel::stdlib::PRELUDE];
-
-            for core in core_libraries {
-                let res = vm.compile_and_run_raw_program(*core);
-                if let Err(e) = res {
-                    eprintln!("{e}");
-                    return Ok(());
-                }
-            }
-
             let contents =
                 fs::read_to_string(&path).expect("Something went wrong reading the file");
             let res = vm.compile_and_run_raw_program_with_path(contents.clone(), path.clone());

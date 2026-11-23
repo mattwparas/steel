@@ -313,8 +313,6 @@ struct SavedProcess {
         (Vec<InternedString>, bool),
     )>,
     procedural: Vec<InternedString>,
-    prelude_macros: Vec<(bool, FxHashMap<InternedString, SteelMacro>)>,
-    prelude_aliases: bool,
     // Module prefix paths, in the order of their numbers
     module_prefixes: Vec<String>,
 }
@@ -333,19 +331,12 @@ impl SavedProcess {
             module_prefixes: _,
             struct_info: _,
             registered_procedural: _,
-            prelude_aliases: _,
             // In the image's sources
             source_paths: _,
-            prelude_macros: _,
-            prelude_macros_sandbox: _,
         } = &crate::compiler::process_tables::TABLES;
 
         // Copied before the counters are read: copying syntax gives it new ids
         let (struct_info, procedural) = crate::parser::expand_visitor::recorded_globally();
-        let prelude_macros = [false, true]
-            .into_iter()
-            .filter_map(|sandbox| Some((sandbox, (*prelude_macros_for(sandbox)?).clone())))
-            .collect();
         let parser = steel_parser::process_tables::save();
         crate::compiler::module_cache::note_image_counters(
             parser.scope_counter,
@@ -364,9 +355,6 @@ impl SavedProcess {
             // `struct_info`, `registered_procedural`
             struct_info,
             procedural,
-            // `prelude_macros`, `prelude_macros_sandbox`
-            prelude_macros,
-            prelude_aliases: crate::parser::expand_visitor::prelude_aliases(),
             module_prefixes: crate::compiler::modules::module_prefixes(),
         }
     }
@@ -385,11 +373,8 @@ impl SavedProcess {
             module_prefixes: _,
             struct_info: _,
             registered_procedural: _,
-            prelude_aliases: _,
             // Registered as the image's sources are read
             source_paths: _,
-            prelude_macros: _,
-            prelude_macros_sandbox: _,
         } = &crate::compiler::process_tables::TABLES;
 
         if !steel_parser::process_tables::restore(&self.parser) {
@@ -413,11 +398,6 @@ impl SavedProcess {
         }
         // `struct_info`, `registered_procedural`
         crate::parser::expand_visitor::restore_recorded_globally(self.struct_info, self.procedural);
-        // `prelude_macros`, `prelude_macros_sandbox`
-        for (sandbox, macros) in self.prelude_macros {
-            set_default_prelude_macros(macros, sandbox);
-        }
-        crate::parser::expand_visitor::restore_prelude_aliases(self.prelude_aliases);
         crate::compiler::module_cache::note_image_counters(
             self.parser.scope_counter,
             self.parser.syntax_object_ids as u32,
@@ -1670,10 +1650,6 @@ mod tests {
             for (key, _, value) in crate::compiler::session::describe() {
                 out.push_str(&format!("{key}: {value}\n"));
             }
-            out.push_str(&format!(
-                "PRELUDE_ALIASES: {}\n",
-                crate::parser::expand_visitor::prelude_aliases()
-            ));
             globals(&mut out, "engine globals", &engine);
             compiler(&mut out, "engine", &engine);
 

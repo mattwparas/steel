@@ -18,10 +18,7 @@ use crate::{
         spec_requests,
         tokens::Datum,
     },
-    steel_vm::{
-        engine::{default_prelude_macros, ModuleContainer},
-        transducers::interleave,
-    },
+    steel_vm::{engine::ModuleContainer, transducers::interleave},
 };
 
 use compact_str::CompactString;
@@ -113,23 +110,24 @@ pub(crate) const MANGLER_SEPARATOR: &str = "__%#__";
 
 macro_rules! create_prelude {
     (
+        $stdlib:literal,
         $( $module:literal, )*
-        $( for_syntax $module_for_syntax:literal ),*
     ) => {
-        pub static PRELUDE_MODULES: &[&str] = &[
-            $( $module, )*
-            $( $module_for_syntax, )*
-        ];
+        pub static PRELUDE_MODULES: &[&str] = &[$stdlib, $( $module, )*];
 
+        // The language at phase 1 as well, as Racket's `racket/base` provides itself for
+        // syntax. Transformer code already has the stdlib.
         pub static PRELUDE_WITHOUT_BASE: &str = concat!(
+            "(require \"", $stdlib, "\")\n",
             $( "(require \"", $module, "\")\n", )*
-            $( "(require (for-syntax \"", $module_for_syntax, "\"))\n", )*
+            $( "(require (for-syntax \"", $module, "\"))\n", )*
         );
 
         pub static PRELUDE_STRING: &str = concat!(
             "(require-builtin steel/base)\n",
+            "(require \"", $stdlib, "\")\n",
             $( "(require \"", $module, "\")\n", )*
-            $( "(require (for-syntax \"", $module_for_syntax, "\"))\n", )*
+            $( "(require (for-syntax \"", $module, "\"))\n", )*
         );
     }
 }
@@ -160,6 +158,24 @@ declare_builtins!(
     "#%private/steel/passes" => "../scheme/modules/passes.scm";
     "steel/markdown" => source MARKDOWN_MODULE
 );
+
+// The stdlib, whose macros code gets by requiring it
+pub(crate) const STDLIB_MODULE: &str = "#%private/steel/stdlib";
+pub(crate) const STDLIB_REQUIRE: &str = "(require \"#%private/steel/stdlib\")";
+
+// The disk cache doesn't keep a module that requires a module for syntax, other than the
+// language's own for-syntax requires, which are part of the build key
+fn cache_refuses(require: &RequireObject) -> bool {
+    require.for_syntax
+        && !PRELUDE_MODULES.contains(&require.path.get_path().to_str().unwrap_or_default())
+}
+
+// A module's own requires shadow the prelude it imports, as a Racket module's shadow its
+// language, so the prelude's macros are looked for last
+fn language_last(mut overlays: Vec<RequiredMacroMap<'_>>) -> Vec<RequiredMacroMap<'_>> {
+    overlays.sort_by_key(|x| PRELUDE_MODULES.contains(&x.map.module_name.as_str()));
+    overlays
+}
 
 create_prelude!(
     "#%private/steel/stdlib",
@@ -840,6 +856,7 @@ impl ModuleManager {
             }
         }
         let top_level = InternedString::from_static("top-level");
+        crate::parser::expand_visitor::imports_replace_definitions(top_level, &imports, &defined);
         crate::parser::expand_visitor::record_module_bindings(
             top_level,
             crate::parser::expand_visitor::ModuleBindings {
@@ -1322,6 +1339,9 @@ impl ModuleManager {
         module_statements.append(&mut ast);
 
         time!("Top level macro evaluation time", {
+            // Forms after a require are expanded once it's done, with what it imports, by the
+            // compiler's pass over the top level forms in order
+            let mut required = false;
             for expr in module_statements.iter_mut() {
                 if redefinitions.reached(global_macro_map, expr) {
                     continue;
@@ -1329,6 +1349,12 @@ impl ModuleManager {
 
                 if let ExprKind::List(l) = expr {
                     crate::parser::expand_visitor::forget_replaced_macro(global_macro_map, l);
+                }
+
+                required = required || has_require(expr);
+                // Phase 1 code is expanded where it runs, with its own macros
+                if required || crate::parser::kernel::is_phase1_form(expr) {
+                    continue;
                 }
 
                 let found_in_scope = expand(expr, global_macro_map, GlobalMap::Map(global_map))?;
@@ -1880,7 +1906,6 @@ pub(crate) fn requiring_location() -> (PathBuf, Option<PathBuf>) {
         .unwrap_or_else(|| (std::env::current_dir().unwrap_or_default(), None))
 }
 
-
 pub(crate) fn provided_by(spec: &ExprKind, out: &mut Vec<SteelVal>) -> Result<()> {
     use crate::parser::tryfrom_visitor::SyntaxObjectFromExprKind;
 
@@ -2300,7 +2325,10 @@ pub(crate) fn has_require(form: &ExprKind) -> bool {
 fn require_head(l: &List) -> Option<&SyntaxObject> {
     l.first()
         .and_then(ExprKind::atom_syntax_object)
-        .filter(|x| steel_parser::ast::CoreForm::Require.is(&x.ty) || x.ty == Datum::Identifier("require".into()))
+        .filter(|x| {
+            steel_parser::ast::CoreForm::Require.is(&x.ty)
+                || x.ty == Datum::Identifier("require".into())
+        })
 }
 
 pub(crate) fn as_require(form: &mut ExprKind) -> bool {
@@ -2969,10 +2997,7 @@ impl CompiledModule {
         hash_body.extend(interleave(
             left_unmangled.into_iter().map(|x| {
                 if let ExprKind::Atom(_) = x {
-                    ExprKind::Quote(Box::new(Quote::new(
-                        x,
-                        SyntaxObject::default(Datum::Quote),
-                    )))
+                    ExprKind::Quote(Box::new(Quote::new(x, SyntaxObject::default(Datum::Quote))))
                 } else if let ExprKind::List(l) = x {
                     if let Some(qualifier) = l.first_ident() {
                         match qualifier {
@@ -3716,7 +3741,9 @@ fn defined_names(expr: &ExprKind, names: &mut FxHashSet<InternedString>) {
         ExprKind::Define(d) => names.extend(d.name.atom_identifier()),
         ExprKind::Begin(b) => b.exprs.iter().for_each(|x| defined_names(x, names)),
         ExprKind::List(l) if crate::parser::expand_visitor::is_define(l) => {
-            let name = l.get(1).and_then(steel_parser::ast::CoreForm::define_target);
+            let name = l
+                .get(1)
+                .and_then(steel_parser::ast::CoreForm::define_target);
             names.extend(name.and_then(ExprKind::atom_identifier));
         }
         ExprKind::List(l) if l.first_ident() == Some(&*BEGIN) => {
@@ -3732,7 +3759,8 @@ fn is_builtin_import(form: &ExprKind) -> bool {
         let value = match form {
             ExprKind::Define(d) => &d.body,
             ExprKind::List(l)
-                if l.first_ident().is_some_and(|x| matches!(x.resolve(), "define" | "#%define"))
+                if l.first_ident()
+                    .is_some_and(|x| matches!(x.resolve(), "define" | "#%define"))
                     && l.len() == 3 =>
             {
                 &l.args[2]
@@ -3863,11 +3891,11 @@ fn defines_macros(expr: &ExprKind) -> bool {
         head.atom_syntax_object()
             .is_some_and(|x| steel_parser::ast::CoreForm::DefineSyntax.is(&x.ty))
             || head.atom_identifier().is_some_and(|x| {
-            matches!(
-                x.resolve(),
-                "define-syntax" | "define-syntax-rule" | "defmacro"
-            )
-        })
+                matches!(
+                    x.resolve(),
+                    "define-syntax" | "define-syntax-rule" | "defmacro"
+                )
+            })
     });
 
     if written {
@@ -4468,6 +4496,27 @@ fn instantiate_for_syntax(
         }
     }
 
+    // A procedural macro's expansion can name any of its module's globals, the ones it
+    // imports included, as `match` writes out `map`
+    for module_path in &order {
+        let Some(module) = modules.get(module_path) else {
+            continue;
+        };
+        if !module_path
+            .to_str()
+            .is_some_and(|name| kernel.has_procedural_macros(name))
+        {
+            continue;
+        }
+        let own = module.prefix();
+        let own = own.as_str();
+        let prefix = instantiated.get(module_path).map_or(own, |x| x.as_str());
+        for name in defined.0.iter().filter(|x| x.resolve().starts_with(prefix)) {
+            kept.push(ExprKind::atom(*name));
+            own_kept.push(ExprKind::atom(name.resolve().replacen(prefix, own, 1)));
+        }
+    }
+
     code.push(ExprKind::List(List::new(kept)));
     own_code.push(ExprKind::List(List::new(own_kept)));
 
@@ -4693,7 +4742,7 @@ impl<'a> ModuleBuilder<'a> {
             late_exprs: Vec::new(),
             source_ast,
             local_macros: FxHashSet::default(),
-            macro_map: default_prelude_macros(),
+            macro_map: Default::default(),
             require_objects: Vec::new(),
             provides: Vec::new(),
             provides_for_syntax: Vec::new(),
@@ -4777,10 +4826,7 @@ impl<'a> ModuleBuilder<'a> {
         let home = cogs_home();
         let require = crate::parser::ast::Require::new(
             vec![spec.clone()],
-            SyntaxObject::new(
-                Datum::Require,
-                crate::parser::span_visitor::get_span(spec),
-            ),
+            SyntaxObject::new(Datum::Require, crate::parser::span_visitor::get_span(spec)),
         );
         let mut object = self.parse_require(&home, &require, spec, false)?;
         let for_syntax = object.for_syntax;
@@ -5474,7 +5520,7 @@ impl<'a> ModuleBuilder<'a> {
         }
 
         builder.require_objects = read.module.require_objects.clone();
-        if builder.require_objects.iter().any(|r| r.for_syntax) {
+        if builder.require_objects.iter().any(cache_refuses) {
             return Ok((Vec::new(), false));
         }
         let code = builder.load_requires(0)?;
@@ -5554,7 +5600,7 @@ impl<'a> ModuleBuilder<'a> {
             && !self.main
             && !name.starts_with("#%")
             && !disk.refused.contains(&path)
-            && !self.require_objects.iter().any(|r| r.for_syntax)
+            && !self.require_objects.iter().any(cache_refuses)
             && self
                 .kernel
                 .as_ref()
@@ -6058,13 +6104,15 @@ impl<'a> ModuleBuilder<'a> {
         let mut resume = 0;
         loop {
             // Expand both kinds of macros, each where it's used
-            let overlays = required_macros
-                .iter_mut()
-                .map(|x| RequiredMacroMap {
-                    map: x,
-                    changed: false,
-                })
-                .collect::<Vec<_>>();
+            let overlays = language_last(
+                required_macros
+                    .iter_mut()
+                    .map(|x| RequiredMacroMap {
+                        map: x,
+                        changed: false,
+                    })
+                    .collect::<Vec<_>>(),
+            );
             let mut many_expander =
                 ExpanderMany::many(Arc::make_mut(&mut self.macro_map), overlays, globals)
                     .with_kernel(
@@ -6383,7 +6431,9 @@ impl<'a> ModuleBuilder<'a> {
                 }
                 crate::parser::expand_visitor::rename_template_imports(&mut ast, &template_imports);
                 // What their transformers ask is answered here, by the expander
-                let mut answerer = ProvideAnswerer { module: module_name };
+                let mut answerer = ProvideAnswerer {
+                    module: module_name,
+                };
                 many_expander.answer_with(&mut answerer);
                 for expr in provides.iter_mut() {
                     many_expander.expand(expr)?;
@@ -6407,27 +6457,28 @@ impl<'a> ModuleBuilder<'a> {
                 let macros = self.macro_map.clone();
                 let builtin_modules = self.builtin_modules.clone();
                 let mut kernel = self.kernel.take();
-                let overlays = required_macros
-                    .iter_mut()
-                    .map(|x| RequiredMacroMap {
-                        map: x,
-                        changed: false,
-                    })
-                    .collect::<Vec<_>>();
-                let mut expander = crate::parser::expand_visitor::Expander::for_specs(
-                    &macros, overlays, globals,
-                )
-                .with_kernel(
-                    crate::parser::expand_visitor::KernelExpander::in_environment(
-                        kernel.as_mut(),
-                        builtin_modules,
-                        module_name,
-                    ),
-                )
-                .with_state(state.take())
-                .with_variables(&variables)
-                .with_template_imports(&template_imports)
-                .with_answerer(self);
+                let overlays = language_last(
+                    required_macros
+                        .iter_mut()
+                        .map(|x| RequiredMacroMap {
+                            map: x,
+                            changed: false,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let mut expander =
+                    crate::parser::expand_visitor::Expander::for_specs(&macros, overlays, globals)
+                        .with_kernel(
+                            crate::parser::expand_visitor::KernelExpander::in_environment(
+                                kernel.as_mut(),
+                                builtin_modules,
+                                module_name,
+                            ),
+                        )
+                        .with_state(state.take())
+                        .with_variables(&variables)
+                        .with_template_imports(&template_imports)
+                        .with_answerer(self);
                 let mut result = Ok(());
                 for spec in require.modules.iter() {
                     let mut spec = spec.clone();
@@ -7340,7 +7391,7 @@ impl<'a> ModuleBuilder<'a> {
             local_macros: FxHashSet::default(),
             source_ast: Vec::new(),
             // TODO: This used to be empty
-            macro_map: default_prelude_macros(),
+            macro_map: Default::default(),
             require_objects: Vec::new(),
             provides: Vec::new(),
             provides_for_syntax: Vec::new(),
@@ -7372,7 +7423,21 @@ impl<'a> ModuleBuilder<'a> {
             .map(|x| x.and_then(lower_macro_and_require_definitions))
             .collect::<core::result::Result<Vec<_>, ParseError>>()?;
 
-        self.source_ast = parsed;
+        // Steel's own modules are written in the stdlib's language, so they import it like
+        // any module does. Modules from elsewhere had the prelude put in front already.
+        let name = self.name.to_str();
+        self.source_ast = if name != Some(STDLIB_MODULE)
+            && BUILT_INS.iter().any(|(module, _)| Some(*module) == name)
+        {
+            let mut exprs = Parser::new(STDLIB_REQUIRE, SourceId::none())
+                .without_lowering()
+                .map(|x| x.and_then(lower_macro_and_require_definitions))
+                .collect::<core::result::Result<Vec<_>, ParseError>>()?;
+            exprs.extend(parsed);
+            exprs
+        } else {
+            parsed
+        };
 
         #[cfg(feature = "profiling")]
         log::debug!(target: "pipeline_time", "Parsing: {:?} - {:?}", self.name, now.elapsed());

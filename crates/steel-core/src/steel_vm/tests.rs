@@ -1514,8 +1514,9 @@ mod set_after_compile_tests {
         );
         run(&mut engine, r#"(require "test/set-module")"#);
         run(&mut engine, WARM);
-        run(&mut engine, "(set! f (lambda (x) 0))");
-        assert_eq!(run(&mut engine, "(list (f 1) (g 1))"), "(0 2)");
+        // An imported variable can't be set, as in Racket
+        assert!(engine.run("(set! f (lambda (x) 0))").is_err());
+        assert_eq!(run(&mut engine, "(list (f 1) (g 1))"), "(2 2)");
     }
 }
 

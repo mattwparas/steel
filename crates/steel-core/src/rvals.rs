@@ -881,10 +881,15 @@ impl ast::TryFromSteelValVisitorForExprKind {
                     return Ok(ExprKind::List(ast::List::new(items?)));
                 }
 
-                Ok(l.into_iter()
+                // Code stays a list, like written code, so its head means what it's bound to
+                // where it's expanded, not what it's spelled like
+                let items = l
+                    .into_iter()
                     .map(|x| self.visit(x))
-                    .collect::<core::result::Result<ThinVec<_>, _>>()?
-                    .try_into()?)
+                    .collect::<core::result::Result<ThinVec<_>, _>>()?;
+                let mut list = ast::List::new(items);
+                list.location = span;
+                Ok(ExprKind::List(list))
             }
 
             Pair(p) => {

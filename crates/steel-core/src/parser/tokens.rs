@@ -1,1 +1,1 @@
-pub use steel_parser::tokens::{Token, Datum};
+pub use steel_parser::tokens::{Datum, Token};

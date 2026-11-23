@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use steel_parser::interner::InternedString;
-use steel_parser::tokens::{IntLiteral, NumberLiteral, RealLiteral, Datum};
+use steel_parser::tokens::{Datum, IntLiteral, NumberLiteral, RealLiteral};
 
 use core::convert::TryFrom;
 use serde::{Deserialize, Serialize};

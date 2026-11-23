@@ -152,32 +152,6 @@ impl FromIterator<SteelMacro> for LocalMacroManager {
     }
 }
 
-// Set while the prelude compiles
-fn compiling_prelude() -> &'static std::thread::LocalKey<core::cell::Cell<bool>> {
-    steel_parser::process_state! {
-        #[state(PerCompile, local)]
-        thread_local! {
-            static COMPILING_PRELUDE: core::cell::Cell<bool> = core::cell::Cell::new(false);
-        }
-    }
-    &COMPILING_PRELUDE
-}
-
-// Marks the prelude's compile, until dropped
-pub(crate) struct CompilingPrelude(bool);
-
-impl CompilingPrelude {
-    pub(crate) fn start() -> Self {
-        CompilingPrelude(compiling_prelude().with(|x| x.replace(true)))
-    }
-}
-
-impl Drop for CompilingPrelude {
-    fn drop(&mut self) {
-        compiling_prelude().with(|x| x.set(self.0));
-    }
-}
-
 // Global macro manager, manages macros across modules
 pub struct GlobalMacroManager {
     _scopes: HashMap<PathBuf, HashMap<String, SteelMacro>>,
@@ -195,9 +169,6 @@ pub struct SteelMacro {
     // so free names refer to that module's globals
     #[serde(default)]
     module: Option<String>,
-    // Defined in the prelude, so macros named in its templates refer to the prelude's
-    #[serde(default)]
-    prelude: bool,
 }
 
 impl SteelMacro {
@@ -216,7 +187,6 @@ impl SteelMacro {
             location,
             special_mangled: false,
             module: None,
-            prelude: false,
         }
     }
 
@@ -244,19 +214,15 @@ impl SteelMacro {
         self.mangled
     }
 
-    pub fn mark_prelude(&mut self) {
-        self.prelude = true;
+    // The module the macro is defined in
+    pub fn module(&self) -> Option<&str> {
+        self.module.as_deref()
     }
 
-    pub fn is_prelude(&self) -> bool {
-        self.prelude
-    }
-
-    // The prelude's own macro, which a use can skip expanding when it's a core form, like a
-    // plain `define`. While the prelude compiles its macros aren't marked yet, but no other
-    // code defines any.
+    // The stdlib's own macro, which a use can skip expanding when it's a core form, like a
+    // plain `define`
     pub fn is_core(&self) -> bool {
-        self.prelude || compiling_prelude().with(|x| x.get())
+        self.module.as_deref() == Some(crate::compiler::modules::STDLIB_MODULE)
     }
 
     pub fn mark_definition_resolved(&mut self, module: &str) {
@@ -309,7 +275,6 @@ impl SteelMacro {
             location: ast_macro.location.span,
             special_mangled: false,
             module: None,
-            prelude: false,
         })
     }
 
@@ -396,13 +361,12 @@ impl SteelMacro {
         globals: GlobalMap,
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
         let case_to_expand = self.match_case(&expr, in_scope, globals)?;
-        // Template identifiers get the scope of the macro's module, or the prelude's scope
+        // Template identifiers get the scope of the macro's module
         let module = self
             .module
             .as_deref()
             .map(steel_parser::scopes::Scope::module);
-        let prelude = self.prelude.then(steel_parser::scopes::Scope::prelude);
-        case_to_expand.expand(expr, span, (module, prelude))
+        case_to_expand.expand(expr, span, module)
     }
 }
 
@@ -638,10 +602,7 @@ impl MacroCase {
         &self,
         expr: List,
         span: Span,
-        module_scopes: (
-            Option<steel_parser::scopes::Scope>,
-            Option<steel_parser::scopes::Scope>,
-        ),
+        module_scope: Option<steel_parser::scopes::Scope>,
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
         steel_parser::process_state! {
             #[state(PerCompile, local)]
@@ -695,8 +656,7 @@ impl MacroCase {
 
                             fn visit_atom(&mut self, a: &mut Atom) {
                                 a.syn.introduced_via_macro = true;
-                                if let (Some(scope), Datum::Identifier(_)) = (self.0, &a.syn.ty)
-                                {
+                                if let (Some(scope), Datum::Identifier(_)) = (self.0, &a.syn.ty) {
                                     a.syn.scopes = a.syn.scopes.add(scope);
                                 }
                             }
@@ -713,11 +673,8 @@ impl MacroCase {
                     struct MarkTemplateIdentifiers(
                         // The expansion's introduction scope
                         steel_parser::scopes::Scope,
-                        // The module and prelude scopes for identifiers the template wrote
-                        (
-                            Option<steel_parser::scopes::Scope>,
-                            Option<steel_parser::scopes::Scope>,
-                        ),
+                        // The module scope for identifiers the template wrote
+                        Option<steel_parser::scopes::Scope>,
                     );
                     impl VisitorMutRefUnit for MarkTemplateIdentifiers {
                         fn visit_vector(&mut self, v: &mut crate::parser::ast::Vector) {
@@ -728,11 +685,10 @@ impl MacroCase {
 
                         fn visit_atom(&mut self, a: &mut Atom) {
                             // Also a string, for a module path a template wrote
-                            if let Datum::Identifier(_) | Datum::StringLiteral(_) = a.syn.ty
-                            {
+                            if let Datum::Identifier(_) | Datum::StringLiteral(_) = a.syn.ty {
                                 // Skip the module scopes if another template wrote it
                                 if !a.syn.scopes.introduced() {
-                                    for scope in [self.1 .0, self.1 .1].into_iter().flatten() {
+                                    if let Some(scope) = self.1 {
                                         a.syn.scopes = a.syn.scopes.add(scope);
                                     }
                                 }
@@ -743,7 +699,7 @@ impl MacroCase {
 
                     let introduction = steel_parser::scopes::Scope::fresh_introduction();
 
-                    MarkTemplateIdentifiers(introduction, module_scopes).visit(&mut body);
+                    MarkTemplateIdentifiers(introduction, module_scope).visit(&mut body);
 
                     // println!("Expanding: {}", body);
                     // println!("Bindings");
@@ -1320,30 +1276,22 @@ fn match_single_pattern(
             // A literal like `quote`, written where the reader made it a token
             ExprKind::Atom(Atom { syn }) if keyword_token_name(&syn.ty) == Some(*v) => true,
             ExprKind::Atom(Atom {
-                syn:
-                    SyntaxObject {
-                        ty: Datum::Define,
-                        ..
-                    },
+                syn: SyntaxObject {
+                    ty: Datum::Define, ..
+                },
             }) if *v == *DEFINE => true,
             ExprKind::Atom(Atom {
-                syn:
-                    SyntaxObject {
-                        ty: Datum::Lambda,
-                        ..
-                    },
+                syn: SyntaxObject {
+                    ty: Datum::Lambda, ..
+                },
             }) if *v == *LAMBDA => true,
             ExprKind::Atom(Atom {
-                syn:
-                    SyntaxObject {
-                        ty: Datum::Begin,
-                        ..
-                    },
+                syn: SyntaxObject {
+                    ty: Datum::Begin, ..
+                },
             }) if *v == *BEGIN => true,
             ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: Datum::If, ..
-                },
+                syn: SyntaxObject { ty: Datum::If, .. },
             }) if *v == *IF => true,
             ExprKind::Atom(Atom {
                 syn:
@@ -2285,7 +2233,7 @@ mod macro_case_expand_test {
         .into();
 
         let output = case
-            .expand(input, Span::new(0, 0, SourceId::none()), (None, None))
+            .expand(input, Span::new(0, 0, SourceId::none()), None)
             .unwrap()
             .0;
 

@@ -7,6 +7,7 @@ mod bytevectors_from_host;
 #[cfg(all(feature = "sync", feature = "jit2"))]
 mod compiled_shape;
 mod continuations_from_host;
+mod core_form_bindings;
 #[cfg(all(feature = "sync", feature = "jit2"))]
 mod counted_loops;
 mod cross_module_macros;
@@ -15,7 +16,6 @@ mod engine_isolation;
 mod engines_side_by_side;
 #[cfg(feature = "sync")]
 mod history;
-mod core_form_bindings;
 mod local_macros;
 mod macro_modules;
 mod malformed_bindings;
@@ -23,6 +23,7 @@ mod markdown;
 mod module_contracts;
 mod module_template_names;
 mod phase1_bindings;
+mod prelude_module;
 mod process_state_census;
 mod runtime_functions;
 #[cfg(feature = "sync")]

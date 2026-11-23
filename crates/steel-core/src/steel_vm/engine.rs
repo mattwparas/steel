@@ -5,9 +5,6 @@ use super::{
     primitives::{register_builtin_modules, CONSTANTS},
     vm::{threads::ThreadHandle, SteelThread, Synchronizer, ThreadStateController},
 };
-use crate::compiler::process_tables::{
-    STATIC_DEFAULT_PRELUDE_MACROS, STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX,
-};
 use crate::compiler::session::{BUILDING_BOOT_IMAGE, PREPARING_PASS_IMAGE};
 
 #[cfg(feature = "dylibs")]
@@ -87,7 +84,7 @@ use steel_gen::OpCode;
 use steel_parser::{
     ast::List,
     parser::{SourceId, SyntaxObject},
-    tokens::{IntLiteral, Datum},
+    tokens::{Datum, IntLiteral},
 };
 
 #[cfg(all(feature = "sync", feature = "biased", not(feature = "triomphe")))]
@@ -97,7 +94,7 @@ use crate::parser::ast::IteratorExtensions;
 
 // What the runtime acts on in this file (see `process_state`)
 pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] =
-    &[&DEFAULT_PRELUDE_MACROS::STATE];
+    &[];
 
 steel_parser::process_state! {
     #[state(Host)]
@@ -800,61 +797,6 @@ fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
     image
 }
 
-pub(crate) fn set_default_prelude_macros(
-    prelude_macros: FxHashMap<InternedString, SteelMacro>,
-    sandbox: bool,
-) {
-    // Set once: a loaded boot image may have set them, and a kernel image built
-    // after sets the same ones
-    if cfg!(feature = "sync") {
-        if sandbox {
-            let _ = STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX.set(Arc::new(prelude_macros));
-        } else {
-            let _ = STATIC_DEFAULT_PRELUDE_MACROS.set(Arc::new(prelude_macros));
-        }
-    } else {
-        DEFAULT_PRELUDE_MACROS.with(|x| {
-            let mut guard = x.borrow_mut();
-            *guard = Arc::new(prelude_macros);
-        })
-    }
-}
-
-// The prelude macros set for this sandbox setting, for a boot image
-pub(crate) fn prelude_macros_for(
-    sandbox: bool,
-) -> Option<Arc<FxHashMap<InternedString, SteelMacro>>> {
-    if cfg!(feature = "sync") {
-        if sandbox {
-            STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX.get().cloned()
-        } else {
-            STATIC_DEFAULT_PRELUDE_MACROS.get().cloned()
-        }
-    } else {
-        Some(DEFAULT_PRELUDE_MACROS.with(|x| x.borrow().clone()))
-    }
-}
-
-pub(crate) fn default_prelude_macros() -> Arc<FxHashMap<InternedString, SteelMacro>> {
-    if cfg!(feature = "sync") {
-        STATIC_DEFAULT_PRELUDE_MACROS.get().cloned().unwrap_or(
-            STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX
-                .get()
-                .cloned()
-                .unwrap_or_default(),
-        )
-    } else {
-        DEFAULT_PRELUDE_MACROS.with(|x| x.borrow().clone())
-    }
-}
-
-steel_parser::process_state! {
-    #[state(Saved)]
-    thread_local! {
-        // TODO: Replace this with a once cell?
-        pub(crate) static DEFAULT_PRELUDE_MACROS: RefCell<Arc<FxHashMap<InternedString, SteelMacro>>> = RefCell::new(Arc::new(HashMap::default()));
-    }
-}
 
 impl Engine {
     pub fn engine_id(&self) -> EngineId {
@@ -960,7 +902,6 @@ impl Engine {
         let builtins = vm.deep_clone();
         let mut programs = Vec::new();
         let mut closures = Vec::new();
-        let compiling_prelude = crate::parser::expander::CompilingPrelude::start();
 
         time!(
             "engine-creation",
@@ -976,7 +917,8 @@ impl Engine {
         #[cfg(feature = "profiling")]
         let mut now = crate::time::Instant::now();
 
-        let core_libraries = [crate::stdlib::PRELUDE];
+        // The stdlib as a module, which the top level imports as any program's does
+        let core_libraries = [crate::compiler::modules::STDLIB_REQUIRE];
 
         for core in core_libraries.into_iter() {
             match vm.compile_and_run_keeping(core, &mut closures) {
@@ -988,17 +930,6 @@ impl Engine {
             }
         }
 
-        // Initialize the global macro environment with the default one. This way
-        // values won't leak when top level macros are defined - and modules can clone from
-        // this to begin seeding their environment.
-
-        drop(compiling_prelude);
-        for prelude_macro in vm.in_scope_macros_mut().values_mut() {
-            prelude_macro.mark_definition_resolved("#%prelude");
-            prelude_macro.mark_prelude();
-        }
-
-        set_default_prelude_macros(vm.in_scope_macros().clone(), sandbox);
 
         #[cfg(feature = "profiling")]
         log::debug!(target: "kernel", "Loaded prelude in the kernel!: {:?}", now.elapsed());
@@ -2458,12 +2389,7 @@ impl Engine {
     /// vm.run("(+ 1 2 3)").unwrap();
     /// ```
     pub fn with_prelude(mut self) -> Result<Self> {
-        let core_libraries = &[crate::stdlib::PRELUDE];
-
-        for core in core_libraries {
-            self.compile_and_run_raw_program(*core)?;
-        }
-
+        self.register_prelude()?;
         Ok(self)
     }
 
@@ -2480,12 +2406,8 @@ impl Engine {
     /// vm.run("(+ 1 2 3)").unwrap();
     /// ```
     pub fn register_prelude(&mut self) -> Result<&mut Self> {
-        let core_libraries = &[crate::stdlib::PRELUDE];
-
-        for core in core_libraries {
-            self.compile_and_run_raw_program(*core)?;
-        }
-
+        // The stdlib is a module, which the top level imports
+        self.compile_and_run_raw_program(crate::compiler::modules::STDLIB_REQUIRE)?;
         Ok(self)
     }
 

@@ -1,8 +1,7 @@
 use compact_str::CompactString;
 use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::ast::{
-    List, QUASIQUOTE, QUOTE, RAW_QUOTE, UNQUOTE,
-    UNQUOTE_COMMA, UNQUOTE_SPLICING,
+    List, QUASIQUOTE, QUOTE, RAW_QUOTE, UNQUOTE, UNQUOTE_COMMA, UNQUOTE_SPLICING,
 };
 
 use crate::{
@@ -210,9 +209,7 @@ impl NameMangler {
 }
 
 pub(crate) fn is_unquote(head: &InternedString) -> bool {
-    *head == *UNQUOTE
-        || *head == *UNQUOTE_COMMA
-        || *head == *UNQUOTE_SPLICING
+    *head == *UNQUOTE || *head == *UNQUOTE_COMMA || *head == *UNQUOTE_SPLICING
 }
 
 pub fn mangle_vars_with_prefix(prefix: CompactString, exprs: &mut [ExprKind]) {

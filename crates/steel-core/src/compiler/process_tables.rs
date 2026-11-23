@@ -7,23 +7,20 @@
 //! crate's thread-local saved state is in `ThreadExpanderState`; steel-parser's
 //! is in `steel_parser::process_tables`.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use core::sync::atomic::AtomicUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::Lazy;
 use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::parser::SourceId;
 use steel_parser::process_state::Shared;
 
-use crate::parser::expander::SteelMacro;
 use crate::parser::interner::InternedString;
 
 /// A struct's fields and whether it's mutable, by its module and name
 pub(crate) type StructInfo =
     FxHashMap<(InternedString, InternedString), (Vec<InternedString>, bool)>;
-
-pub(crate) type PreludeMacros = OnceCell<Arc<FxHashMap<InternedString, SteelMacro>>>;
 
 pub(crate) struct ProcessTables {
     // Counters names and ids come from. A process reading an image continues
@@ -57,14 +54,8 @@ pub(crate) struct ProcessTables {
     /// A pass without the kernel leaves forms headed by these to the kernel's
     /// pass.
     pub(crate) registered_procedural: Lazy<RwLock<FxHashSet<InternedString>>>,
-    /// Whether any definition has replaced a prelude macro
-    pub(crate) prelude_aliases: AtomicBool,
     /// Every source's path
     pub(crate) source_paths: Lazy<parking_lot::Mutex<FxHashMap<SourceId, PathBuf>>>,
-    /// The prelude's macros, made once per process (sync builds)
-    pub(crate) prelude_macros: PreludeMacros,
-    /// The same for the sandboxed prelude
-    pub(crate) prelude_macros_sandbox: PreludeMacros,
 }
 
 steel_parser::process_state! {
@@ -80,10 +71,7 @@ steel_parser::process_state! {
         module_prefixes: Lazy::new(Default::default),
         struct_info: Lazy::new(Default::default),
         registered_procedural: Lazy::new(Default::default),
-        prelude_aliases: AtomicBool::new(false),
         source_paths: Lazy::new(Default::default),
-        prelude_macros: OnceCell::new(),
-        prelude_macros_sandbox: OnceCell::new(),
     };
 }
 
@@ -103,11 +91,6 @@ pub(crate) const MODULE_PREFIXES: Shared<Lazy<Mutex<(FxHashMap<String, u32>, Vec
 pub(crate) const STRUCT_INFO: Shared<Lazy<RwLock<StructInfo>>> = Shared(|| &TABLES.struct_info);
 pub(crate) const REGISTERED_PROCEDURAL: Shared<Lazy<RwLock<FxHashSet<InternedString>>>> =
     Shared(|| &TABLES.registered_procedural);
-pub(crate) const PRELUDE_ALIASES: Shared<AtomicBool> = Shared(|| &TABLES.prelude_aliases);
 pub(crate) const GLOBAL_SOURCE_MAPPING: Shared<
     Lazy<parking_lot::Mutex<FxHashMap<SourceId, PathBuf>>>,
 > = Shared(|| &TABLES.source_paths);
-pub(crate) const STATIC_DEFAULT_PRELUDE_MACROS: Shared<PreludeMacros> =
-    Shared(|| &TABLES.prelude_macros);
-pub(crate) const STATIC_DEFAULT_PRELUDE_MACROS_SANDBOX: Shared<PreludeMacros> =
-    Shared(|| &TABLES.prelude_macros_sandbox);

@@ -2,7 +2,6 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
-use steel::stdlib::PRELUDE;
 use steel::steel_vm::{engine::Engine, register_fn::RegisterFn};
 
 fn benchmark_template(
@@ -12,7 +11,6 @@ fn benchmark_template(
     warmup: &'static str,
 ) {
     let mut vm = Engine::new();
-    vm.compile_and_run_raw_program(PRELUDE).unwrap();
     vm.compile_and_run_raw_program(black_box(warmup)).unwrap();
 
     let program = vm.emit_raw_program_no_path(script).unwrap();
@@ -26,7 +24,6 @@ fn range(c: &mut Criterion) {
 
     let mut vm = Engine::new();
 
-    vm.compile_and_run_raw_program(PRELUDE).unwrap();
 
     let program = vm.emit_raw_program_no_path(script).unwrap();
     let executable = vm.raw_program_to_executable(program).unwrap();
@@ -179,7 +176,6 @@ fn thread_creation(c: &mut Criterion) {
 
 fn fib_28_contract(c: &mut Criterion) {
     let mut vm = Engine::new();
-    vm.compile_and_run_raw_program(PRELUDE).unwrap();
     vm.compile_and_run_raw_program(
         r#"(define/contract (fib n) 
                 (->/c integer? integer?)
@@ -203,8 +199,7 @@ fn fib_28_contract(c: &mut Criterion) {
 // just to match against the Rhai benchmarks
 // fn fib_20(c: &mut Criterion) {
 //     let mut vm = Engine::new();
-//     vm.compile_and_run_raw_program(PRELUDE).unwrap();
-
+// 
 //     let script = "(define (fib n) (if (<= n 2) 1 (+ (fib (- n 1)) (fib (- n 2))))) (fib 20)";
 
 //     let program = vm.emit_raw_program_no_path(&script).unwrap();

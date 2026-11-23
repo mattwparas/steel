@@ -201,17 +201,16 @@ impl<'a> CodeGenerator<'a> {
             return None;
         }
 
-        let value =
-            if let Some(Datum::Number(n)) = l.args[2].atom_syntax_object().map(|x| &x.ty) {
-                if let NumberLiteral::Real(RealLiteral::Int(IntLiteral::Small(l))) = n.resolve() {
-                    l
-                } else {
-                    return None;
-                }
+        let value = if let Some(Datum::Number(n)) = l.args[2].atom_syntax_object().map(|x| &x.ty) {
+            if let NumberLiteral::Real(RealLiteral::Int(IntLiteral::Small(l))) = n.resolve() {
+                l
             } else {
                 return None;
-                // stop!()
-            };
+            }
+        } else {
+            return None;
+            // stop!()
+        };
 
         if value < 0 {
             return None;

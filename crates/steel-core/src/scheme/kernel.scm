@@ -12,8 +12,7 @@
 ; (define #%syntax-bindings (make-parameter (hash)))
 ; (define #%syntax-binding-kind (make-parameter (hash)))
 
-(set! #%syntax-bindings (make-parameter (hash)))
-(set! #%syntax-binding-kind (make-parameter (hash)))
+;; `#%syntax-bindings` and `#%syntax-binding-kind` are the stdlib's
 
 ;; TODO: Figure out a way to have this bootstrap correctly
 ;; in the global environment within the stdlib, and not just
@@ -119,7 +118,7 @@
 (define (#%set-module mod)
   (set! #%loading-current-module mod))
 
-(define top-level (%proto-hash%))
+(define #%transformers:top-level (%proto-hash%))
 
 ;; Snag the current environment
 (define (current-env)
@@ -1058,19 +1057,20 @@
 
                      (with-handler (lambda (e2)
                                      ;; We failed to find an existing environment to install it in.
-                                     (eval `(define top-level (hash (quote ,name) ,func)))
+                                     (eval `(define #%transformers:top-level (hash (quote ,name) ,func)))
                                      (register-macro-transformer! name "top-level"))
                                    ;; We failed to find an existing environment to install it in.
-                                   (eval `(set! top-level
-                                                (%proto-hash-insert% top-level (quote ,name) ,func)))
+                                   (eval `(set! #%transformers:top-level
+                                                (%proto-hash-insert% #%transformers:top-level (quote ,name) ,func)))
                                    (register-macro-transformer! name "top-level"))
 
                      ;; Does this work?
                      ; (eval `(define ,name ,func))
                      'void)
                    ;;
-                   (eval `(set! ,(string->symbol env)
-                                (%proto-hash-insert% ,(string->symbol env) (quote ,name) ,func)))
+                   ;; The environment's table, as `transformers_global` names it
+                   (let ([table (string->symbol (string-append "#%transformers:" env))])
+                     (eval `(set! ,table (%proto-hash-insert% ,table (quote ,name) ,func))))
                    (register-macro-transformer! name env)))
  'void)
 

@@ -1,7 +1,7 @@
 use steel_parser::ast::CoreForm;
 use steel_parser::ast::{
-    Atom, LAMBDA, LAMBDA_FN, PLAIN_LET, QUASIQUOTE, RAW_QUOTE,
-    UNQUOTE, UNQUOTE_COMMA, UNQUOTE_SPLICING,
+    Atom, LAMBDA, LAMBDA_FN, PLAIN_LET, QUASIQUOTE, RAW_QUOTE, UNQUOTE, UNQUOTE_COMMA,
+    UNQUOTE_SPLICING,
 };
 
 use crate::compiler::program::{DATUM_SYNTAX, LAMBDA_SYMBOL};
@@ -88,7 +88,9 @@ impl<'a> RenameIdentifiersVisitor<'a> {
                             self.bind_name(name);
                         }
                     }
-                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::Begin.is(&syn.ty) => self.bind_defines(&l.args[1..]),
+                    Some(ExprKind::Atom(Atom { syn })) if CoreForm::Begin.is(&syn.ty) => {
+                        self.bind_defines(&l.args[1..])
+                    }
                     _ if l.first_ident().is_some_and(|x| x.resolve() == "begin") => {
                         self.bind_defines(&l.args[1..])
                     }
@@ -195,8 +197,7 @@ impl RenameIdentifiersVisitor<'_> {
 
                     if self.is_gensym(&s) {
                         if self.pattern_variables.contains(&s) {
-                            a.syn.ty =
-                                Datum::Identifier(("##".to_string() + s.resolve()).into());
+                            a.syn.ty = Datum::Identifier(("##".to_string() + s.resolve()).into());
                         }
                     } else {
                         a.syn.unresolved = true;
@@ -285,9 +286,7 @@ fn renamed_binder(s: impl core::borrow::Borrow<InternedString>) -> SyntaxObject 
 }
 
 fn is_unquote(head: &InternedString) -> bool {
-    *head == *UNQUOTE
-        || *head == *UNQUOTE_COMMA
-        || *head == *UNQUOTE_SPLICING
+    *head == *UNQUOTE || *head == *UNQUOTE_COMMA || *head == *UNQUOTE_SPLICING
 }
 
 impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {

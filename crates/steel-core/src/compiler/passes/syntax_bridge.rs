@@ -21,7 +21,7 @@ use steel_parser::ast::{
 };
 use steel_parser::parser::{SyntaxObject, SyntaxObjectId};
 use steel_parser::span::Span;
-use steel_parser::tokens::{IntLiteral, RealLiteral, Datum};
+use steel_parser::tokens::{Datum, IntLiteral, RealLiteral};
 use thin_vec::ThinVec;
 
 use crate::gc::Gc;
@@ -274,9 +274,7 @@ impl SyntaxBridge {
                 let parts: Vec<&ExprKind> = b.exprs.iter().collect();
                 self.keyword_form(Datum::Begin, &b.location, &parts)
             }
-            ExprKind::Set(s) => {
-                self.keyword_form(Datum::Set, &s.location, &[&s.variable, &s.expr])
-            }
+            ExprKind::Set(s) => self.keyword_form(Datum::Set, &s.location, &[&s.variable, &s.expr]),
             ExprKind::Quote(q) => self.keyword_form(Datum::Quote, &q.location, &[&q.expr]),
             ExprKind::Return(r) => self.keyword_form(Datum::Return, &r.location, &[&r.expr]),
             ExprKind::Let(l) => {
@@ -707,8 +705,8 @@ fn kind_name(kind: &Datum<InternedString>) -> &'static str {
 fn core_keyword(name: &str) -> Option<Datum<InternedString>> {
     use steel_parser::ast::CoreForm;
     // Passes see expanded code, where a define is the core form, printed as `define`
-    let form = CoreForm::named_str(name)
-        .or_else(|| (name == "define").then_some(CoreForm::Define))?;
+    let form =
+        CoreForm::named_str(name).or_else(|| (name == "define").then_some(CoreForm::Define))?;
     matches!(
         form,
         CoreForm::If
