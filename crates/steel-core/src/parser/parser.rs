@@ -23,8 +23,8 @@ use crate::rvals::SteelVal;
 use crate::rvals::SteelVal::*;
 
 pub use steel_parser::parser::{
-    lower_entire_ast, lower_expanded_ast, lower_macro_and_require_definitions, lower_syntax_rules,
-    FunctionId, ListId, ParseError, Parser, RawSyntaxObject, SourceId, SyntaxObject,
+    lower_entire_ast, lower_entire_ast_binding, lower_expanded_ast, lower_expanded_ast_binding,
+    lower_macro_and_require_definitions, lower_syntax_rules, FunctionId, ListId, ParseError, Parser, RawSyntaxObject, SourceId, SyntaxObject,
     SyntaxObjectId, SYNTAX_OBJECT_ID,
 };
 
@@ -319,7 +319,7 @@ impl TryFrom<Datum<InternedString>> for SteelVal {
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
             StringLiteral(x) => Ok(StringV(x.into())),
-            Keyword(x) => Ok(SymbolV(x.into())),
+            Keyword(x) => Ok(crate::rvals::keyword_value(x.resolve())),
             If => Ok(SymbolV("if".into())),
             Define => Ok(SymbolV("define".into())),
             Let => Ok(SymbolV("let".into())),
@@ -347,7 +347,7 @@ impl TryFrom<SyntaxObject> for SteelVal {
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
             StringLiteral(x) => Ok(StringV(x.into())),
-            Keyword(x) => Ok(SymbolV(x.into())),
+            Keyword(x) => Ok(crate::rvals::keyword_value(x.resolve())),
             If => Ok(SymbolV("if".into())),
             Define => Ok(SymbolV("define".into())),
             Let => Ok(SymbolV("let".into())),

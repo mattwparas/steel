@@ -1171,7 +1171,7 @@ impl Hash for UserDefinedStruct {
 impl core::fmt::Display for UserDefinedStruct {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if self
-            .get(&SteelVal::SymbolV(SteelString::from("#:transparent")))
+            .get(&SteelVal::KeywordV(SteelString::from("transparent")))
             .is_some()
         {
             write!(f, "({}", self.type_descriptor.name())?;
@@ -2211,12 +2211,12 @@ steel_parser::process_state! {
 
         #[cfg(feature = "imbl")]
         let result_options = Gc::new(steel_imbl::generic_hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
 
         #[cfg(not(feature = "imbl"))]
         let result_options = Gc::new(im::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
 
         map.insert("Ok".into(), result_options.clone());
@@ -2237,23 +2237,23 @@ steel_parser::process_state! {
     #[state(Constant)]
     #[cfg(feature = "sync")]
     pub static STATIC_TRANSPARENT_KEY: Lazy<SteelVal> =
-        Lazy::new(|| SteelVal::SymbolV("#:transparent".into()));
+        Lazy::new(|| SteelVal::KeywordV("transparent".into()));
 }
 steel_parser::process_state! {
     #[state(Constant)]
     #[cfg(feature = "sync")]
-    pub static STATIC_MUTABLE_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:mutable".into()));
+    pub static STATIC_MUTABLE_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::KeywordV("mutable".into()));
 }
 steel_parser::process_state! {
     #[state(Constant)]
     #[cfg(feature = "sync")]
-    pub static STATIC_FIELDS_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::SymbolV("#:fields".into()));
+    pub static STATIC_FIELDS_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::KeywordV("fields".into()));
 }
 steel_parser::process_state! {
     #[state(Constant)]
     #[cfg(feature = "sync")]
     pub static STATIC_EQUALITY_SKIP_KEY: Lazy<SteelVal> =
-        Lazy::new(|| SteelVal::SymbolV("#:equality-skip".into()));
+        Lazy::new(|| SteelVal::KeywordV("equality-skip".into()));
 }
 
 steel_parser::process_state! {
@@ -2281,19 +2281,19 @@ steel_parser::process_state! {
 steel_parser::process_state! {
     #[state(Constant)]
     thread_local! {
-        pub static TRANSPARENT_KEY: SteelVal = SteelVal::SymbolV("#:transparent".into());
+        pub static TRANSPARENT_KEY: SteelVal = SteelVal::KeywordV("transparent".into());
     }
     #[state(Constant)]
     thread_local! {
-        pub static MUTABLE_KEY: SteelVal = SteelVal::SymbolV("#:mutable".into());
+        pub static MUTABLE_KEY: SteelVal = SteelVal::KeywordV("mutable".into());
     }
     #[state(Constant)]
     thread_local! {
-        pub static FIELDS_KEY: SteelVal = SteelVal::SymbolV("#:fields".into());
+        pub static FIELDS_KEY: SteelVal = SteelVal::KeywordV("fields".into());
     }
     #[state(Constant)]
     thread_local! {
-        pub static EQUALITY_SKIP_KEY: SteelVal = SteelVal::SymbolV("#:equality-skip".into());
+        pub static EQUALITY_SKIP_KEY: SteelVal = SteelVal::KeywordV("equality-skip".into());
     }
     #[state(Remade)]
     thread_local! {
@@ -2306,17 +2306,17 @@ steel_parser::process_state! {
 
             #[cfg(all(feature = "sync", not(feature = "imbl")))]
             let result_options = Gc::new(im::hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
             });
 
             #[cfg(all(feature = "sync", feature = "imbl"))]
             let result_options = Gc::new(steel_imbl::generic_hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
             });
 
             #[cfg(not(feature = "sync"))]
             let result_options = Gc::new(im_rc::hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
             });
 
             map.insert("Ok".into(), result_options.clone());
@@ -2340,21 +2340,21 @@ steel_parser::process_state! {
     thread_local! {
         #[cfg(all(feature = "sync", not(feature = "imbl")))]
         pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Constant)]
     thread_local! {
         #[cfg(all(feature = "sync", feature = "imbl"))]
         pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Constant)]
     thread_local! {
         #[cfg(not(feature = "sync"))]
         pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
-                SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Remade)]
@@ -2395,21 +2395,21 @@ steel_parser::process_state! {
     thread_local! {
         #[cfg(not(feature = "sync"))]
         pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Constant)]
     thread_local! {
         #[cfg(all(feature = "sync", not(feature = "imbl")))]
         pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Constant)]
     thread_local! {
         #[cfg(all(feature = "sync", feature = "imbl"))]
         pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
-            SteelVal::SymbolV("#:transparent".into()) => SteelVal::BoolV(true),
+            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
     #[state(Remade)]

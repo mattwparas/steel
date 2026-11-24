@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 // use steel::interpreter::evaluator::Evaluator;
 // use steel::parser::*;
-use steel::PRELUDE;
 use steel::{steel_vm::engine::Engine, SteelVal};
 
 // use std::collections::HashMap;
@@ -18,7 +17,6 @@ pub fn test_from_files(input_path: &str, output_path: &str) {
 
 pub fn test_lines(input: impl BufRead, output: impl BufRead) {
     let mut evaluator = Engine::new();
-    evaluator.compile_and_run_raw_program(PRELUDE).unwrap();
 
     let io_lines = input.lines().zip(output.lines());
     for (line_in, line_out) in io_lines {

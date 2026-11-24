@@ -68,6 +68,20 @@
     [(_ x) #''other]))
 (assert! (equal? (list (kind a) (kind 1) (kind "s")) '(ident num other)))
 
+;; A written list's span covers its brackets, with an empty list in it too
+(define-syntax (span-of stx)
+  (syntax-case stx ()
+    [(_ a) (let ([span (syntax-span #'a)]) #`(quote #,(- (cadr span) (car span))))]))
+(assert! (equal? (list (span-of (x ())) (span-of ()) (span-of (x #())) (span-of #(1 2))) '(6 2 7 6)))
+
+;; As in Racket, a keyword isn't an identifier, nor is a symbol that isn't syntax
+(assert! (equal? (list (kind #:k) (kind _) (kind ...)) '(other ident ident)))
+(define-syntax (symbol-identifier? stx)
+  (syntax-case stx ()
+    [(_) (if (identifier? 'a) #''yes #''no)]))
+(assert! (equal? (symbol-identifier?) 'no))
+(assert! (equal? (list (identifier? #'a) (identifier? #'#:k) (identifier? 'a)) '(#t #f #f)))
+
 ;; Dotted patterns and improper constants
 (define-syntax (dotted stx)
   (syntax-case stx ()

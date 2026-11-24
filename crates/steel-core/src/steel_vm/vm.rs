@@ -7208,9 +7208,9 @@ pub(crate) fn expand_syntax_case_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Re
                     return res;
                 }
 
-                let interned_index = guard.constant_map.add_or_get(inner.clone());
-                let value = guard.constant_map.get(interned_index);
-                *inner = value;
+                // Its symbols are the interned ones, which `eq?` compares by identity. The
+                // datum itself isn't kept as a constant.
+                *inner = guard.constant_map.intern_symbols(inner.clone());
             }
         }
 

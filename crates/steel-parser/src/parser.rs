@@ -1949,14 +1949,58 @@ impl ASTLowerPass {
         match &head.syn.ty {
             Datum::Identifier(name) => CoreForm::named_head(*name, l)
                 .filter(|_| !self.binders.iter().any(|(bound, _)| bound == name)),
-            other => CoreForm::of(other),
+            // The reader writes a form's name as its keyword, which a local of the name hides.
+            // Once expanded, a keyword is the form.
+            other => CoreForm::of(other).filter(|_| {
+                self.expanded
+                    || !other.core_name().is_some_and(|name| {
+                        let name = InternedString::from(name);
+                        self.binders.iter().any(|(bound, _)| *bound == name)
+                    })
+            }),
+        }
+    }
+
+    // The names a body's defines bind, which hide the core forms in all of the body. Only
+    // names spelled like a core form matter here.
+    fn bind_body_defines(&mut self, body: &[ExprKind]) {
+        for form in body {
+            let name = match form {
+                ExprKind::Define(d) => Some(&d.name),
+                ExprKind::Begin(b) => {
+                    self.bind_body_defines(&b.exprs);
+                    None
+                }
+                ExprKind::List(l) => match self.head_form(l) {
+                    Some(CoreForm::Define) => l.args.get(1).and_then(CoreForm::define_target),
+                    Some(CoreForm::Begin) => {
+                        self.bind_body_defines(&l.args[1..]);
+                        None
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let core_named = name
+                .and_then(ExprKind::atom_identifier)
+                .is_some_and(|name| CoreForm::is_core_spelling(*name));
+            if core_named {
+                self.bind(name.unwrap());
+            }
         }
     }
 
     fn bind(&mut self, binder: &ExprKind) {
         if let ExprKind::Atom(a) = binder {
-            if let Datum::Identifier(name) = a.syn.ty {
-                self.binders.push((name, a.syn.scopes.clone()));
+            match a.syn.ty {
+                Datum::Identifier(name) => self.binders.push((name, a.syn.scopes.clone())),
+                // A binder the reader made a keyword binds the name
+                ref other if !self.expanded => {
+                    if let Some(name) = other.core_name() {
+                        self.binders.push((name.into(), a.syn.scopes.clone()));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2078,6 +2122,11 @@ impl ASTLowerPass {
                 };
 
                 let bound = self.binders.len();
+                if body_start == 2 {
+                    if let Some(body) = value.args.get(2..) {
+                        self.bind_body_defines(body);
+                    }
+                }
                 for index in 0..value.args.len() {
                     let binding = index == 1 && body_start == 2
                         || index == 2
@@ -2139,6 +2188,7 @@ impl ASTLowerPass {
                 for (left, _) in l.bindings.iter() {
                     self.bind(left);
                 }
+                self.bind_body_defines(core::slice::from_ref(&l.body_expr));
                 self.lower(&mut l.body_expr)?;
                 self.binders.truncate(bound);
 
@@ -2156,6 +2206,7 @@ impl ASTLowerPass {
                 for arg in f.args.iter() {
                     self.bind(arg);
                 }
+                self.bind_body_defines(core::slice::from_ref(&f.body));
                 self.lower(&mut f.body)?;
                 self.binders.truncate(bound);
 
@@ -2225,14 +2276,30 @@ pub fn lower_entire_ast(expr: &mut ExprKind) -> Result<()> {
 
 // Like `lower_entire_ast`, for code that has already been macro expanded
 pub fn lower_expanded_ast(expr: &mut ExprKind) -> Result<()> {
+    lower_expanded_ast_binding(expr, &[])
+}
+
+// The two lowerings of a top-level form, where `bound` are the top-level variables spelled like
+// core forms. They hide the forms in every form, as a module's definitions do in Racket.
+pub fn lower_entire_ast_binding(expr: &mut ExprKind, bound: &[InternedString]) -> Result<()> {
+    top_level_lowering(false, bound).lower(expr)
+}
+
+pub fn lower_expanded_ast_binding(expr: &mut ExprKind, bound: &[InternedString]) -> Result<()> {
+    top_level_lowering(true, bound).lower(expr)
+}
+
+fn top_level_lowering(expanded: bool, bound: &[InternedString]) -> ASTLowerPass {
     ASTLowerPass {
         quote_depth: 0,
-        expanded: true,
+        expanded,
         top_level: true,
         in_body: false,
-        binders: Vec::new(),
+        binders: bound
+            .iter()
+            .map(|name| (*name, crate::scopes::ScopeSetId::default()))
+            .collect(),
     }
-    .lower(expr)
 }
 
 #[derive(Debug)]

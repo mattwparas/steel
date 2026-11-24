@@ -16,8 +16,8 @@ use crate::{
         interner::InternedString,
         kernel::{Kernel, Phase1Import},
         parser::{
-            lower_entire_ast, lower_expanded_ast, lower_macro_and_require_definitions,
-            SourcesCollector,
+            lower_entire_ast_binding, lower_expanded_ast_binding,
+            lower_macro_and_require_definitions, SourcesCollector,
         },
     },
     rvals::{AsRefSteelVal, SteelString},
@@ -1428,6 +1428,18 @@ impl Compiler {
         expanded_statements: &mut Vec<ExprKind>,
         path: Option<PathBuf>,
     ) -> Result<()> {
+        // Definitions of names spelled like core forms hide the forms, as variables do
+        let core_definitions =
+            crate::compiler::modules::core_spelled_definitions(expanded_statements);
+        self.top_level_variables
+            .extend(core_definitions.iter().map(|(name, _)| *name));
+        let core_spelled: Vec<InternedString> = self
+            .top_level_variables
+            .iter()
+            .copied()
+            .filter(|x| steel_parser::ast::CoreForm::is_core_spelling(*x))
+            .collect();
+
         // Declared first, so earlier phase 1 code can refer to later definitions
         if let Some(kernel) = self.kernel.as_mut() {
             kernel.load_syntax_transformers(
@@ -1506,6 +1518,7 @@ impl Compiler {
                     )
                     .with_required(required),
                     &self.top_level_variables,
+                    &core_definitions,
                     &self.template_imports,
                 )?;
 
@@ -1533,7 +1546,7 @@ impl Compiler {
                     core::slice::from_mut(expr),
                     &self.template_imports,
                 );
-                lower_entire_ast(expr)?;
+                lower_entire_ast_binding(expr, &core_spelled)?;
 
                 for (module, shadowed_vars) in &self.lifted_macro_environments {
                     if let Some(macro_env) = self.modules().get(module).map(|x| &x.macro_map) {
@@ -1545,6 +1558,8 @@ impl Compiler {
                             &shadowed_vars,
                             Some(source_id),
                             GlobalMap::Map(self.symbol_map.map()),
+                            &self.top_level_variables,
+                            &core_definitions,
                         )?;
                     }
                 }
@@ -1556,7 +1571,7 @@ impl Compiler {
 
             crate::parser::expand_visitor::strip_loaded_procedural_definitions(expr);
             crate::parser::expand_visitor::expand_keyword_arguments(expr)?;
-            lower_expanded_ast(expr)?;
+            lower_expanded_ast_binding(expr, &core_spelled)?;
 
             let by_scopes = crate::compiler::passes::scopes_check::comparing()
                 .then(|| crate::compiler::passes::scopes_check::by_scopes(expr));

@@ -548,9 +548,12 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
                 self.scope.truncate(depth);
             }
 
+            // Only when it's shaped like one: `let` may name another form where the macro is used
             Some(ExprKind::Atom(Atom {
                 syn: SyntaxObject { ty, .. },
-            })) if CoreForm::Let.is(ty) || *ty == Datum::Identifier(*PLAIN_LET) => {
+            })) if (CoreForm::Let.is(ty) || *ty == Datum::Identifier(*PLAIN_LET))
+                && let_shaped(l) =>
+            {
                 let depth = self.scope.len();
 
                 // The bindings aren't in scope in the values, and a named let's name is only in
@@ -562,10 +565,14 @@ impl<'a> VisitorMutRef for RenameIdentifiersVisitor<'a> {
 
                 if let Some(ExprKind::List(pairs)) = l.args.get_mut(bindings) {
                     for pair in &mut pairs.args {
-                        if let ExprKind::List(p) = pair {
-                            if let Some(expr) = p.args.get_mut(1) {
-                                self.visit(expr)
+                        match pair {
+                            ExprKind::List(p) => {
+                                if let Some(expr) = p.args.get_mut(1) {
+                                    self.visit(expr)
+                                }
                             }
+                            // Not a binding, as when `let` names another form where it's used
+                            other => self.visit(other),
                         }
                     }
                 }
@@ -809,5 +816,14 @@ mod rename_visitor_tests {
         let mut visitor = RenameIdentifiersVisitor::new(&[], &[]);
         visitor.visit(&mut pre_condition);
         assert_eq!(pre_condition, post_condition);
+    }
+}
+
+// A let with its bindings in a list, after its name if it has one
+fn let_shaped(l: &super::ast::List) -> bool {
+    match l.args.get(1) {
+        Some(ExprKind::Atom(_)) => matches!(l.args.get(2), Some(ExprKind::List(_))),
+        Some(ExprKind::List(_)) => true,
+        _ => false,
     }
 }

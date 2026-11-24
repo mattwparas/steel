@@ -291,6 +291,23 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
 
 // TODO: Have this take a reference, so we don't have to
 // clone the whole thing
+// A list's or vector's span: where it's written, brackets included, when that holds its items,
+// as in one the code wrote, empty ones too; or else the span of its items, as for one a template
+// built elsewhere. Items with no span at all don't count either way.
+fn list_span(location: Span, items: &[Span]) -> Span {
+    let inside = |item: &Span| {
+        *item == Span::default()
+            || (item.source_id() == location.source_id()
+                && location.start <= item.start
+                && item.end <= location.end)
+    };
+    if location.source_id().is_some() && items.iter().all(inside) {
+        location
+    } else {
+        Span::coalesce_span(items)
+    }
+}
+
 pub struct SyntaxObjectFromExprKind {
     _inside_quote: bool,
 }
@@ -496,7 +513,7 @@ impl VisitorMut for SyntaxObjectFromExprKindRef {
             })
             .collect::<Vec<_>>();
 
-        let span = Span::coalesce_span(&span_vec);
+        let span = list_span(l.location, &span_vec);
 
         // TODO: we're currently erasing the source here... This isn't what we want to do but we don't have
         // a great model to access the source otherwise
@@ -589,6 +606,7 @@ impl VisitorMut for SyntaxObjectFromExprKindRef {
     }
 
     fn visit_vector(&mut self, v: &steel_parser::ast::Vector) -> Self::Output {
+        let location = v.span;
         let raw =
             TryFromExprKindForSteelVal::try_from_expr_kind_quoted(ExprKind::Vector(v.clone()))?;
 
@@ -616,7 +634,7 @@ impl VisitorMut for SyntaxObjectFromExprKindRef {
             })
             .collect::<Vec<_>>();
 
-        let span = Span::coalesce_span(&span_vec);
+        let span = list_span(location, &span_vec);
 
         Ok(Syntax::proto(raw, items.into(), span).into())
     }
@@ -756,6 +774,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
 
     fn visit_list(&mut self, l: super::ast::List) -> Self::Output {
         let list_scopes = l.scopes.clone();
+        let location = l.location;
         let raw = TryFromExprKindForSteelVal::try_from_expr_kind_quoted(ExprKind::List(l.clone()))?;
 
         let (items, span) = if !l.improper {
@@ -775,7 +794,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
                 })
                 .collect::<Vec<_>>();
 
-            let span = Span::coalesce_span(&span_vec);
+            let span = list_span(location, &span_vec);
 
             let items: SteelVal = items.into();
 
@@ -809,7 +828,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
                 .reduce(|cdr, car| crate::values::lists::Pair::cons(car, cdr).into())
                 .unwrap();
 
-            let span = Span::coalesce_span(&span_vec);
+            let span = list_span(location, &span_vec);
 
             (pair, span)
         };
@@ -875,6 +894,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
     }
 
     fn visit_vector(&mut self, v: steel_parser::ast::Vector) -> Self::Output {
+        let location = v.span;
         let raw =
             TryFromExprKindForSteelVal::try_from_expr_kind_quoted(ExprKind::Vector(v.clone()))?;
 
@@ -901,7 +921,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
             })
             .collect::<Vec<_>>();
 
-        let span = Span::coalesce_span(&span_vec);
+        let span = list_span(location, &span_vec);
 
         Ok(Syntax::proto(raw, items.into(), span).into())
     }

@@ -68,23 +68,25 @@ impl Span {
     }
 
     pub fn coalesce_span(spans: &[Span]) -> Span {
-        let span = spans.first();
-        if let Some(span) = span {
-            let mut span = *span;
-            for s in spans {
-                if s.start() < span.start() {
-                    span = Span::new(s.start(), span.end(), span.source_id);
-                }
-                if s.end() > span.end() {
-                    span = Span::new(span.start(), s.end(), span.source_id);
-                }
-            }
-            // Spans the reader made have no source id, so take the first one that has one
-            span.source_id = spans.iter().find_map(|s| s.source_id);
-            span
-        } else {
-            Span::new(0, 0, None)
+        // A default span says nothing about where the others are, so it doesn't pull the start
+        // back to 0, unless there's nothing else
+        let known = |s: &&Span| **s != Span::default();
+        let mut iter = spans.iter().filter(known).peekable();
+        if iter.peek().is_none() {
+            return spans.first().copied().unwrap_or_default();
         }
+        let mut span = **iter.peek().unwrap();
+        for s in iter {
+            if s.start() < span.start() {
+                span = Span::new(s.start(), span.end(), span.source_id);
+            }
+            if s.end() > span.end() {
+                span = Span::new(span.start(), s.end(), span.source_id);
+            }
+        }
+        // Spans the reader made have no source id, so take the first one that has one
+        span.source_id = spans.iter().find_map(|s| s.source_id);
+        span
     }
 }
 

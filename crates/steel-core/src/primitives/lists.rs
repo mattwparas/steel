@@ -1112,7 +1112,7 @@ pub fn plist_check_keywords(
 
         if !declared
             .iter()
-            .any(|x| matches!(x, SteelVal::SymbolV(s) if s.as_str() == name))
+            .any(|x| matches!(x, SteelVal::KeywordV(s) if name.strip_prefix("#:") == Some(s.as_str())))
         {
             stop!(Generic => format!(
                 "{}: procedure does not expect an argument with given keyword: {}",

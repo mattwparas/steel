@@ -84,13 +84,15 @@
 
 ;; An identifier, not a literal or a keyword
 (define (identifier? stx)
-  (define name (identifier-name stx))
-  (and name (not (starts-with? (symbol->string name) "#:"))))
+  (and (identifier-name stx) #t))
 
 ;; A keyword, as in a call's keyword arguments (#:key)
 (define (keyword-syntax? stx)
-  (define name (identifier-name stx))
-  (and name (starts-with? (symbol->string name) "#:")))
+  (keyword? (if (syntax? stx) (syntax-e stx) stx)))
+
+;; An identifier's name, or a keyword, or #f
+(define (keyword-or-name stx)
+  (or (identifier-name stx) (let ([e (if (syntax? stx) (syntax-e stx) stx)]) (and (keyword? e) e))))
 
 ;; The primitive a call's head names, as a string without `#%prim.`: a
 ;; `#%prim.` name, or a name nothing in the program binds. #f otherwise. By
@@ -558,7 +560,7 @@
     (let loop ([items items])
       (cond
         [(null? items) #f]
-        [(and (equal? (identifier-name (car items)) key)
+        [(and (equal? (keyword-or-name (car items)) key)
               (or (not keyword-only) (keyword-syntax? (car items))))
          (if (pair? (cdr items)) (cadr items) #f)]
         [else (loop (cdr items))])))
@@ -605,7 +607,7 @@
                  (and items
                       (begin
                         (use! (identifier-name list-name))
-                        (or (value-of-key items (identifier-name key) #f) default))))]
+                        (or (value-of-key items (keyword-or-name key) #f) default))))]
               [_ #f])]
            [(equal? getter '#%prim.plist-try-get-positional-arg)
             (match-syntax value
@@ -658,11 +660,12 @@
       (match-syntax function-name
         [(list 'quote quoted) (written quoted)]
         [_ (written function-name)]))
-    (define key-name (symbol->string (identifier-name key)))
+    (define key-name
+      (let ([k (keyword-or-name key)]) (if (keyword? k) (string-append "#:" (keyword->string k)) (symbol->string k))))
     (let loop ([items items])
       (cond
         [(null? items) (call-error value (string-append name " : Key not found: " key-name))]
-        [(and (keyword-syntax? (car items)) (equal? (identifier-name (car items)) (identifier-name key)))
+        [(and (keyword-syntax? (car items)) (equal? (keyword-or-name (car items)) (keyword-or-name key)))
          (if (pair? (cdr items))
              (cadr items)
              (call-error value (string-append name " : Missing value for key: " key-name)))]
@@ -692,7 +695,7 @@
               (and items
                    (begin
                      (use! (identifier-name list-name))
-                     (or (value-of-key items (identifier-name which) #f) otherwise))))]
+                     (or (value-of-key items (keyword-or-name which) #f) otherwise))))]
            [else #f]))]
       [_ #f]))
 
@@ -709,7 +712,7 @@
                 (cond
                   [(null? items) (datum->syntax stx #t)]
                   [(keyword-syntax? (car items))
-                   (let* ([keyword (identifier-name (car items))]
+                   (let* ([keyword (keyword-or-name (car items))]
                           [undeclared (not (ormap-name keyword declared))])
                      (if (or undeclared (member keyword seen))
                          (let ([given (append (list '#%prim.list (car items) #f)
@@ -722,7 +725,7 @@
       [_ #f]))
 
   (define (ormap-name name items)
-    (and (pair? items) (or (equal? (identifier-name (car items)) name) (ormap-name name (cdr items)))))
+    (and (pair? items) (or (equal? (keyword-or-name (car items)) name) (ormap-name name (cdr items)))))
 
   (define (core-form? stx)
     (match-syntax stx

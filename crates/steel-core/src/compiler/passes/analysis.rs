@@ -5260,6 +5260,37 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
 type BoxedCallSiteModifier<'a> =
     MutateCallSitesNonGlobal<'a, Box<dyn FnMut(&Analysis, &mut ExprKind)>>;
 
+// Whether a call to one of some functions, by name or through the box holding it, passes a
+// number of arguments it doesn't take
+struct WrongArityCall<'r> {
+    arities: &'r FxHashMap<InternedString, (usize, bool)>,
+    found: bool,
+}
+
+impl<'a> VisitorMutUnitRef<'a> for WrongArityCall<'_> {
+    fn visit_list(&mut self, l: &'a List) {
+        let callee = match l.args.first() {
+            Some(ExprKind::Atom(a)) => a.ident(),
+            Some(ExprKind::List(f)) if f.first_ident().copied() == Some(*UNBOX) => {
+                f.second_ident()
+            }
+            _ => None,
+        };
+        if let Some(&(params, rest)) = callee.and_then(|x| self.arities.get(x)) {
+            let given = l.args.len() - 1;
+            let takes = if rest {
+                given + 1 >= params
+            } else {
+                given == params
+            };
+            self.found |= !takes;
+        }
+        for x in &l.args {
+            self.visit(x);
+        }
+    }
+}
+
 struct LiftClosuresToGlobalScope<'a> {
     analysis: &'a Analysis,
     lifted_functions: Vec<ExprKind>,
@@ -5426,6 +5457,36 @@ impl<'a> LiftClosuresToGlobalScope<'a> {
                 if escape_checker.check_let(l) {
                     if crate::config::config().lift_debug {
                         eprintln!("LIFT BAIL: check_let escape");
+                    }
+                    return;
+                }
+            }
+
+            // A call with the wrong number of arguments has to fail with the function's own
+            // arity, which the captures lifting adds to its parameters would change
+            {
+                let mut arities = FxHashMap::default();
+                for (variable, expression) in l.bindings.iter() {
+                    if let (Some(name), ExprKind::LambdaFunction(f)) =
+                        (variable.atom_identifier(), expression)
+                    {
+                        if let Some(index) = group.iter().position(|x| x == name) {
+                            let arity = (f.args.len(), f.rest);
+                            arities.insert(*name, arity);
+                            if let Some(boxed) = group_boxes.get(index) {
+                                arities.insert(*boxed, arity);
+                            }
+                        }
+                    }
+                }
+                let mut calls = WrongArityCall {
+                    arities: &arities,
+                    found: false,
+                };
+                calls.visit_let(l);
+                if calls.found {
+                    if crate::config::config().lift_debug {
+                        eprintln!("LIFT BAIL: a call with the wrong number of arguments");
                     }
                     return;
                 }

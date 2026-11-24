@@ -401,6 +401,34 @@ impl Phase1Expander<'_> {
     }
 }
 
+// The forms the phase 1 expander reads by their names, which a binding of the name hides
+fn is_form_name(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "let"
+            | "return!"
+            | "begin"
+            | "lambda"
+            | "quote"
+            | "define-syntax"
+            | "set!"
+            | "require"
+            | "let*"
+                | "letrec"
+                | "letrec*"
+                | "%plain-let"
+                | "define"
+                | "syntax-case"
+                | "with-syntax"
+                | "case"
+                | "syntax-rules"
+                | "quasiquote"
+                | "quasisyntax"
+                | "syntax"
+                | "quote-syntax"
+        )
+}
+
 // The form isn't inside any clause, so it runs with no pattern variables bound
 fn without_patterns(l: &mut super::ast::List) {
     let form = core::mem::replace(l, super::ast::List::new(ThinVec::new()));
@@ -653,6 +681,23 @@ impl VisitorMutRef for Phase1Expander<'_> {
     fn visit(&mut self, expr: &mut ExprKind) -> Result<()> {
         crate::compiler::passes::with_stack(|| {
             if let ExprKind::List(l) = expr {
+                // The reader writes the core forms' names as keywords. One a phase 1 binding
+                // of its name hides is that binding's, as an identifier: a variable, a local,
+                // or a macro from a module required for syntax, which all shadow the language.
+                if let Some(head) = l.args.first_mut().and_then(ExprKind::atom_syntax_object_mut) {
+                    if let Some(name) = head.ty.core_name().filter(|_| !head.unresolved) {
+                        let name = InternedString::from(name);
+                        // The language's own macro for the form is the form
+                        if self.is_local(&name)
+                            || self.renames.contains_key(&name)
+                            || self.macros.get(&name).is_some_and(|m| !m.is_core())
+                            || self.procedural.contains_key(&name)
+                        {
+                            head.ty = Datum::Identifier(name);
+                        }
+                    }
+                }
+
                 let head = l.first().and_then(ExprKind::atom_syntax_object);
 
                 let template = head.is_some_and(|x| x.unresolved);
@@ -660,8 +705,10 @@ impl VisitorMutRef for Phase1Expander<'_> {
                 if let Some((name, span)) =
                     head.and_then(|x| x.ty.identifier().map(|name| (*name, x.span)))
                 {
-                    // A local of the same name hides the macro, unless a template wrote it
-                    let hidden = self.is_local(&name) && !template;
+                    // A local or phase 1 variable of the same name hides the macro, as the
+                    // module's bindings shadow its language, unless a template wrote it
+                    let hidden = !template
+                        && (self.is_local(&name) || self.renames.contains_key(&name));
 
                     if let Some((environment, real)) =
                         self.procedural.get(&name).filter(|_| !hidden).cloned()
@@ -705,6 +752,11 @@ impl VisitorMutRef for Phase1Expander<'_> {
                         self.visit_expansion(&mut expanded, span)?;
                         *expr = expanded;
                         return Ok(());
+                    }
+
+                    // A phase 1 variable or local of the name of a form is called, not the form
+                    if hidden && is_form_name(name.resolve()) {
+                        return l.args.iter_mut().try_for_each(|x| self.visit(x));
                     }
                 }
 
@@ -1127,8 +1179,9 @@ fn instance_code(
     }
 
     // The defmacros are locals because they keep the names the module uses for them
+    // The core form, whatever `let` means where the code runs
     let mut body = thin_vec![
-        ExprKind::ident("let"),
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Let))),
         ExprKind::List(super::ast::List::new(ThinVec::new()))
     ];
 
@@ -1267,19 +1320,62 @@ pub(crate) fn rename_template_binders(
     expr: &mut ExprKind,
     introduction: steel_parser::scopes::Scope,
 ) {
-    struct Binders(FxHashSet<InternedString>, steel_parser::scopes::Scope);
+    rename_binders(core::slice::from_mut(expr), false, &|syn| {
+        syn.scopes
+            .contains(introduction)
+            .then(|| introduction.time().to_string())
+    });
+}
 
-    impl Binders {
+// The same once transformer code is expanded, for the binders any template wrote, by all the
+// introduction scopes they have. A binder another macro made from a template's name, and the
+// template's references to it, have the same ones wherever they ended up.
+// Top-level definitions are the module's at phase 1, which other forms refer to, so
+// `top_level` keeps their names.
+pub(crate) fn rename_introduced_binders(exprs: &mut [ExprKind], top_level: bool) {
+    rename_binders(exprs, top_level, &|syn| {
+        let introductions: Vec<String> = syn
+            .scopes
+            .scopes()
+            .iter()
+            .filter(|x| x.is_introduction())
+            .map(|x| x.time().to_string())
+            .collect();
+        (!introductions.is_empty()).then(|| introductions.join("."))
+    });
+}
+
+// Renames the code's own local binders spelled like core forms, and their references. Phase 1
+// code is compiled from data in places, where a lowered `lambda` and a local named `lambda`
+// are both `(lambda ...)`, and a template's `lambda` is the form wherever it lands.
+pub(crate) fn rename_core_spelled_binders(exprs: &mut [ExprKind], top_level: bool) {
+    rename_binders(exprs, top_level, &|syn| {
+        let core_spelled = syn
+            .ty
+            .identifier()
+            .is_some_and(|x| steel_parser::ast::CoreForm::is_core_spelling(*x));
+        let introduced = syn.scopes.scopes().iter().any(|x| x.is_introduction());
+        (core_spelled && !introduced).then(|| "local".to_owned())
+    });
+}
+
+// Renames the binders `key` gives a key, and the references with the same name and key
+type BinderKey<'a> = &'a dyn Fn(&SyntaxObject) -> Option<String>;
+
+fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
+    struct Binders<'k>(FxHashSet<(InternedString, String)>, BinderKey<'k>);
+
+    impl Binders<'_> {
         fn bind(&mut self, expr: &ExprKind) {
             if let Some(syn) = expr.atom_syntax_object() {
-                if let (Some(name), true) = (syn.ty.identifier(), syn.scopes.contains(self.1)) {
-                    self.0.insert(*name);
+                if let (Some(name), Some(key)) = (syn.ty.identifier(), (self.1)(syn)) {
+                    self.0.insert((*name, key));
                 }
             }
         }
     }
 
-    impl<'a> VisitorMutUnitRef<'a> for Binders {
+    impl<'a> VisitorMutUnitRef<'a> for Binders<'_> {
         fn visit_lambda_function(&mut self, l: &'a LambdaFunction) {
             l.args.iter().for_each(|x| self.bind(x));
             self.visit(&l.body);
@@ -1310,11 +1406,23 @@ pub(crate) fn rename_template_binders(
                 Some(Datum::Let) => Some("let"),
                 Some(Datum::Lambda) => Some("lambda"),
                 Some(Datum::Define) => Some("define"),
-                _ => form_name(l),
+                // A module's template writes the stdlib's forms under its prefix, and the
+                // module's own definitions of those names under it too
+                _ => form_name(l)
+                    .filter(|x| !crate::compiler::modules::names_own_definition(x))
+                    .map(crate::parser::expand_visitor::unmangled),
             };
             match head {
                 Some("let" | "let*" | "letrec" | "letrec*") => {
-                    if let Some(ExprKind::List(bindings)) = l.args.get(1) {
+                    // A named let binds its name too
+                    let bindings = match l.args.get(1) {
+                        Some(name @ ExprKind::Atom(_)) => {
+                            self.bind(name);
+                            l.args.get(2)
+                        }
+                        bindings => bindings,
+                    };
+                    if let Some(ExprKind::List(bindings)) = bindings {
                         for binding in bindings.args.iter() {
                             if let Some(name) = binding.list().and_then(|x| x.args.first()) {
                                 self.bind(name);
@@ -1339,13 +1447,16 @@ pub(crate) fn rename_template_binders(
         }
     }
 
-    struct Rename<'a>(&'a FxHashSet<InternedString>, steel_parser::scopes::Scope);
+    struct Rename<'a, 'k>(&'a FxHashSet<(InternedString, String)>, BinderKey<'k>);
 
-    impl VisitorMutRefUnit for Rename<'_> {
+    impl VisitorMutRefUnit for Rename<'_, '_> {
         fn visit_atom(&mut self, a: &mut Atom) {
+            let Some(key) = (self.1)(&a.syn) else {
+                return;
+            };
             if let Datum::Identifier(name) = &mut a.syn.ty {
-                if self.0.contains(name) && a.syn.scopes.contains(self.1) {
-                    *name = format!("##{}#{}", name.resolve(), self.1.time()).into();
+                if self.0.contains(&(*name, key.clone())) {
+                    *name = format!("##{}#{}", name.resolve(), key).into();
                 }
             }
         }
@@ -1363,10 +1474,20 @@ pub(crate) fn rename_template_binders(
         }
     }
 
-    let mut binders = Binders(FxHashSet::default(), introduction);
-    VisitorMutUnitRef::visit(&mut binders, expr);
+    let mut binders = Binders(FxHashSet::default(), key);
+    for expr in exprs.iter() {
+        VisitorMutUnitRef::visit(&mut binders, expr);
+    }
+    if top_level {
+        let mut names = Vec::new();
+        exprs.iter().for_each(|x| phase1_definitions(x, &mut names));
+        binders.0.retain(|(name, _)| !names.contains(name));
+    }
     if !binders.0.is_empty() {
-        Rename(&binders.0, introduction).visit(expr);
+        let mut rename = Rename(&binders.0, key);
+        for expr in exprs.iter_mut() {
+            rename.visit(expr);
+        }
     }
 }
 
@@ -2507,13 +2628,21 @@ impl Kernel {
 
         exprs_buffer.reverse();
 
+        // The environment's phase 1 variables hide the language's macros in all its phase 1
+        // code. They're renamed to their globals later, so here each names itself.
+        let mut hiding: FxHashMap<InternedString, InternedString> = self
+            .phase1_variables(&environment)
+            .into_keys()
+            .map(|x| (x, x))
+            .collect();
+        let mut defined = Vec::new();
+        for (_, expr) in exprs_buffer.iter() {
+            phase1_definitions(expr, &mut defined);
+        }
+        hiding.extend(defined.into_iter().map(|x| (x, x)));
+
         for (_, expr) in exprs_buffer.iter_mut() {
-            self.expand_phase1(
-                &environment,
-                core::slice::from_mut(expr),
-                &FxHashMap::default(),
-                None,
-            )?;
+            self.expand_phase1(&environment, core::slice::from_mut(expr), &hiding, None)?;
         }
 
         // The kernel's own macros, like struct, don't exist where phase 1 code runs, so they're
@@ -3253,10 +3382,9 @@ impl Kernel {
             .unwrap_or_default();
 
         let mut result = Ok(());
+        let body = locals.is_some();
 
         {
-            let body = locals.is_some();
-
             let mut expander = Phase1Expander {
                 macros: &macros,
                 procedural: &procedural,
@@ -3284,6 +3412,9 @@ impl Kernel {
 
         result?;
 
+        rename_introduced_binders(exprs, !body);
+        rename_core_spelled_binders(exprs, !body);
+
         if let Some(prefixes) = self.phase1_renames.get(environment) {
             if !prefixes.is_empty() {
                 for expr in exprs.iter_mut() {
@@ -3310,26 +3441,22 @@ impl Kernel {
             return Ok(name.clone());
         }
 
-        let Some(program) = self
-            .transformers
-            .programs
-            .read()
-            .unwrap()
-            .get(environment)
-            .cloned()
-        else {
-            return Ok(environment.to_owned());
-        };
-
-        // With no state at phase 1, every module can use the defining module's macros
+        // With no state at phase 1, every module can use the defining module's macros. Decided
+        // before taking a copy of the program, which most calls don't need.
         let is_defmacro = |x: &ExprKind| x.list().and_then(|l| l.first_ident()) == Some(&*DEFMACRO);
-
-        if program.for_syntax.is_empty()
-            && program.imports.is_empty()
-            && program.forms.iter().all(is_defmacro)
-        {
-            return Ok(environment.to_owned());
-        }
+        let program = {
+            let programs = self.transformers.programs.read().unwrap();
+            match programs.get(environment) {
+                Some(program)
+                    if !(program.for_syntax.is_empty()
+                        && program.imports.is_empty()
+                        && program.forms.iter().all(is_defmacro)) =>
+                {
+                    program.clone()
+                }
+                _ => return Ok(environment.to_owned()),
+            }
+        };
 
         // The variables it imports come from the instances the same module gets
         let mut imported = FxHashMap::default();
@@ -3946,6 +4073,17 @@ impl Kernel {
         }
 
         let span = get_span(&expr);
+        // Where the macro's name is written, which output with no location of its own gets, as
+        // a syntax-rules template's atoms do
+        let head_span = match &expr {
+            ExprKind::List(l) => l
+                .first()
+                .and_then(|x| x.atom_syntax_object())
+                .map(|x| x.span),
+            _ => None,
+        }
+        .filter(|x| x.source_id().is_some())
+        .unwrap_or(span);
 
         let mut expr = expr;
 
@@ -4043,6 +4181,7 @@ impl Kernel {
         let finish = Finish {
             ident: *ident,
             span,
+            head_span,
             use_site,
             in_environment,
             environment: environment.to_string(),
@@ -4080,6 +4219,7 @@ impl Kernel {
         let Finish {
             ident,
             span,
+            head_span,
             use_site,
             in_environment,
             environment,
@@ -4132,7 +4272,7 @@ impl Kernel {
                 }
             }
 
-            UseSite(span).visit(expr);
+            UseSite(head_span).visit(expr);
 
             // Free names of a macro defined outside any function refer to globals
             let captures = self.local_macros.get(ident).cloned();
@@ -4183,6 +4323,7 @@ pub(crate) struct Suspension {
 struct Finish {
     ident: InternedString,
     span: steel_parser::span::Span,
+    head_span: steel_parser::span::Span,
     use_site: steel_parser::scopes::Scope,
     in_environment: bool,
     environment: String,

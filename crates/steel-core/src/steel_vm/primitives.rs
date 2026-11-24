@@ -3782,6 +3782,8 @@ fn syntax_module() -> BuiltInModule {
         .register_native_fn_definition(RAW_SYNTAX_TO_DATUM_DEFINITION)
         .register_native_fn_definition(KERNEL_SYNTAX_TO_DATUM_DEFINITION)
         .register_native_fn_definition(KERNEL_SYNTAX_E_DEFINITION)
+        .register_fn("#%syntax-spans", crate::rvals::syntax_spans)
+        .register_fn("#%with-spans", crate::rvals::with_spans)
         .register_fn("syntax-loc", crate::rvals::Syntax::syntax_loc)
         .register_fn("syntax/loc", crate::rvals::Syntax::new)
         .register_fn("#%datum->syntax", datum_to_syntax)
@@ -3875,6 +3877,11 @@ fn syntax_module() -> BuiltInModule {
             "#%syntax/hygienic",
             crate::parser::kernel::hygienic_macro_input,
         )
+        // A keyword argument's marker, which code made into data has for its keywords
+        .register_fn("#%keyword-marker?", |x: SteelVal| match &x {
+            SteelVal::SymbolV(s) => crate::rvals::keyword_argument_symbol(s).is_some(),
+            _ => false,
+        })
         .register_fn("syntax-span", crate::rvals::Syntax::syntax_loc)
         .register_fn("span-file-id", |span: Span| span.source_id.map(|x| x.0))
         .register_native_fn_definition(SYNTAX_RAW_DEFINITION)

@@ -231,7 +231,7 @@
 (define (option-arguments hm keys)
   (apply append
          (map (lambda (k)
-                (list (if (symbol? k)
+                (list (if (or (symbol? k) (keyword? k))
                           (list 'quote k)
                           k)
                       (hash-ref hm k)))
@@ -261,8 +261,11 @@
 (define (transparent-keyword? x)
   (equal? x '#:transparent))
 
+;; Syntax for a symbol, as in Racket: not a keyword, whose datum is a symbol here too
 (define (identifier? x)
-  (symbol? (syntax-e x)))
+  (and (syntax? x)
+       (let ([e (syntax-e x)])
+         (and (symbol? e) (not (#%keyword-marker? e))))))
 
 ;; The elements of syntax for a list, or #f
 (define (syntax->list x)
@@ -270,18 +273,23 @@
     (if (list? e) e #f)))
 
 ;; The same name with the same scopes
+;; As in Racket, comparing anything but identifiers is an error
+(define (#%expect-identifier who x)
+  (unless (identifier? x)
+    (error! (string-append (symbol->string who) ": contract violation, expected: identifier?, given:")
+            x)))
+
 (define (bound-identifier=? a b)
-  (and (identifier? a)
-       (identifier? b)
-       (eq? (syntax-e a) (syntax-e b))
-       (#%syntax-same-scopes? a b)))
+  (#%expect-identifier 'bound-identifier=? a)
+  (#%expect-identifier 'bound-identifier=? b)
+  (and (eq? (syntax-e a) (syntax-e b)) (#%syntax-same-scopes? a b)))
 
 ;; Whether they refer to the same binding where they're used. An imported name can be spelled
 ;; differently.
 (define (free-identifier=? a b)
-  (and (identifier? a)
-       (identifier? b)
-       (#%syntax-same-binding? a b)))
+  (#%expect-identifier 'free-identifier=? a)
+  (#%expect-identifier 'free-identifier=? b)
+  (#%syntax-same-binding? a b))
 
 ;; Fresh identifiers, one for each element of a syntax list
 (define (generate-temporaries stx)
@@ -324,7 +332,7 @@
 
 (define (spec-name? x)
   (let ([x (syntax-e x)])
-    (and (symbol? x) (not (starts-with? (symbol->string x) "#:")))))
+    (symbol? x)))
 
 (define (spec-pair? x)
   (let ([names (syntax-e x)])
@@ -862,7 +870,7 @@
     [(and (list? (car clauses)) (pair? (car (car clauses)))) (#%list-patterns? (cdr clauses))]
     [else #f]))
 
-(define (parse-def-syntax stx phase1-env)
+(define (parse-def-syntax stx phase1-env [spans #f])
 
   ;; Name of the function
   (define name-expr (list-ref stx 1))
@@ -957,7 +965,8 @@
      (define generated-match-function
        `(#%syntax-case-transformer ,(symbol->string gensym-name) ,generated-function-name))
 
-     (eval expansion-func)
+     ;; Compiled with where its code is written, so errors in it point there
+     (eval (if spans (#%with-spans expansion-func spans) expansion-func))
 
      ;; Another module that uses the macro builds its own transformer from this
      (#%record-phase1-transformer! phase1-env
@@ -995,14 +1004,14 @@
           (append (list 'define-syntax (cons name-expr (cadr lambda-expr))) list-of-expressions))
 
         ;; Body exprs
-        (parse-def-syntax lowered-expression phase1-env)]
+        (parse-def-syntax lowered-expression phase1-env spans)]
 
        ;; A set! transformer, which a `set!` of the name is given to too
        [(and (list? lambda-expr)
              (member (car lambda-expr) '(make-set!-transformer make-variable-transformer))
              (= (length lambda-expr) 2))
         (#%register-set!-transformer! (symbol->string name-expr))
-        (parse-def-syntax (list 'define-syntax name-expr (cadr lambda-expr)) phase1-env)]
+        (parse-def-syntax (list 'define-syntax name-expr (cadr lambda-expr)) phase1-env spans)]
 
        [(and (list? lambda-expr) (equal? (car lambda-expr) 'syntax-rules))
 
@@ -1012,7 +1021,7 @@
           (append (list 'define-syntax (cons name-expr '(stx)))
                   (list (append (list 'syntax-case 'stx rules) (drop lambda-expr 2)))))
 
-        (parse-def-syntax lowered-expression phase1-env)]
+        (parse-def-syntax lowered-expression phase1-env spans)]
 
        ;; Any other expression that makes a transformer, like a let around a lambda or a call
        ;; of a phase 1 function. It's evaluated once, at the first use.
@@ -1022,7 +1031,8 @@
                                 (list name-expr '#%transformer-input)
                                 (list (list '#%transformer-once key (list 'lambda '() lambda-expr))
                                       '#%transformer-input))
-                          phase1-env)])]
+                          phase1-env
+                          spans)])]
 
     [else (error "internal compilation error")]))
 
@@ -1034,7 +1044,8 @@
  ; (stdout-simple-displayln unwrapped)
  (define originating-file (syntax-originating-file expression))
  (define env (or originating-file "default"))
- (define func (parse-def-syntax unwrapped (#%phase1-environment env)))
+ (define func
+   (parse-def-syntax unwrapped (#%phase1-environment env) (#%syntax-spans expression unwrapped)))
  ; (define func
  ;   (if (and (list? unwrapped) (not (empty? unwrapped)) (equal? (car unwrapped) 'begin))
  ;       (parse-def-syntax (cdr unwrapped))

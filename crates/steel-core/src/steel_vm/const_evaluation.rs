@@ -356,7 +356,7 @@ impl<'a> ConstantEvaluator<'a> {
             ExprKind::Atom(Atom { syn, .. }) => self.eval_atom(syn),
             ExprKind::Quote(q) => {
                 let inner = &q.expr;
-                TryFromExprKindForSteelVal::try_from_expr_kind(inner.clone()).ok()
+                TryFromExprKindForSteelVal::try_from_expr_kind_quoted(inner.clone()).ok()
             }
             _ => None,
         }

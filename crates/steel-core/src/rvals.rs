@@ -751,6 +751,12 @@ impl ast::TryFromSteelValVisitorForExprKind {
             Ok(ExprKind::List(l)) if l.scopes.is_empty() => l.scopes = value.scopes.clone(),
             _ => {}
         }
+        // A list keeps where it's written, whichever way it was converted
+        if let Ok(ExprKind::List(l)) = &mut expr {
+            if l.location.source_id().is_none() && value.span.source_id().is_some() {
+                l.location = value.span;
+            }
+        }
 
         expr
     }
@@ -800,8 +806,8 @@ impl ast::TryFromSteelValVisitorForExprKind {
                 span,
             )))),
 
-            SymbolV(x) if x.starts_with("#:") => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
-                Datum::Keyword(x.as_str().into()),
+            KeywordV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::new(
+                Datum::Keyword(keyword_spelling(x).into()),
                 span,
             )))),
             SymbolV(x) if keyword_argument_symbol(x).is_some() => {
@@ -1455,6 +1461,9 @@ pub enum SteelVal {
     // A struct whose fields can be assigned. Laid out like CustomStruct, but
     // owned by the heap, since assignment can make a cycle.
     MutableStruct(crate::values::structs::MutableStructRef),
+    // A keyword, `#:k`, by its name without the `#:`. Not a symbol, as in Racket: the symbol
+    // spelled `#:k` is another value.
+    KeywordV(SteelString),
 }
 
 impl Clone for SteelVal {
@@ -1501,6 +1510,7 @@ impl Clone for SteelVal {
             Complex(gc) => SteelVal::Complex(gc.clone()),
             ByteVector(steel_byte_vector) => SteelVal::ByteVector(steel_byte_vector.clone()),
             FlatVector(gc) => SteelVal::FlatVector(Gc::clone(gc)),
+            KeywordV(name) => SteelVal::KeywordV(name.clone()),
         }
     }
 }
@@ -2092,6 +2102,8 @@ impl SteelVal {
             (StringV(l), StringV(r)) => crate::gc::Shared::ptr_eq(l, r),
             (FuncV(l), FuncV(r)) => *l as usize == *r as usize,
             (SymbolV(l), SymbolV(r)) => crate::gc::Shared::ptr_eq(l, r),
+            // Keywords are interned in Racket. Two with one name are the same keyword here too.
+            (KeywordV(l), KeywordV(r)) => l == r,
             (SteelVal::Custom(l), SteelVal::Custom(r)) => Gc::ptr_eq(l, r),
             (HashMapV(l), HashMapV(r)) => Gc::ptr_eq(&l.0, &r.0),
             (HashSetV(l), HashSetV(r)) => Gc::ptr_eq(&l.0, &r.0),
@@ -2622,6 +2634,7 @@ impl Hash for SteelVal {
             StringV(s) => s.hash(state),
             FuncV(s) => s.hash(state),
             SymbolV(sym) => sym.hash(state),
+            KeywordV(name) => name.hash(state),
             #[cfg(feature = "custom-hash")]
             Custom(v) => match v.read().try_as_dyn_hash() {
                 Some(x) => x.dyn_hash(state),
@@ -3017,8 +3030,10 @@ impl SteelVal {
     pub const BYTEVECTOR_TAG: u8 = 36;
     pub const FLAT_VECTOR_TAG: u8 = 37;
     pub const MUTABLE_STRUCT_TAG: u8 = 38;
+    pub const KEYWORD_TAG: u8 = 39;
 
-    pub const SPECIAL_RC_TAGS: [u8; 25] = [
+    pub const SPECIAL_RC_TAGS: [u8; 26] = [
+        SteelVal::KEYWORD_TAG,
         SteelVal::MUTABLE_STRUCT_TAG,
         SteelVal::CLOSURE_TAG,
         SteelVal::VECTOR_TAG,
@@ -3247,6 +3262,16 @@ pub(crate) fn keyword_argument_name(value: &SteelVal) -> Option<&str> {
         SteelVal::SymbolV(s) => keyword_argument_symbol(s),
         _ => None,
     }
+}
+
+/// The keyword value a keyword, written `#:k`, is
+pub(crate) fn keyword_value(spelled: &str) -> SteelVal {
+    SteelVal::KeywordV(spelled.strip_prefix("#:").unwrap_or(spelled).into())
+}
+
+/// How a keyword value is written, `#:k`
+pub(crate) fn keyword_spelling(name: &str) -> String {
+    format!("#:{name}")
 }
 
 /// The keyword a keyword argument's symbol passes
@@ -3718,4 +3743,104 @@ mod or_else_tests {
         assert_eq!(list(&f), list(&f));
         assert_ne!(list(&f), list(&g));
     }
+}
+
+/// Where the lists of a datum taken from syntax were written, so code built from the datum
+/// can be compiled with them: the kernel reads `define-syntax` forms as data, and its errors
+/// would otherwise point at the whole form
+pub(crate) struct DatumSpans {
+    // A list's span, and its elements'
+    spans: rustc_hash::FxHashMap<(usize, usize), (Span, Vec<Option<Span>>)>,
+    // Keeps the lists, so their addresses aren't reused while this is alive
+    _lists: Vec<List<SteelVal>>,
+}
+
+impl Custom for DatumSpans {}
+
+fn list_key(l: &List<SteelVal>) -> (usize, usize) {
+    (l.as_ptr_usize(), l.elements_as_ptr_usize())
+}
+
+impl DatumSpans {
+    /// Pairs the lists of `datum`, made from `syntax`, with where they're written
+    pub(crate) fn of(syntax: &SteelVal, datum: &SteelVal) -> DatumSpans {
+        fn walk(syntax: &SteelVal, span: Option<Span>, datum: &SteelVal, out: &mut DatumSpans) {
+            match (syntax, datum) {
+                (SyntaxObject(s), _) => walk(&s.syntax, Some(s.span), datum, out),
+                (ListV(written), ListV(l)) if !l.is_empty() && written.len() == l.len() => {
+                    if let Some(span) = span.filter(|x| x.source_id().is_some()) {
+                        let elements = written
+                            .iter()
+                            .map(|x| match x {
+                                SyntaxObject(s) if s.span.source_id().is_some() => Some(s.span),
+                                _ => None,
+                            })
+                            .collect();
+                        out.spans.insert(list_key(l), (span, elements));
+                        out._lists.push(l.clone());
+                    }
+                    for (s, d) in written.iter().zip(l.iter()) {
+                        walk(s, None, d, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = DatumSpans {
+            spans: Default::default(),
+            _lists: Vec::new(),
+        };
+        walk(syntax, None, datum, &mut out);
+        out
+    }
+
+    /// `value` with each list that's one of these wrapped in syntax carrying its span. Quoted
+    /// data and templates are left alone, so what they make doesn't change.
+    pub(crate) fn apply(&self, value: &SteelVal) -> SteelVal {
+        const LEFT_ALONE: &[&str] = &[
+            "quote",
+            "quasiquote",
+            "syntax",
+            "quasisyntax",
+            "quote-syntax",
+        ];
+
+        match value {
+            ListV(l) if !l.is_empty() => {
+                if let Some(SymbolV(head)) = l.first() {
+                    let head = head.as_str();
+                    let unprefixed = head.rsplit("__").next().unwrap_or(head);
+                    if LEFT_ALONE.contains(&unprefixed) {
+                        return value.clone();
+                    }
+                }
+                match self.spans.get(&list_key(l)) {
+                    Some((span, elements)) => {
+                        let rebuilt = l
+                            .iter()
+                            .zip(elements)
+                            .map(|(x, at)| match (x, at) {
+                                (ListV(_), _) | (_, None) => self.apply(x),
+                                (atom, Some(at)) => {
+                                    SyntaxObject(Gc::new(Syntax::new(atom.clone(), *at)))
+                                }
+                            })
+                            .collect();
+                        SyntaxObject(Gc::new(Syntax::new(ListV(rebuilt), *span)))
+                    }
+                    None => ListV(l.iter().map(|x| self.apply(x)).collect()),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+pub(crate) fn syntax_spans(syntax: SteelVal, datum: SteelVal) -> SteelVal {
+    DatumSpans::of(&syntax, &datum).into_steelval().unwrap()
+}
+
+pub(crate) fn with_spans(value: SteelVal, spans: SteelVal) -> Result<SteelVal> {
+    Ok(DatumSpans::as_ref(&spans)?.apply(&value))
 }

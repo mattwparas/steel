@@ -75,8 +75,7 @@
   (define (wildcard? x)
     (equal? x '_))
 
-  (define (keyword-symbol? x)
-    (and (symbol? x) (starts-with? (symbol->string x) "#:")))
+
 
   ;; A variable's key. Identifiers that `bound-identifier=?` tells apart get different keys, and
   ;; `table` maps each key back to its identifier.
@@ -124,7 +123,6 @@
        (cond
          [(wildcard? e) e]
          [(ellipsis-min e) (pattern-error stx "match: an ellipsis must follow a pattern in a list")]
-         [(keyword-symbol? e) (list 'quote e)]
          [else (variable-key stx e table)])]
       [(null? e) (list 'quote '())]
       [(list? e)
@@ -182,6 +180,8 @@
           (struct-pattern (as-identifier (car e) stx) args table stx)]
          [else (pattern-error stx "match: bad pattern")])]
       [(or (pair? e) (vector? e)) (pattern-error stx "match: bad pattern")]
+      ;; A keyword in code would be a keyword argument
+      [(keyword? e) (list 'quote e)]
       [else (datum-of stx)]))
 
   (define (struct-pattern name fields table stx)

@@ -414,6 +414,18 @@ pub fn expand(
     map: &FxHashMap<InternedString, SteelMacro>,
     globals: GlobalMap,
 ) -> Result<ScopeSet<InternedString, FxBuildHasher>> {
+    expand_with_variables(expr, map, globals, None, &[])
+}
+
+// Like `expand`, for a top-level form of a program with these variables, and these definitions
+// of names spelled like core forms
+pub(crate) fn expand_with_variables(
+    expr: &mut ExprKind,
+    map: &FxHashMap<InternedString, SteelMacro>,
+    globals: GlobalMap,
+    variables: Option<&FxHashSet<InternedString>>,
+    core_definitions: &[(InternedString, steel_parser::span::Span)],
+) -> Result<ScopeSet<InternedString, FxBuildHasher>> {
     let exclusions = HashSet::new();
     let mut expander = Expander {
         depth: 0,
@@ -437,7 +449,8 @@ pub fn expand(
         transformer_code: false,
         head_body: true,
         scope_chain: ScopeChain::default(),
-        variables: None,
+        variables,
+        core_definitions,
         template_imports: &[],
         transformer_base: 0,
         answerer: None,
@@ -466,9 +479,12 @@ pub(crate) fn expand_top_level_form(
     globals: GlobalMap,
     kernel: KernelExpander<'_>,
     variables: &FxHashSet<InternedString>,
+    core_definitions: &[(InternedString, steel_parser::span::Span)],
     template_imports: &[TemplateImport],
 ) -> Result<bool> {
-    let mut expander = Expander::new(map, &NO_EXCLUSIONS, globals).with_kernel(kernel);
+    let mut expander = Expander::new(map, &NO_EXCLUSIONS, globals)
+        .with_kernel(kernel)
+        .with_core_definitions(core_definitions);
     expander.define_top_level_procedural = true;
     expander.variables = Some(variables);
     expander.template_imports = template_imports;
@@ -526,6 +542,8 @@ pub fn expand_with_source_id(
     exclusions: &HashSet<InternedString>,
     source_id: Option<SourceId>,
     globals: GlobalMap,
+    variables: &FxHashSet<InternedString>,
+    core_definitions: &[(InternedString, steel_parser::span::Span)],
 ) -> Result<bool> {
     let mut expander = Expander {
         depth: 0,
@@ -549,7 +567,8 @@ pub fn expand_with_source_id(
         transformer_code: false,
         head_body: true,
         scope_chain: ScopeChain::default(),
-        variables: None,
+        variables: Some(variables),
+        core_definitions,
         template_imports: &[],
         transformer_base: 0,
         answerer: None,
@@ -1057,6 +1076,27 @@ pub(crate) fn imports_replace_definitions(
                 .own
                 .retain(|name| keep.contains(name) || !imports.contains_key(name));
         }
+    })
+}
+
+// The module whose template wrote a name, when it isn't the module being expanded
+fn written_in_another_module(syn: &SyntaxObject) -> Option<String> {
+    let current = current_module();
+    syn.scopes
+        .modules()
+        .into_iter()
+        .rev()
+        .find_map(|x| x.module_name())
+        .filter(|module| current.is_none_or(|current| current.resolve() != module.as_str()))
+}
+
+// Whether a module that `matches` defines `name` itself
+pub(crate) fn module_owns(matches: impl Fn(&str) -> bool, name: &str) -> bool {
+    let name = InternedString::from(name);
+    MODULE_BINDINGS.with(|x| {
+        x.borrow()
+            .iter()
+            .any(|(module, bindings)| matches(module.resolve()) && bindings.own.contains(&name))
     })
 }
 
@@ -2248,6 +2288,96 @@ impl LocalMacro {
     }
 }
 
+// `(#%syntax-error message form ...)`, which the stdlib's `syntax-error` writes: R7RS's way for
+// a syntax-rules macro to report a use it doesn't take. The message shows the forms, usually the
+// part of the use that's wrong.
+fn syntax_error(l: &List) -> Result<()> {
+    let is_syntax_error = matches!(l.args.first(), Some(ExprKind::Atom(head))
+        if head.ident().is_some_and(|x| x.resolve() == "#%syntax-error"));
+    if !is_syntax_error {
+        return Ok(());
+    }
+    // R7RS's message is a string. Anything else is shown like the forms.
+    let (text, forms) = match l.args.get(1) {
+        Some(ExprKind::Atom(Atom {
+            syn:
+                SyntaxObject {
+                    ty: Datum::StringLiteral(message),
+                    ..
+                },
+        })) => (message.to_string(), &l.args[2..]),
+        _ => ("bad syntax".to_owned(), &l.args[1..]),
+    };
+    report_syntax_error(l, text, forms)
+}
+
+// Raises a macro's error showing `forms`. A template's atoms have the span of the use that wrote
+// them, so the head is where the macro was used. The first form is more exact when the use
+// wrote it.
+fn report_syntax_error(l: &List, mut text: String, forms: &[ExprKind]) -> Result<()> {
+    for form in forms {
+        text.push(' ');
+        text.push_str(&written_form(form));
+    }
+    let head = l.args[0].atom_syntax_object().map(|x| x.span);
+    let span = match (head, forms.first().and_then(written_span)) {
+        (Some(head), Some(first)) if first.source_id() == head.source_id() => first,
+        (Some(head), _) if head.source_id().is_some() => head,
+        _ => l.location,
+    };
+    stop!(BadSyntax => text; span)
+}
+
+
+// Where a form is written, if it's known. A list a template builds keeps the template's span,
+// so a list's own span only counts when the atoms in it are inside it, as they are in one the
+// use wrote. An empty one can't say, so it doesn't count.
+fn written_span(form: &ExprKind) -> Option<steel_parser::span::Span> {
+    fn inside(form: &ExprKind, outer: steel_parser::span::Span) -> bool {
+        match form {
+            ExprKind::Atom(a) => {
+                let span = a.syn.span;
+                span.source_id() == outer.source_id()
+                    && outer.start <= span.start
+                    && span.end <= outer.end
+            }
+            ExprKind::List(l) => l.args.iter().all(|x| inside(x, outer)),
+            ExprKind::Vector(v) => v.args.iter().all(|x| inside(x, outer)),
+            _ => false,
+        }
+    }
+    let span = match form {
+        ExprKind::Atom(a) => a.syn.span,
+        ExprKind::List(l) if !l.args.is_empty() && inside(form, l.location) => l.location,
+        ExprKind::Vector(v) if !v.args.is_empty() && inside(form, v.span) => v.span,
+        _ => return None,
+    };
+    span.source_id().is_some().then_some(span)
+}
+
+// A form as the code wrote it, for an error message
+fn written_form(form: &ExprKind) -> String {
+    match form {
+        ExprKind::Atom(a) => match &a.syn.ty {
+            Datum::Identifier(name) => {
+                crate::compiler::passes::begin::written_name(name.resolve())
+            }
+            Datum::StringLiteral(text) => format!("{:?}", text.resolve()),
+            _ => a.to_string(),
+        },
+        ExprKind::List(l) => {
+            let items: Vec<_> = l.args.iter().map(written_form).collect();
+            if l.improper {
+                let (last, init) = items.split_last().expect("an improper list has items");
+                format!("({} . {last})", init.join(" "))
+            } else {
+                format!("({})", items.join(" "))
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn unmangled(name: &str) -> &str {
     use crate::compiler::modules::{MANGLER_PREFIX, MANGLER_SEPARATOR};
 
@@ -2710,6 +2840,9 @@ pub struct Expander<'a> {
     pub(crate) defined_procedural: Vec<(InternedString, steel_parser::span::Span)>,
     pub(crate) scope_chain: ScopeChain,
     variables: Option<&'a FxHashSet<InternedString>>,
+    // Where the top-level variables spelled like core forms are first defined, which hides the
+    // forms in the heads of the top-level forms after it
+    core_definitions: &'a [(InternedString, steel_parser::span::Span)],
     template_imports: &'a [TemplateImport],
     // Answers what a require or provide spec's transformers ask that needs modules. With one,
     // a transformer that asks waits for the answer (`spec_requests`).
@@ -2803,6 +2936,7 @@ impl<'a> Expander<'a> {
             head_body: true,
             scope_chain: ScopeChain::default(),
             variables: None,
+            core_definitions: &[],
             template_imports: &[],
             transformer_base: 0,
             answerer: None,
@@ -2841,6 +2975,7 @@ impl<'a> Expander<'a> {
             head_body: true,
             scope_chain: ScopeChain::default(),
             variables: None,
+            core_definitions: &[],
             template_imports: &[],
             transformer_base: 0,
             answerer: None,
@@ -2881,6 +3016,36 @@ impl<'a> Expander<'a> {
     pub(crate) fn with_variables(mut self, variables: &'a FxHashSet<InternedString>) -> Self {
         self.variables = Some(variables);
         self
+    }
+
+    pub(crate) fn with_core_definitions(
+        mut self,
+        definitions: &'a [(InternedString, steel_parser::span::Span)],
+    ) -> Self {
+        self.core_definitions = definitions;
+        self
+    }
+
+    // Whether a top-level variable hides the core form a head is spelled as. A module's
+    // definitions hide it everywhere in the module, except in the heads of the top-level forms
+    // before the definition, which Racket expands in order.
+    fn hides_core_form(&self, head: &SyntaxObject, top_level: bool) -> bool {
+        let Some(name) = head.ty.identifier() else {
+            return false;
+        };
+        let defined_later = |form: steel_parser::span::Span| {
+            self.core_definitions
+                .iter()
+                .filter(|(defined, at)| defined == name && at.source_id() == form.source_id())
+                .map(|(_, at)| at.start)
+                .min()
+                .is_some_and(|first| first >= form.start)
+        };
+        // Another module's template means that module's binding, such as the core `let` in
+        // the stdlib's `or`
+        self.is_earlier_variable(head)
+            && written_in_another_module(head).is_none()
+            && !(top_level && self.form.is_some_and(defined_later))
     }
 
     pub(crate) fn with_state(mut self, state: Option<ExpanderState>) -> Self {
@@ -3035,7 +3200,8 @@ impl<'a> Expander<'a> {
         let Some(name) = syn.ty.identifier() else {
             return false;
         };
-        !syn.scopes.introduced()
+        // A template from another module refers to what its own module imports
+        !is_foreign(&syn.scopes)
             && self.variables.is_some_and(|x| x.contains(name))
             && !self.kernel.as_ref().is_some_and(|kernel| {
                 kernel
@@ -3132,8 +3298,38 @@ impl<'a> Expander<'a> {
         CoreForm::is_define_spelling(name) && {
             let mut syn = head.syn.clone();
             syn.scopes = self.scope_chain.stamped(&head.syn);
-            matches!(self.meaning(&syn), Meaning::Unbound) && !self.replaces_core(&syn, None)
+            matches!(self.meaning(&syn), Meaning::Unbound)
+                && !self.replaces_core(&syn, None)
+                && !self.is_earlier_variable(&syn)
         }
+    }
+
+    // The core form a list headed by `name` is, if nothing binds the name: by its spelling, or
+    // as the stdlib's `define`, a macro that stands for the core form. A module's templates
+    // write it under the module's name for it, so a mangled name is looked up as a use would.
+    fn core_named_head(&self, name: InternedString, l: &List) -> Option<CoreForm> {
+        if let Some(form) = CoreForm::named_head(name, l) {
+            return Some(form);
+        }
+        if self.transformer_code
+            || !name
+                .resolve()
+                .starts_with(crate::compiler::modules::MANGLER_PREFIX)
+        {
+            return None;
+        }
+        let m = self
+            .overlays
+            .iter()
+            .find_map(|x| x.map.in_scope_macros.get(&name))
+            .or_else(|| self.map.get(&name))?;
+        // Only where the template spells it as the form. What reads binders by spelling
+        // doesn't know a renamed one, `base:define`, which its rules then expand.
+        let base = *m.name();
+        let spelled = unmangled(name.resolve()) == base.resolve();
+        (spelled && m.is_core() && CoreForm::is_define_spelling(base))
+            .then(|| CoreForm::named_head(base, l))
+            .flatten()
     }
 
     // The core form a list is here, before its head is resolved: what `resolve_core_head` will
@@ -3143,11 +3339,13 @@ impl<'a> Expander<'a> {
             return None;
         };
         match head.syn.ty {
-            Datum::Identifier(name) => CoreForm::named_head(name, l).filter(|_| {
+            Datum::Identifier(name) => self.core_named_head(name, l).filter(|_| {
                 // Its scopes as they will be once it's stamped
                 let mut syn = head.syn.clone();
                 syn.scopes = self.scope_chain.stamped(&head.syn);
-                matches!(self.meaning(&syn), Meaning::Unbound) && !self.replaces_core(&syn, None)
+                matches!(self.meaning(&syn), Meaning::Unbound)
+                    && !self.replaces_core(&syn, None)
+                    && !self.is_earlier_variable(&syn)
             }),
             ref other => CoreForm::of(other),
         }
@@ -3159,14 +3357,21 @@ impl<'a> Expander<'a> {
         let Some(name) = l.first_ident().copied() else {
             return;
         };
-        let Some(form) = CoreForm::named_head(name, l) else {
+        let Some(form) = self.core_named_head(name, l) else {
             return;
         };
         let Some(ExprKind::Atom(head)) = l.args.first_mut() else {
             return;
         };
+        // A pass with only one required module's macros leaves what the code wrote to the
+        // pass with all of them, where another import may name the form
+        if self.foreign && !is_foreign(&head.syn.scopes) {
+            return;
+        }
+        // A top-level definition of the name hides the form, in the forms before it too
         if matches!(self.meaning(&head.syn), Meaning::Unbound)
             && !self.replaces_core(&head.syn, top_level.then_some(self.form).flatten())
+            && !self.hides_core_form(&head.syn, top_level)
         {
             head.syn.ty = form.keyword();
         }
@@ -3217,29 +3422,29 @@ impl<'a> Expander<'a> {
         if self.transformer_code {
             return false;
         }
-        let Some(m) = self
+        let imported = self
             .overlays
             .iter()
-            .find_map(|x| x.map.in_scope_macros.get(name))
-            .or_else(|| self.map.get(name))
-        else {
+            .find_map(|x| x.map.in_scope_macros.get(name));
+        let Some(m) = imported.or_else(|| self.map.get(name)) else {
             return false;
         };
+        // An imported one is the module's binding of the name
         let visible = head.unresolved
             || self.source_id.is_none()
+            || (imported.is_some() && !m.is_core())
+            || (imported.is_some() && unmangled(name.resolve()) != m.name().resolve())
             || head.span.source_id() == m.location.source_id();
         // A head another module's template wrote means that module's binding, such as the
-        // core `let` in the stdlib's `or`
-        let written_elsewhere = head
-            .scopes
-            .modules()
-            .into_iter()
-            .rev()
-            .find_map(|x| x.module_name())
+        // core `let` in the stdlib's `or`. One this module's templates wrote means its own.
+        let written_elsewhere = written_in_another_module(head)
             .is_some_and(|module| Some(module.as_str()) != m.module());
+        // The stdlib's macro stands for the core form only under its own name: a `let` bound
+        // to its `define` is a `define`
+        let stands_for_core = m.is_core() && unmangled(name.resolve()) == m.name().resolve();
         visible
             && !written_elsewhere
-            && !m.is_core()
+            && !stands_for_core
             && form.map_or(true, |form| {
                 form.source_id() != m.location.source_id() || m.location.start < form.start
             })
@@ -3940,6 +4145,7 @@ impl<'a> Expander<'a> {
                     rename_template_import(&mut a.syn, self.template_imports);
                 }
                 self.resolve_core_head(l, top_level);
+                syntax_error(l)?;
 
                 if defines_local_macro(l) {
                     if let Some(kernel) = self.kernel.as_mut() {
@@ -4590,8 +4796,15 @@ impl<'a> Expander<'a> {
                             if !self.exclusions.contains(s) {
                                 let visible = self.source_id.is_none()
                                     || sp.source_id() == m.location.source_id();
-                                let expands =
-                                    meaning == Meaning::Unbound && (*unresolved || visible);
+                                // A variable the code imports hides the prelude's macro with
+                                // its name, as a Racket module's imports shadow its language
+                                let imported = m.is_prelude()
+                                    && l.first()
+                                        .and_then(ExprKind::atom_syntax_object)
+                                        .is_some_and(|head| self.is_earlier_variable(head));
+                                let expands = meaning == Meaning::Unbound
+                                    && (*unresolved || visible)
+                                    && !imported;
                                 if expands {
                                     let span = *sp;
 

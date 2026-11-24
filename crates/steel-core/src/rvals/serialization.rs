@@ -62,6 +62,8 @@ pub enum SerializableSteelVal {
     ListOnto(Vec<SerializedId>, SerializedId),
     // The list at the entry without its first n elements.
     ListTail(SerializedId, u32),
+    // A keyword, by its name
+    KeywordV(String),
 }
 
 impl SerializableSteelVal {
@@ -98,6 +100,7 @@ impl std::fmt::Debug for SerializableSteelVal {
             SerializableSteelVal::Complex(re, im) => write!(f, "#<complex {:?} {:?}>", re, im),
             SerializableSteelVal::ByteVectorV(items) => write!(f, "{:?}", items),
             SerializableSteelVal::SymbolV(x) => write!(f, "{:?}", x),
+            SerializableSteelVal::KeywordV(x) => write!(f, "#:{}", x),
             SerializableSteelVal::MutableStruct(x) => write!(f, "#<mutable-struct {:?}>", x),
             SerializableSteelVal::CustomStruct(x) => write!(f, "{:?}", x),
             SerializableSteelVal::HeapAllocated(x) => write!(f, "#<box {:?}>", x),
@@ -1057,6 +1060,7 @@ fn finish(ctx: &mut HeapSerializer, node: &SerializableSteelVal) -> Result<Steel
                 .add_or_get(SteelVal::SymbolV(s.as_str().into()));
             Ok(guard.constant_map.get(interned))
         }
+        SerializableSteelVal::KeywordV(s) => Ok(SteelVal::KeywordV(s.as_str().into())),
         SerializableSteelVal::FlatVector(ids) => {
             let mut values = steel_vec::Vec::with_capacity(ids.len());
             for id in ids {
@@ -1478,6 +1482,7 @@ fn node_for(
             ctx.place(pair.cdr())?,
         )),
         SteelVal::SymbolV(s) => Ok(SerializableSteelVal::SymbolV(s.to_string())),
+        SteelVal::KeywordV(s) => Ok(SerializableSteelVal::KeywordV(s.to_string())),
         SteelVal::HashMapV(v) => {
             let mut entries = Vec::with_capacity(v.len());
             for (key, value) in v.iter() {

@@ -189,9 +189,9 @@ impl TryFromSteelValVisitorForExprKind {
             )))),
             FuncV(_) => stop!(Generic => "Can't convert from Function to expression!"),
 
-            SymbolV(x) if x.starts_with("#:") => Ok(ExprKind::Atom(Atom::new(
-                SyntaxObject::default(Keyword(x.as_str().into())),
-            ))),
+            KeywordV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(Keyword(
+                crate::rvals::keyword_spelling(x).into(),
+            ))))),
             SymbolV(x) if crate::rvals::keyword_argument_symbol(x).is_some() => {
                 Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(Keyword(
                     crate::rvals::keyword_argument_symbol(x).unwrap().into(),
@@ -399,9 +399,9 @@ impl TryFrom<&SteelVal> for ExprKind {
                     StringLiteral(x.as_str().into()),
                 )))),
                 FuncV(_) => Err("Can't convert from Function to expression!"),
-                SymbolV(x) if x.starts_with("#:") => Ok(ExprKind::Atom(Atom::new(
-                    SyntaxObject::default(Keyword(x.as_str().into())),
-                ))),
+                KeywordV(x) => Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(Keyword(
+                    crate::rvals::keyword_spelling(x).into(),
+                ))))),
                 SymbolV(x) if crate::rvals::keyword_argument_symbol(x).is_some() => {
                     Ok(ExprKind::Atom(Atom::new(SyntaxObject::default(Keyword(
                         crate::rvals::keyword_argument_symbol(x).unwrap().into(),

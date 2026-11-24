@@ -211,6 +211,7 @@ enum PlainValue {
     List(Vec<PlainValue>),
     Pair(Box<PlainValue>, Box<PlainValue>),
     Vector(Vec<PlainValue>),
+    Keyword(String),
 }
 
 impl PlainValue {
@@ -223,6 +224,7 @@ impl PlainValue {
             SteelVal::CharV(c) => PlainValue::Char(*c),
             SteelVal::StringV(s) => PlainValue::String(s.as_str().to_string()),
             SteelVal::SymbolV(s) => PlainValue::Symbol(s.as_str().to_string()),
+            SteelVal::KeywordV(s) => PlainValue::Keyword(s.as_str().to_string()),
             SteelVal::Rational(r) => PlainValue::Rational(*r.numer(), *r.denom()),
             SteelVal::BigNum(b) => PlainValue::BigNum(b.to_string()),
             SteelVal::ListV(l) => PlainValue::List(l.iter().map(Self::of).collect::<Option<_>>()?),
@@ -246,6 +248,7 @@ impl PlainValue {
             PlainValue::Char(c) => SteelVal::CharV(*c),
             PlainValue::String(s) => SteelVal::StringV(s.as_str().into()),
             PlainValue::Symbol(s) => SteelVal::SymbolV(s.as_str().into()),
+            PlainValue::Keyword(s) => SteelVal::KeywordV(s.as_str().into()),
             PlainValue::Rational(n, d) => {
                 SteelVal::Rational(num_rational::Rational32::new_raw(*n, *d))
             }

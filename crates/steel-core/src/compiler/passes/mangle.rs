@@ -432,6 +432,11 @@ impl VisitorMutRefUnit for NameMangler {
                 return;
             }
 
+            // Nor does a macro name it wrote refer to this module's macro of that name
+            if resolved_elsewhere && self.macros.contains(i) {
+                return;
+            }
+
             if self.globals.contains(i) || self.macros.contains(i) {
                 self.mangle(i);
             }

@@ -9,7 +9,68 @@
   (syntax-rules ()
     [(_ . rest) (define . rest)]))
 
+;; `let` is a macro too. A use of this one is compiled straight to a function call, as the parser
+;; did when `let` was a core form; these rules are what it means, which a renamed `let` or one
+;; that expands to this one gets. The language's `let` is #%private/steel/let's, which checks the
+;; names and then expands to this one. This one doesn't check them, as Racket's inner `let` doesn't:
+;; renamed from here, a name that isn't an identifier is `lambda`'s to take, which can read
+;; `(a 5)` as an optional parameter and `#:k` as a keyword.
+;; A named let is Racket's `((letrec ([name (lambda ...)]) name) e ...)`: the arguments are
+;; evaluated outside the loop's scope, and the rule introduces no binders of its own.
+(define-syntax let
+  (syntax-rules ()
+    [(_ ((x e) ...) body0 body ...) ((lambda (x ...) body0 body ...) e ...)]
+    [(_ name ((x e) ...) body0 body ...) (#%named-let name name ((x e) ...) body0 body ...)]
+    [(_ . rest) (#%let-error rest)]))
+
+;; A named let, once its name is known to be one. A list there is bindings the first rule of
+;; `let` didn't take, and a vector is neither.
+(define-syntax #%named-let
+  (syntax-rules ()
+    [(_ (n . ns) name . rest) (#%let-error (name . rest))]
+    [(_ #(v ...) name . rest) (#%let-error (name . rest))]
+    [(_ n name ((x e) ...) body0 body ...)
+     (((lambda () (#%define name (lambda (x ...) body0 body ...)) name)) e ...)]))
+
+;; R7RS: reports a use that a syntax-rules macro doesn't take. The error points at the first
+;; form, when the use wrote it, or else at the use.
+(define-syntax syntax-error
+  (syntax-rules ()
+    [(_ message form ...) (#%syntax-error message form ...)]
+    [(_) (#%syntax-error "syntax-error: expected a message")]))
+
+;; What's wrong with a `let` that neither rule takes. `syntax-rules` can't tell an identifier
+;; from other atoms, so names that aren't are left to `lambda`, or to the language's `let` in
+;; #%private/steel/let, which checks them first. What an error shows is passed whole as well as
+;; taken apart, so it points at what the use wrote.
+(define-syntax #%let-error
+  (syntax-rules ()
+    [(_ ()) (syntax-error "let: expected bindings, or a name and bindings")]
+    [(_ (first . rest)) (#%let-error-after first first rest)]
+    [(_ rest) (syntax-error "let: expected bindings, or a name and bindings:" rest)]))
+
+;; After `let`: the bindings, or the name of a named let
+(define-syntax #%let-error-after
+  (syntax-rules ()
+    [(_ #(v ...) all body) (syntax-error "let: expected bindings, or a name and bindings:" all)]
+    [(_ () all body) (#%let-bindings-error () all body ())]
+    [(_ (b . bs) all body) (#%let-bindings-error (b . bs) all body ())]
+    [(_ name all ()) (syntax-error "let: expected bindings after the name:" name)]
+    [(_ name all (bindings . body)) (#%let-bindings-error bindings bindings body (name))]
+    [(_ name all body) (syntax-error "let: expected bindings after the name:" name)]))
+
+;; Walks a let's bindings to the first bad one. When they're all good, the body is what's wrong.
+(define-syntax #%let-bindings-error
+  (syntax-rules ()
+    [(_ () all () name) (syntax-error "let: expected a body after the bindings:" all)]
+    [(_ () all body name) (syntax-error "let: the body has to be a list of forms:" body)]
+    [(_ ((x e) . more) all body name) (#%let-bindings-error more all body name)]
+    [(_ (binding . more) all body name)
+     (syntax-error "let: a binding has to be [name expression]:" binding)]
+    [(_ more all body name) (syntax-error "let: expected a list of bindings:" all)]))
+
 (provide caar
+         syntax-error
          datum->syntax
          identifier?
          syntax->list
@@ -85,6 +146,7 @@
          ;; Macros, so code that imports the prelude gets them like any module's
          define
          defn
+         let
          syntax
          define-for-syntax
          quote-syntax
@@ -807,12 +869,27 @@
 ;; ```
 (define-syntax define-values
   (syntax-rules ()
-    [(define-values () expr) (define packed expr)]
+    [(define-values () expr) (define packed (#%expect-values () expr))]
     [(define-values (name) expr) (define name (#%single-value expr))]
     [(define-values (name ...) expr)
      (begin
-       (define packed (#%values->list expr))
+       (define packed (#%expect-values (name ...) expr))
        (#%define-values-each packed 0 name ...))]))
+
+;; The values of an expression, which have to be as many as the names, as Racket checks. One
+;; name takes any value, since `values` is `list` and a list is one value too.
+(define-syntax #%expect-values
+  (syntax-rules ()
+    [(_ (name ...) expr)
+     ((lambda (produced expected)
+        (if (#%prim.= (#%prim.length produced) expected)
+            produced
+            (error! "define-values: result arity mismatch; expected number of values not received, expected:"
+                    expected
+                    "received:"
+                    (#%prim.length produced))))
+      (#%values->list expr)
+      (#%prim.length '(name ...)))]))
 
 (define-syntax #%define-values-each
   (syntax-rules ()
@@ -1786,16 +1863,28 @@
 (define datum->syntax
   (lambda (context datum) (#%datum->syntax context datum)))
 
+;; Syntax for a symbol, as in Racket: not a keyword, whose datum is a symbol here too
 (define (identifier? x)
-  (and (syntax? x) (symbol? (syntax-e x))))
+  (and (syntax? x)
+       (let ([e (syntax-e x)])
+         (and (symbol? e) (not (#%keyword-marker? e))))))
 
 ;; The elements of syntax for a list, or #f
 (define (syntax->list x)
   (let ([e (if (syntax? x) (syntax-e x) x)])
     (if (list? e) e #f)))
 
+;; As in Racket, comparing anything but identifiers is an error
+(define (#%expect-identifier who x)
+  (unless (identifier? x)
+    (error who "contract violation, expected: identifier?, given:" x)))
+
 (define (bound-identifier=? a b)
-  (and (identifier? a) (identifier? b) (eq? (syntax-e a) (syntax-e b)) (#%syntax-same-scopes? a b)))
+  (#%expect-identifier 'bound-identifier=? a)
+  (#%expect-identifier 'bound-identifier=? b)
+  (and (eq? (syntax-e a) (syntax-e b)) (#%syntax-same-scopes? a b)))
 
 (define (free-identifier=? a b)
-  (and (identifier? a) (identifier? b) (#%syntax-same-binding? a b)))
+  (#%expect-identifier 'free-identifier=? a)
+  (#%expect-identifier 'free-identifier=? b)
+  (#%syntax-same-binding? a b))

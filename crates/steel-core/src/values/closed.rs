@@ -157,12 +157,14 @@ impl GlobalSlotRecycler {
         // Anything that is still remaining will require
         // getting added to the free list that is left.
 
-        for index in self.slots.drain() {
-            if index < roots.len() {
-                symbol_map.free_list.free_list.push(index);
-                // Free, until something is defined there again
-                roots[index] = crate::env::undefined_global();
-            }
+        // In order, so slots are reused the same way in every process: the set's order isn't,
+        // and a boot image's check compares slots. The lowest is reused first.
+        let mut freed: Vec<usize> = self.slots.drain().filter(|x| *x < roots.len()).collect();
+        freed.sort_unstable_by(|a, b| b.cmp(a));
+        for index in freed {
+            symbol_map.free_list.free_list.push(index);
+            // Free, until something is defined there again
+            roots[index] = crate::env::undefined_global();
         }
     }
 }
@@ -207,6 +209,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -245,6 +248,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
             | SteelVal::StringV(_)
             | SteelVal::FuncV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
@@ -1019,6 +1023,7 @@ fn counted_address(value: &SteelVal) -> Option<usize> {
         SteelVal::VectorV(vector) => vector.0.as_ptr() as usize,
         SteelVal::StringV(string) => string.0.as_ptr() as usize,
         SteelVal::SymbolV(string) => string.0.as_ptr() as usize,
+        SteelVal::KeywordV(string) => string.0.as_ptr() as usize,
         SteelVal::Custom(gc) => gc.as_ptr() as *const u8 as usize,
         SteelVal::HashMapV(map) => map.0.as_ptr() as usize,
         SteelVal::HashSetV(set) => set.0.as_ptr() as usize,
@@ -1054,6 +1059,7 @@ fn reference_count(value: &SteelVal) -> Option<usize> {
         SteelVal::VectorV(vector) => Gc::strong_count(&vector.0),
         SteelVal::StringV(string) => Gc::strong_count(&string.0),
         SteelVal::SymbolV(string) => Gc::strong_count(&string.0),
+        SteelVal::KeywordV(string) => Gc::strong_count(&string.0),
         SteelVal::Custom(gc) => Gc::strong_count(gc),
         SteelVal::HashMapV(map) => Gc::strong_count(&map.0),
         SteelVal::HashSetV(set) => Gc::strong_count(&set.0),
@@ -1089,6 +1095,7 @@ fn unwatched(value: &SteelVal) -> bool {
         value,
         SteelVal::StringV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
             | SteelVal::ByteVector(_)
@@ -5163,6 +5170,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
             | SteelVal::StringV(_)
             | SteelVal::FuncV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
@@ -5403,6 +5411,7 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
             | SteelVal::StringV(_)
             | SteelVal::FuncV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)

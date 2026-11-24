@@ -12,8 +12,8 @@ use crate::{
         interner::InternedString,
         kernel::{Kernel, MacroModule, Phase1Import, RenameInstance},
         parser::{
-            lower_entire_ast, lower_macro_and_require_definitions, ParseError, Parser, Sources,
-            SyntaxObject,
+            lower_entire_ast, lower_entire_ast_binding, lower_macro_and_require_definitions,
+            ParseError, Parser, Sources, SyntaxObject,
         },
         spec_requests,
         tokens::Datum,
@@ -145,6 +145,7 @@ declare_builtins!(
     "#%private/steel/control" => "../scheme/modules/parameters.scm",
     "#%private/steel/reader" => "../scheme/modules/reader.scm",
     "#%private/steel/stdlib" => "../scheme/stdlib.scm",
+    "#%private/steel/let" => "../scheme/modules/let.scm",
     "#%private/steel/match" => "../scheme/modules/match.scm",
     "#%private/steel/sort" => "../scheme/modules/sort.scm",
     "#%private/steel/streams" => "../scheme/modules/streams.scm",
@@ -162,6 +163,15 @@ declare_builtins!(
 // The stdlib, whose macros code gets by requiring it
 pub(crate) const STDLIB_MODULE: &str = "#%private/steel/stdlib";
 pub(crate) const STDLIB_REQUIRE: &str = "(require \"#%private/steel/stdlib\")";
+// The language's `let`, which checks its names and expands to the stdlib's
+pub(crate) const LET_MODULE: &str = "#%private/steel/let";
+
+// The stdlib's `let`, which stands for the core form. Templates write it as `let`, not under a
+// module's name for it, so what reads code by its forms (binders in templates, phase 1 locals)
+// sees a `let`. Its module scope still says whose `let` it is (`replaces_core`).
+fn stands_for_let(m: &SteelMacro) -> bool {
+    m.is_core() && m.name().resolve() == "let"
+}
 
 // The disk cache doesn't keep a module that requires a module for syntax, other than the
 // language's own for-syntax requires, which are part of the build key
@@ -173,12 +183,13 @@ fn cache_refuses(require: &RequireObject) -> bool {
 // A module's own requires shadow the prelude it imports, as a Racket module's shadow its
 // language, so the prelude's macros are looked for last
 fn language_last(mut overlays: Vec<RequiredMacroMap<'_>>) -> Vec<RequiredMacroMap<'_>> {
-    overlays.sort_by_key(|x| PRELUDE_MODULES.contains(&x.map.module_name.as_str()));
+    overlays.sort_by_key(|x| x.map.language);
     overlays
 }
 
 create_prelude!(
     "#%private/steel/stdlib",
+    "#%private/steel/let",
     "#%private/steel/control",
     "#%private/steel/contract",
     "#%private/steel/print",
@@ -1330,6 +1341,14 @@ impl ModuleManager {
             lifted_macro_environments.insert(path, private);
         }
 
+        // The program's and its imports' variables spelled like core forms hide the forms
+        let core_definitions = core_spelled_definitions(&ast);
+        let core_variables: FxHashSet<InternedString> = core_spelled_definitions(&require_defines)
+            .into_iter()
+            .chain(core_definitions.iter().copied())
+            .map(|(name, _)| name)
+            .collect();
+
         // Include the defines from the modules now imported
         module_statements.append(&mut require_defines);
 
@@ -1357,7 +1376,13 @@ impl ModuleManager {
                     continue;
                 }
 
-                let found_in_scope = expand(expr, global_macro_map, GlobalMap::Map(global_map))?;
+                let found_in_scope = crate::parser::expand_visitor::expand_with_variables(
+                    expr,
+                    global_macro_map,
+                    GlobalMap::Map(global_map),
+                    Some(&core_variables),
+                    &core_definitions,
+                )?;
 
                 for item in found_in_scope.iter() {
                     crate::parser::expand_visitor::remove_macro(global_macro_map, item);
@@ -1434,6 +1459,10 @@ impl ModuleManager {
         let mut procedural = FxHashMap::default();
         let mut own = collect_globals(&module.ast);
         own.extend(module.own_macros.iter().copied());
+        // Imports its templates write as they are (`stands_for_let`)
+        let mut unmangled = FxHashSet::default();
+        // The variables it imports, which hide the prelude's macros
+        let imported = imported_values(compiled_modules, kernel.as_deref(), &requires);
 
         for required in &requires {
             let Some(other) = compiled_modules
@@ -1442,9 +1471,47 @@ impl ModuleManager {
             else {
                 continue;
             };
+            let hidden = |local: &InternedString| is_prelude(other) && imported.contains(local);
 
             for (local, name) in as_required(&provided_names(other), required) {
-                if let Some(m) = other.macro_map.get(&name).filter(|_| !own.contains(&local)) {
+                match other.macro_map.get(&name) {
+                    Some(_) if own.contains(&local) || hidden(&local) => {}
+                    // Under another name, `base:let`, it's mangled like any import and
+                    // `core_named_head` finds it
+                    Some(m) if stands_for_let(m) && local.resolve() == "let" => {
+                        unmangled.insert(local);
+                    }
+                    Some(m) => {
+                        rules.insert(local, m.clone());
+                    }
+                    None => {}
+                }
+            }
+
+            // And the macros it re-exports, from the modules that define them
+            let reexported: FxHashSet<InternedString> =
+                other.reexports.iter().map(|x| x.provided).collect();
+            for (local, provided) in as_required(&reexported, required) {
+                if own.contains(&local) || hidden(&local) {
+                    continue;
+                }
+                let Some(m) = other
+                    .reexports
+                    .iter()
+                    .find(|x| x.provided == provided)
+                    .and_then(|x| {
+                        compiled_modules
+                            .compiled_modules
+                            .get(x.source.get_path().as_ref())?
+                            .macro_map
+                            .get(&x.name)
+                    })
+                else {
+                    continue;
+                };
+                if stands_for_let(m) && local.resolve() == "let" {
+                    unmangled.insert(local);
+                } else {
                     rules.insert(local, m.clone());
                 }
             }
@@ -1452,7 +1519,7 @@ impl ModuleManager {
             let environment = other.name.to_str().unwrap_or_default().to_owned();
 
             for (local, name) in provided_kernel_macros(kernel.as_deref(), other, required) {
-                if !own.contains(&local) {
+                if !own.contains(&local) && !hidden(&local) {
                     procedural.insert(local, (environment.clone(), name));
                 }
             }
@@ -1483,6 +1550,7 @@ impl ModuleManager {
             .get_mut(require_for_syntax)
             .unwrap_or_else(|| panic!("Module missing!: {:?}", require_for_syntax));
 
+        globals.retain(|x| !unmangled.contains(x));
         let mut name_mangler = NameMangler::new(globals, prefix.clone()).in_module(&module_name);
 
         // If the module hasn't been emitted already, then include it here
@@ -1515,7 +1583,9 @@ impl ModuleManager {
         let own_rules: Vec<InternedString> = module
             .macro_map
             .iter()
-            .filter(|(name, m)| !m.special_mangled && module.own_macros.contains(*name))
+            .filter(|(name, m)| {
+                !m.special_mangled && module.own_macros.contains(*name) && !stands_for_let(m)
+            })
             .map(|(name, _)| *name)
             .collect();
 
@@ -2529,6 +2599,27 @@ pub(crate) fn prefix_number(path: &str) -> u32 {
 pub(crate) fn prefix_path_of(number: u32) -> Option<String> {
     let table = MODULE_PREFIXES.lock().unwrap();
     table.1.get((number as usize).checked_sub(1)?).cloned()
+}
+
+/// Whether a name under a module's prefix, `##mm3__%#__let`, is one that module defines itself,
+/// rather than a name it imports, such as the stdlib's `define`, which its templates write under
+/// its prefix too
+pub(crate) fn names_own_definition(name: &str) -> bool {
+    let Some(number) = name
+        .strip_prefix(MANGLER_PREFIX)
+        .and_then(|rest| rest.split_once(MANGLER_SEPARATOR))
+        .and_then(|(number, _)| number.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    let Some(path) = prefix_path_of(number) else {
+        return false;
+    };
+    let local = crate::parser::expand_visitor::unmangled(name);
+    crate::parser::expand_visitor::module_owns(
+        |module| prefix_path(Path::new(module)) == path,
+        local,
+    )
 }
 
 /// The modules with prefixes, in the order of their numbers
@@ -4104,6 +4195,29 @@ fn provided_list(module: &CompiledModule) -> Vec<InternedString> {
         .collect()
 }
 
+fn is_prelude(module: &CompiledModule) -> bool {
+    PRELUDE_MODULES.contains(&module.name.to_str().unwrap_or_default())
+}
+
+// The variables a module's requires import, other than the prelude's
+fn imported_values(
+    compiled_modules: &CompiledModuleCache,
+    kernel: Option<&Kernel>,
+    requires: &[RequireObject],
+) -> FxHashSet<InternedString> {
+    requires
+        .iter()
+        .filter(|x| !x.for_syntax)
+        .filter_map(|x| {
+            let module = compiled_modules
+                .compiled_modules
+                .get(x.path.get_path().as_ref())?;
+            Some(imported_variables(kernel, x, module)).filter(|_| !is_prelude(module))
+        })
+        .flatten()
+        .collect()
+}
+
 fn provided_names(module: &CompiledModule) -> FxHashSet<InternedString> {
     module
         .provides
@@ -4120,7 +4234,8 @@ fn provided_names(module: &CompiledModule) -> FxHashSet<InternedString> {
 // its transformers are loaded. Only the uses that make one are expanded this early.
 fn expand_phase1_forms(
     ast: &mut [ExprKind],
-    macro_map: &FxHashMap<InternedString, SteelMacro>,
+    own: &FxHashMap<InternedString, SteelMacro>,
+    language: &FxHashMap<InternedString, SteelMacro>,
 ) -> Result<()> {
     // Finds templates that mention `begin-for-syntax`
     struct NamesBeginForSyntax(bool);
@@ -4133,24 +4248,59 @@ fn expand_phase1_forms(
         }
     }
 
-    // The macros whose templates can write phase 1 code
-    let makes_phase1: FxHashSet<InternedString> = macro_map
-        .iter()
-        .filter(|(_, m)| {
-            m.cases.iter().any(|case| {
-                let mut names = NamesBeginForSyntax(false);
-                crate::compiler::passes::VisitorMutUnitRef::visit(&mut names, &case.body);
-                names.0
-            })
+    fn writes_phase1(m: &SteelMacro) -> bool {
+        m.cases.iter().any(|case| {
+            let mut names = NamesBeginForSyntax(false);
+            crate::compiler::passes::VisitorMutUnitRef::visit(&mut names, &case.body);
+            names.0
         })
-        .map(|(name, _)| *name)
-        .collect();
+    }
 
-    if makes_phase1.is_empty() {
-        return Ok(());
+    fn heads(expr: &ExprKind, out: &mut Vec<InternedString>) {
+        match expr {
+            ExprKind::Begin(b) => b.exprs.iter().for_each(|x| heads(x, out)),
+            ExprKind::List(l) if crate::parser::expand_visitor::is_begin(l) => {
+                l.args[1..].iter().for_each(|x| heads(x, out))
+            }
+            ExprKind::List(l) => out.extend(l.first_ident().copied()),
+            _ => {}
+        }
     }
 
     let globals = collect_globals(ast);
+
+    // The macros whose templates can write phase 1 code: the module's own, and the language's
+    // it uses at its top level, like `define-for-syntax`, where it doesn't bind the name itself
+    let mut makes_phase1: FxHashSet<InternedString> = own
+        .iter()
+        .filter(|(_, m)| writes_phase1(m))
+        .map(|(name, _)| *name)
+        .collect();
+
+    let mut used = Vec::new();
+    ast.iter().for_each(|x| heads(x, &mut used));
+    let from_language: Vec<(InternedString, &SteelMacro)> = used
+        .into_iter()
+        .filter(|name| !own.contains_key(name) && !globals.contains(name))
+        .filter_map(|name| Some((name, language.get(&name)?)))
+        .filter(|(_, m)| writes_phase1(m))
+        .collect();
+
+    if makes_phase1.is_empty() && from_language.is_empty() {
+        return Ok(());
+    }
+
+    let mut combined;
+    let macro_map = if from_language.is_empty() {
+        own
+    } else {
+        combined = own.clone();
+        for (name, m) in from_language {
+            makes_phase1.insert(name);
+            combined.insert(name, m.clone());
+        }
+        &combined
+    };
 
     // A use of one of those macros, or a begin containing one
     fn uses_macro(expr: &ExprKind, makes_phase1: &FxHashSet<InternedString>) -> bool {
@@ -4178,6 +4328,19 @@ fn expand_phase1_forms(
     }
 
     Ok(())
+}
+
+// The top-level definitions of names spelled like core forms, with where each form is
+pub(crate) fn core_spelled_definitions(ast: &[ExprKind]) -> Vec<(InternedString, Span)> {
+    ast.iter()
+        .flat_map(|form| {
+            let at = crate::parser::span_visitor::get_span(form);
+            collect_globals(core::slice::from_ref(form))
+                .into_iter()
+                .filter(|name| steel_parser::ast::CoreForm::is_core_spelling(*name))
+                .map(move |name| (name, at))
+        })
+        .collect()
 }
 
 fn procedural_for_syntax(
@@ -4607,6 +4770,8 @@ pub struct RequiredModuleMacros {
     pub name_mangler: NameMangler,
     // The procedural macros the module provides, keyed by the names they're required as
     pub provided_kernel_macros: FxHashMap<InternedString, InternedString>,
+    // A plain require of the prelude, which the module's other requires shadow
+    pub language: bool,
 }
 
 // What a module's provide specs' transformers can ask: only about provide specs, which the
@@ -5000,6 +5165,9 @@ impl<'a> ModuleBuilder<'a> {
             in_scope_macros.retain(|name, _| !shadowing.contains(name));
             provided_kernel_macros.retain(|name, _| !shadowing.contains(name));
 
+            let language = PRELUDE_MODULES.contains(&module_name.as_str())
+                && require_object.idents_to_import.is_empty()
+                && require_object.prefix.is_none();
             required_macros.push(RequiredModuleMacros {
                 module_key: require_for_syntax.clone().into_owned(),
                 module_macros: module.macro_map.clone(),
@@ -5007,6 +5175,7 @@ impl<'a> ModuleBuilder<'a> {
                 name_mangler,
                 module_name,
                 provided_kernel_macros,
+                language,
             });
 
             if require_object.idents_to_import.is_empty() {
@@ -5081,6 +5250,7 @@ impl<'a> ModuleBuilder<'a> {
                 name_mangler,
                 module_name,
                 provided_kernel_macros,
+                language: false,
             });
         }
     }
@@ -5151,28 +5321,37 @@ impl<'a> ModuleBuilder<'a> {
         Ok(Some((imports, for_syntax, prefixes)))
     }
 
+    // `explicit` are the names a require that isn't the language's imported, kept across the
+    // calls for one module, since a later require can conflict with an earlier one
     fn record_imports(
         &self,
         requires: &[RequireObject],
         imported: &mut FxHashMap<InternedString, (InternedString, InternedString)>,
+        explicit: &mut FxHashSet<InternedString>,
         own: &FxHashSet<InternedString>,
     ) -> Result<()> {
         let mut imports = FxHashMap::default();
         // The prelude is like a module's language: a require can shadow what
         // it provides, two requires can't disagree
         let in_prelude = |module: InternedString| PRELUDE_MODULES.contains(&module.resolve());
+        // Only a plain require of it is the language, not one that picks or renames its names
         for require_object in requires.iter().filter(|x| !x.for_syntax) {
             let path = require_object.path.get_path();
             let Some(module) = self.compiled_modules.compiled_modules.get(path.as_ref()) else {
                 continue;
             };
             let from: InternedString = module.name.to_string_lossy().as_ref().into();
-            let prelude = in_prelude(from);
+            let prelude = in_prelude(from)
+                && require_object.idents_to_import.is_empty()
+                && require_object.prefix.is_none();
             for (local, original) in imported_names(require_object, module) {
                 let binding = (from, original);
                 if let Some(&existing) = imported.get(&local) {
-                    let shadows_prelude = in_prelude(existing.0) && !prelude;
-                    if prelude && !in_prelude(existing.0) {
+                    let existing_prelude = in_prelude(existing.0) && !explicit.contains(&local);
+                    // A later module of the language replaces an earlier one's binding, as the
+                    // checked `let` does the stdlib's
+                    let shadows_prelude = existing_prelude && (!prelude || existing.0 != from);
+                    if prelude && !existing_prelude {
                         continue;
                     }
                     let defined = |(module, name)| {
@@ -5187,6 +5366,9 @@ impl<'a> ModuleBuilder<'a> {
                 }
                 imported.insert(local, binding);
                 imports.insert(local, binding);
+                if !prelude {
+                    explicit.insert(local);
+                }
             }
         }
         crate::parser::expand_visitor::record_module_bindings(
@@ -5659,46 +5841,69 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     // Where the macro the module imports as `name` is defined
+    // The macro a provide of `name` passes on, found the way the module's code finds it: an
+    // explicit require's, or else the language's, where a later module of it replaces an
+    // earlier one's, as the checked `let` does the stdlib's
     fn reexport(&self, name: &InternedString) -> Option<Reexport> {
         let kernel = self.kernel.as_ref();
+        let language = |require_object: &RequireObject| {
+            PRELUDE_MODULES.contains(&require_object.path.get_path().to_str().unwrap_or_default())
+                && require_object.idents_to_import.is_empty()
+                && require_object.prefix.is_none()
+        };
 
-        self.require_objects
+        let found: Vec<(bool, Reexport)> = self
+            .require_objects
             .iter()
             .filter(|x| !x.for_syntax)
-            .find_map(|require_object| {
-                let module = self
-                    .compiled_modules
-                    .compiled_modules
-                    .get(require_object.path.get_path().as_ref())?;
-
-                let defined = kernel
-                    .and_then(|kernel| kernel.exported_defmacros(module.name.to_str()?))
-                    .unwrap_or_default();
-
-                let imported = as_required(&provided_names(module), require_object);
-
-                if let Some(original) = imported.get(name) {
-                    if module.macro_map.contains_key(original) || defined.contains(original) {
-                        return Some(Reexport {
-                            source: require_object.path.clone(),
-                            name: *original,
-                            provided: *name,
-                        });
-                    }
-                }
-
-                // Re-exported by the module it's required from
-                let provided: FxHashSet<InternedString> =
-                    module.reexports.iter().map(|x| x.provided).collect();
-                let original = as_required(&provided, require_object).remove(name)?;
-                let reexport = module.reexports.iter().find(|x| x.provided == original)?;
-
-                Some(Reexport {
-                    source: reexport.source.clone(),
-                    name: reexport.name,
-                    provided: *name,
-                })
+            .filter_map(|require_object| {
+                let found = self.reexport_from(kernel, require_object, name)?;
+                Some((language(require_object), found))
             })
+            .collect();
+        let explicit = found.iter().position(|(language, _)| !language);
+        let index = explicit.or_else(|| found.len().checked_sub(1))?;
+        found.into_iter().nth(index).map(|(_, found)| found)
+    }
+
+    fn reexport_from(
+        &self,
+        kernel: Option<&Kernel>,
+        require_object: &RequireObject,
+        name: &InternedString,
+    ) -> Option<Reexport> {
+        let module = self
+            .compiled_modules
+            .compiled_modules
+            .get(require_object.path.get_path().as_ref())?;
+
+        let defined = kernel
+            .and_then(|kernel| kernel.exported_defmacros(module.name.to_str()?))
+            .unwrap_or_default();
+
+        let imported = as_required(&provided_names(module), require_object);
+
+        if let Some(original) = imported.get(name) {
+            if module.macro_map.contains_key(original) || defined.contains(original) {
+                return Some(Reexport {
+                    source: require_object.path.clone(),
+                    name: *original,
+                    provided: *name,
+                });
+            }
+        }
+
+        // Re-exported by the module it's required from
+        let provided: FxHashSet<InternedString> =
+            module.reexports.iter().map(|x| x.provided).collect();
+        let original = as_required(&provided, require_object).remove(name)?;
+        let reexport = module.reexports.iter().find(|x| x.provided == original)?;
+
+        Some(Reexport {
+            source: reexport.source.clone(),
+            name: reexport.name,
+            provided: *name,
+        })
     }
 
     fn resolve_require_ops(&mut self) -> Result<()> {
@@ -5884,7 +6089,7 @@ impl<'a> ModuleBuilder<'a> {
         //     self.provides_for_syntax
         // );
 
-        expand_phase1_forms(&mut ast, &self.macro_map)?;
+        expand_phase1_forms(&mut ast, &self.macro_map, self.global_macro_map)?;
         lift_phase1_requires(&mut ast);
 
         let mut instantiated = FxHashMap::default();
@@ -5936,6 +6141,9 @@ impl<'a> ModuleBuilder<'a> {
         }
 
         let globals = collect_globals(&ast);
+        // Its definitions of names spelled like core forms, which hide the forms in it as its
+        // variables do
+        let core_definitions = core_spelled_definitions(&ast);
 
         // What its names refer to, for macros' literals and free-identifier=?
         let module_key: InternedString = self.name.to_string_lossy().as_ref().into();
@@ -5948,7 +6156,8 @@ impl<'a> ModuleBuilder<'a> {
             },
         );
         let mut imported = FxHashMap::default();
-        self.record_imports(&written_requires, &mut imported, &own_names)?;
+        let mut explicit = FxHashSet::default();
+        self.record_imports(&written_requires, &mut imported, &mut explicit, &own_names)?;
         let _current = crate::parser::expand_visitor::CurrentModule::set(module_key);
 
         let globals = GlobalMap::Set(&globals);
@@ -6096,6 +6305,7 @@ impl<'a> ModuleBuilder<'a> {
                 Some(imported_variables(self.kernel.as_ref(), x, module))
             })
             .flatten()
+            .chain(core_definitions.iter().map(|(name, _)| *name))
             .collect();
         let mut template_imports = Vec::new();
         let mut phase1_queue = Vec::new();
@@ -6124,6 +6334,7 @@ impl<'a> ModuleBuilder<'a> {
                     )
                     .with_state(state.take())
                     .with_variables(&variables)
+                    .with_core_definitions(&core_definitions)
                     .with_template_imports(&template_imports);
             many_expander.define_top_level_procedural = true;
 
@@ -6527,7 +6738,7 @@ impl<'a> ModuleBuilder<'a> {
 
             let shadowing: FxHashSet<InternedString> =
                 own_names.iter().chain(generated.iter()).copied().collect();
-            self.record_imports(&added, &mut imported, &shadowing)?;
+            self.record_imports(&added, &mut imported, &mut explicit, &shadowing)?;
 
             if let Some((imports, for_syntax, for_syntax_prefixes)) =
                 self.phase1_requires(&added, &mut instantiated)?
@@ -6578,8 +6789,14 @@ impl<'a> ModuleBuilder<'a> {
         // TODO: Check HERE for whether there are more requires than were previously found.
         // If so, we should go back and compile the module again
 
+        // Its own and imported variables spelled like core forms
+        let core_spelled: Vec<InternedString> = variables
+            .iter()
+            .copied()
+            .filter(|x| steel_parser::ast::CoreForm::is_core_spelling(*x))
+            .collect();
         for expr in &mut ast {
-            lower_entire_ast(expr)?;
+            lower_entire_ast_binding(expr, &core_spelled)?;
             FlattenBegin::flatten(expr);
         }
 
@@ -6607,6 +6824,8 @@ impl<'a> ModuleBuilder<'a> {
 
         // `(#%provide-as name exported)` provides the name as another. The provide forms in
         // kernel.scm expand to it, once the module is expanded like Racket's provide transformers.
+        // An imported macro is provided from the module that defines it, under the new name.
+        let mut renamed_reexports = Vec::new();
         for provide in provides.iter_mut().filter_map(ExprKind::list_mut) {
             let mut expanded = ThinVec::new();
             for spec in core::mem::take(&mut provide.args) {
@@ -6624,6 +6843,13 @@ impl<'a> ModuleBuilder<'a> {
                 let Some((name, &exported)) = names else {
                     stop!(BadSyntax => "#%provide-as expects a name and the name to provide it as"; spec.span());
                 };
+                if !self.macro_map.contains_key(name) && !self.local_macros.contains(name) {
+                    if let Some(mut reexport) = self.reexport(name) {
+                        reexport.provided = exported;
+                        renamed_reexports.push(reexport);
+                        continue;
+                    }
+                }
                 // Its own macro, or one a require brings in
                 let imported_macro = self
                     .require_objects
@@ -6704,7 +6930,7 @@ impl<'a> ModuleBuilder<'a> {
 
         // A macro the module imports and provides by name is provided from the module that
         // defines it
-        let mut reexports = Vec::new();
+        let mut reexports = renamed_reexports;
 
         for provide in provides.iter_mut() {
             let ExprKind::List(l) = provide else {

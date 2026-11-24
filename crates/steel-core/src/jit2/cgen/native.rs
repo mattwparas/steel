@@ -812,8 +812,9 @@ impl<'a> FunctionTranslator<'a> {
     /// Per tag, `SteelVal::ptr_eq` is a payload compare for pointers and
     /// fixnums, a compare at the real width for bools, chars and floats (the
     /// payload's unused bytes are not zeroed, and float `eq?` is `==`), always
-    /// true for void, and always false for the tags it has no arm for. Only
-    /// lists need the out-of-line check, since two handles can share storage.
+    /// true for void, and always false for the tags it has no arm for. Lists
+    /// need the out-of-line check, since two handles can share storage, and
+    /// keywords, which are `eq?` by name.
     /// Owned operands are released inline afterwards.
     fn inline_eq_operands(&mut self) {
         // None: borrowed from a register. Some(flag): owned when the flag is 1.
@@ -933,7 +934,13 @@ impl<'a> FunctionTranslator<'a> {
             self.builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, left_tag, SteelVal::LIST_TAG as i64);
-        let needs_call = self.builder.ins().band(same_tag, is_list);
+        // Keywords are `eq?` by name, which two handles can share
+        let is_keyword =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, left_tag, SteelVal::KEYWORD_TAG as i64);
+        let out_of_line = self.builder.ins().bor(is_list, is_keyword);
+        let needs_call = self.builder.ins().band(same_tag, out_of_line);
 
         let res = self.converging_if(
             needs_call,

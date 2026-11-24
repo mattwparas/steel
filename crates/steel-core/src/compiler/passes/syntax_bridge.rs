@@ -729,8 +729,7 @@ fn token_for(datum: &SteelVal) -> Result<Datum<InternedString>> {
         SteelVal::NumV(n) => RealLiteral::Float((*n).into()).into(),
         SteelVal::StringV(s) => Datum::StringLiteral(s.as_str().into()),
         SteelVal::CharV(c) => Datum::CharacterLiteral(*c),
-        // As the reader gives them: a keyword is a symbol starting with `#:`
-        SteelVal::SymbolV(s) if s.starts_with("#:") => Datum::Keyword(s.as_str().into()),
+        SteelVal::KeywordV(s) => Datum::Keyword(crate::rvals::keyword_spelling(s).into()),
         SteelVal::SymbolV(s) => Datum::Identifier(s.as_str().into()),
         other => {
             return Err(conversion_error(format!(

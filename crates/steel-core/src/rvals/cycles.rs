@@ -229,8 +229,11 @@ impl CycleDetector {
             SymbolV(s) => match crate::rvals::keyword_argument_symbol(s) {
                 // A keyword argument prints as its keyword
                 Some(keyword) => write!(f, "{keyword}"),
+                // Written so it reads back as the symbol, not the keyword, as Racket writes it
+                None if self.external && s.starts_with("#:") => write!(f, "|{s}|"),
                 None => write!(f, "{s}"),
             },
+            KeywordV(name) => write!(f, "#:{name}"),
             VectorV(lst) => {
                 let mut iter = lst.iter();
                 write!(f, "#(")?;
@@ -276,7 +279,7 @@ impl CycleDetector {
                         let guard = s;
 
                         {
-                            if s.get(&SteelVal::SymbolV(SteelString::from("#:transparent")))
+                            if s.get(&SteelVal::KeywordV(SteelString::from("transparent")))
                                 .and_then(|x| x.as_bool())
                                 .unwrap_or_default()
                             {
@@ -298,7 +301,7 @@ impl CycleDetector {
                     let guard = s;
                     {
                         if guard
-                            .get(&SteelVal::SymbolV(SteelString::from("#:transparent")))
+                            .get(&SteelVal::KeywordV(SteelString::from("transparent")))
                             .and_then(|x| x.as_bool())
                             .unwrap_or_default()
                         {
@@ -792,6 +795,7 @@ fn needs_iterative_drop(value: &SteelVal) -> bool {
             | SteelVal::StringV(_)
             | SteelVal::FuncV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
@@ -1300,6 +1304,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -1416,6 +1421,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
             | SteelVal::StringV(_)
             | SteelVal::FuncV(_)
             | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
             | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
@@ -1684,6 +1690,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -1758,6 +1765,7 @@ pub trait BreadthFirstSearchSteelValVisitor {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -1865,6 +1873,7 @@ pub trait BreadthFirstSearchSteelValVisitor2 {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -1972,6 +1981,7 @@ pub trait BreadthFirstSearchSteelValReferenceVisitor<'a> {
                 StringV(s) => self.visit_string(s),
                 FuncV(f) => self.visit_function_pointer(*f),
                 SymbolV(s) => self.visit_symbol(s),
+                KeywordV(s) => self.visit_symbol(s),
                 SteelVal::Custom(c) => self.visit_custom_type(c),
                 HashMapV(h) => self.visit_hash_map(h),
                 HashSetV(s) => self.visit_hash_set(s),
@@ -2181,6 +2191,7 @@ fn plain_equal(left: &SteelVal, right: &SteelVal) -> Option<bool> {
         (Void, Void) => Some(true),
         (StringV(l), StringV(r)) => Some(l == r),
         (SymbolV(l), SymbolV(r)) => Some(l == r),
+        (KeywordV(l), KeywordV(r)) => Some(l == r),
         _ => None,
     }
 }
@@ -2475,7 +2486,7 @@ impl<'a> RecursiveEqualityHandler<'a> {
                     }
                     continue;
                 }
-                (SymbolV(l), SymbolV(r)) => {
+                (SymbolV(l), SymbolV(r)) | (KeywordV(l), KeywordV(r)) => {
                     if l != r {
                         return false;
                     }
@@ -3002,6 +3013,7 @@ impl PartialEq for SteelVal {
             (Complex(l), Complex(r)) => l == r,
             (StringV(l), StringV(r)) => l == r,
             (SymbolV(l), SymbolV(r)) => l == r,
+            (KeywordV(l), KeywordV(r)) => l == r,
             (CharV(l), CharV(r)) => l == r,
             (FuncV(l), FuncV(r)) => *l as usize == *r as usize,
             (ByteVector(l), ByteVector(r)) => l == r,

@@ -29,13 +29,14 @@
 (assert! (equal? (message (lambda () (with-rest #:q 1 2)))
                  "with-rest: procedure does not expect an argument with given keyword: #:q"))
 
-;; A quoted keyword is a plain symbol, so it's a positional argument
+;; A quoted keyword is a keyword value, so it's a positional argument
 (define (two a [b 'none] #:k [k 0])
   (list a b k))
 (assert! (equal? (two 1 '#:k) '(1 #:k 0)))
 (assert! (equal? (two '#:k 2 #:k 3) '(#:k 2 3)))
 (define (first-of . xs) (car xs))
-(assert! (symbol? (first-of '#:k)))
+(assert! (keyword? (first-of '#:k)))
+(assert! (not (symbol? (first-of '#:k))))
 
 ;; Keyword arguments aren't part of the rest list, as in Racket
 (define (keys-and-rest #:k [k 0] . rest)
@@ -63,3 +64,23 @@
 (assert! (equal? (leading #:k 2 1 3) '(1 2 (3))))
 (define (fixed a #:k [k 1]) (list a k))
 (assert! (equal? (fixed #:k 2 1) '(1 2)))
+
+;; Keywords are values of their own, as in Racket: the symbol spelled `#:k` is another value
+(assert! (keyword? '#:k))
+(assert! (not (symbol? '#:k)))
+(assert! (symbol? (string->symbol "#:k")))
+(assert! (not (keyword? (string->symbol "#:k"))))
+(assert! (not (equal? '#:k (string->symbol "#:k"))))
+(assert! (eq? '#:k (string->keyword "k")))
+(assert! (equal? (keyword->string '#:apple) "apple"))
+(assert! (keyword<? '#:a '#:b '#:c))
+(assert! (not (keyword<? '#:b '#:a)))
+(assert! (equal? (hash-ref (hash '#:a 1) (string->keyword "a")) 1))
+(assert! (equal? (let ([p (open-output-string)]) (write (list (quote #:k) (string->symbol "#:k")) p) (get-output-string p)) "(#:k |#:k|)"))
+(assert! (identifier? (datum->syntax #'x (string->symbol "#:k"))))
+(assert! (not (identifier? #'#:k)))
+(assert! (keyword? (syntax-e #'#:k)))
+(assert! (keyword? (syntax->datum (datum->syntax #'x '#:k))))
+(define (keyword-of x) (keyword? x))
+(assert! (keyword-of (car (deserialize-value (serialize-value (list '#:k))))))
+(assert! (equal? (match '(#:k 1) [(list #:k n) n]) 1))

@@ -221,8 +221,21 @@ impl SteelMacro {
 
     // The stdlib's own macro, which a use can skip expanding when it's a core form, like a
     // plain `define`
+    // A stdlib macro, or the language's checked `let` over the stdlib's: each stands for the
+    // core form of its name, when used by that name
     pub fn is_core(&self) -> bool {
-        self.module.as_deref() == Some(crate::compiler::modules::STDLIB_MODULE)
+        match self.module.as_deref() {
+            Some(crate::compiler::modules::STDLIB_MODULE) => true,
+            Some(crate::compiler::modules::LET_MODULE) => self.name.resolve() == "let",
+            _ => false,
+        }
+    }
+
+    // A macro of one of the prelude's modules, which a module's imports shadow
+    pub(crate) fn is_prelude(&self) -> bool {
+        self.module
+            .as_deref()
+            .is_some_and(|x| crate::compiler::modules::PRELUDE_MODULES.contains(&x))
     }
 
     pub fn mark_definition_resolved(&mut self, module: &str) {
@@ -1259,40 +1272,23 @@ fn match_single_pattern(
                     },
             }) if literal_matches(v, s, syn, in_scope, globals) => true,
             // Two names of one core form, like `fn` and `lambda`, are the same binding, and so
-            // are `define`, `defn` and `#%define`
+            // are `define`, `defn` and `#%define`. A local of the name hides the form.
             ExprKind::Atom(Atom {
                 syn:
-                    SyntaxObject {
+                    syn @ SyntaxObject {
                         ty: Datum::Identifier(s),
                         ..
                     },
-            }) if steel_parser::ast::CoreForm::named(*s)
-                .is_some_and(|form| steel_parser::ast::CoreForm::named(*v) == Some(form))
-                || steel_parser::ast::CoreForm::is_define_spelling(*s)
-                    && steel_parser::ast::CoreForm::is_define_spelling(*v) =>
+            }) if same_core_form(*s, *v) && !literal_shadowed(s, syn, in_scope, globals) => true,
+            // A literal like `quote` or `if`, written where the reader made it a token. It's
+            // the identifier of that name, which a local can hide too.
+            ExprKind::Atom(Atom { syn }) if keyword_token_name(&syn.ty).is_some_and(|name| {
+                (name == *v || same_core_form(name, *v))
+                    && !literal_shadowed(&name, syn, in_scope, globals)
+            }) =>
             {
                 true
             }
-            // A literal like `quote`, written where the reader made it a token
-            ExprKind::Atom(Atom { syn }) if keyword_token_name(&syn.ty) == Some(*v) => true,
-            ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: Datum::Define, ..
-                },
-            }) if *v == *DEFINE => true,
-            ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: Datum::Lambda, ..
-                },
-            }) if *v == *LAMBDA => true,
-            ExprKind::Atom(Atom {
-                syn: SyntaxObject {
-                    ty: Datum::Begin, ..
-                },
-            }) if *v == *BEGIN => true,
-            ExprKind::Atom(Atom {
-                syn: SyntaxObject { ty: Datum::If, .. },
-            }) if *v == *IF => true,
             ExprKind::Atom(Atom {
                 syn:
                     SyntaxObject {
@@ -2128,6 +2124,14 @@ mod collect_bindings_tests {
 }
 
 // The name of a token the reader makes from a name, like `quote` or `define`
+// Whether two names are spellings of one core form
+fn same_core_form(a: InternedString, b: InternedString) -> bool {
+    steel_parser::ast::CoreForm::named(a)
+        .is_some_and(|form| steel_parser::ast::CoreForm::named(b) == Some(form))
+        || steel_parser::ast::CoreForm::is_define_spelling(a)
+            && steel_parser::ast::CoreForm::is_define_spelling(b)
+}
+
 fn keyword_token_name(ty: &Datum<InternedString>) -> Option<InternedString> {
     use steel_parser::ast::{
         BEGIN, DEFINE, IF, LAMBDA, LET, PLAIN_LET, QUOTE, REQUIRE, RETURN, SET,

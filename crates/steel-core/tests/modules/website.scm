@@ -51,15 +51,13 @@
     [(empty? lst) ""]
     [else (string-append (html->string (first lst)) (html->string (rest lst)))]))
 
-(define (keyword? x)
-  (and (symbol? x) (starts-with? (symbol->string x) "#:")))
 
 (define (split-by lst n)
   ; (displayln lst n)
   (if (not (empty? lst)) (cons (take lst n) (split-by (drop lst n) n)) '()))
 
 (define (format-attribute html)
-  (string-append (trim-start-matches (symbol->string (first html)) "#:")
+  (string-append (keyword->string (first html))
                  "="
                  "\""
                  (second html)

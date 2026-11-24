@@ -2597,7 +2597,7 @@ impl Engine {
                 Datum::StringLiteral(s) => Ok(SteelVal::StringV(s.clone().into())),
                 Datum::CharacterLiteral(c) => Ok(SteelVal::CharV(*c)),
                 // TODO: Keywords shouldn't be misused as an expression - only in function calls are keywords allowed
-                Datum::Keyword(k) => Ok(SteelVal::SymbolV((*k).into())),
+                Datum::Keyword(k) => Ok(crate::rvals::keyword_argument(k.resolve())),
                 what => {
                     // println!("getting here in the eval_atom - code_gen");
                     stop!(UnexpectedToken => what; t.span)

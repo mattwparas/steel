@@ -1,6 +1,6 @@
 use crate::{
     parser::{ParseError, SyntaxObject},
-    tokens::{NumberLiteral, ParenMod, RealLiteral, Datum},
+    tokens::{Datum, NumberLiteral, ParenMod, RealLiteral},
 };
 use alloc::{
     boxed::Box,
@@ -439,9 +439,7 @@ impl ExprKind {
     }
 
     pub fn bool_lit(b: bool) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::BooleanLiteral(
-            b,
-        ))))
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::BooleanLiteral(b))))
     }
 
     pub fn default_if(test: ExprKind, then: ExprKind, els: ExprKind) -> ExprKind {
@@ -2187,7 +2185,9 @@ where
 
             let identifier = pair[0].clone();
             let application_arg = pair[1].clone();
-            must_be_identifier("what let binds", &identifier, syn.span)?;
+            let at = written_or(&identifier, syn.span);
+            must_be_identifier("what let binds", &identifier, at)?;
+            not_bound_twice(&arguments, &identifier, at)?;
 
             arguments.push(identifier);
             application_args.push(application_arg);
@@ -2208,12 +2208,21 @@ where
 
     let define: ExprKind = Define::new(name.clone(), function, at(Datum::Define)).into();
 
-    // Evaluate the application args first:
+    // Evaluate the application args first, into temporaries. Their own scope keeps the body's
+    // identifiers from referring to them.
+    let temporaries = crate::scopes::Scope::fresh();
+    let temporary = |x: usize| {
+        let mut temporary = ExprKind::ident(&format!("%named-let-arg{}", x));
+        if let ExprKind::Atom(a) = &mut temporary {
+            a.syn.scopes = a.syn.scopes.add(temporaries);
+        }
+        temporary
+    };
 
     let mut fake_application_args = application_args
         .iter()
         .enumerate()
-        .map(|(x, _)| ExprKind::ident(&format!("%named-let-arg{}", x)))
+        .map(|(x, _)| temporary(x))
         .collect();
 
     let application: ExprKind = {
@@ -2231,7 +2240,7 @@ where
         application_args
             .into_iter()
             .enumerate()
-            .map(|x| (ExprKind::ident(&format!("%named-let-arg{}", x.0)), x.1))
+            .map(|x| (temporary(x.0), x.1))
             .collect(),
         begin,
         syn.clone(),
@@ -2270,7 +2279,7 @@ where
         ExprKind::List(l) => l.args,
         // Named let
         name @ ExprKind::Atom(_) => {
-            must_be_identifier("the name of a let", &name, syn.span)?;
+            must_be_identifier("the name of a let", &name, written_or(&name, syn.span))?;
             return parse_named_let(value_iter, syn, name);
         }
         _ => {
@@ -2321,7 +2330,9 @@ where
 
             let identifier = pair[0].clone();
             let application_arg = pair[1].clone();
-            must_be_identifier("what let binds", &identifier, syn.span)?;
+            let at = written_or(&identifier, syn.span);
+            must_be_identifier("what let binds", &identifier, at)?;
+            not_bound_twice(&arguments, &identifier, at)?;
 
             arguments.push(identifier);
             application_args.push(application_arg);
@@ -2456,6 +2467,11 @@ impl CoreForm {
         name == *DEFINE || name == *DEFINE_DEFN || name == *PLAIN_DEFINE
     }
 
+    /// Whether a name is spelled like a core form, so a definition of it hides that form
+    pub fn is_core_spelling(name: InternedString) -> bool {
+        CoreForm::named(name).is_some() || CoreForm::is_define_spelling(name)
+    }
+
     /// The core form a list headed by this name is, if nothing binds the name. A `define`
     /// is the core form, except a curried one, `(define ((f a) b) ...)`, which is the
     /// `define` macro's to take apart.
@@ -2572,11 +2588,9 @@ pub fn lower_core_form(
         CoreForm::Quote => parse_single_argument(list.into_iter(), syn, "quote", |expr, syn| {
             Quote::new(expr, syn).into()
         }),
-        CoreForm::Return => {
-            parse_single_argument(list.into_iter(), syn, "return!", |expr, syn| {
-                Return::new(expr, syn).into()
-            })
-        }
+        CoreForm::Return => parse_single_argument(list.into_iter(), syn, "return!", |expr, syn| {
+            Return::new(expr, syn).into()
+        }),
         CoreForm::Require => parse_require(&head, list),
         CoreForm::Set => parse_set(&head, list),
         CoreForm::Begin => parse_begin(head, list),
@@ -2636,7 +2650,10 @@ fn parse_syntax_rules(syn: SyntaxObject, value: ThinVec<ExprKind>) -> Result<Exp
         l.args
     } else {
         return Err(ParseError::SyntaxError(
-            "syntax-rules expects a list of new syntax forms used in the macro".to_string(), syn.span, None));
+            "syntax-rules expects a list of new syntax forms used in the macro".to_string(),
+            syn.span,
+            None,
+        ));
     };
 
     let mut pairs = ThinVec::new();
@@ -2702,6 +2719,33 @@ fn not_an_identifier(what: &str, found: &ExprKind, span: Span) -> ParseError {
         span,
         None,
     )
+}
+
+// Where an expression is written, or else `fallback`
+fn written_or(expr: &ExprKind, fallback: Span) -> Span {
+    match expr.span() {
+        span if span == Span::default() => fallback,
+        span => span,
+    }
+}
+
+// A let binding a name it already binds, the same name with the same scopes
+fn not_bound_twice(bound: &[ExprKind], binder: &ExprKind, span: Span) -> Result<(), ParseError> {
+    let Some(syn) = binder.atom_syntax_object() else {
+        return Ok(());
+    };
+    let twice = bound.iter().any(|x| {
+        x.atom_syntax_object()
+            .is_some_and(|x| x.ty == syn.ty && x.scopes == syn.scopes)
+    });
+    if twice {
+        return Err(ParseError::SyntaxError(
+            format!("let: duplicate identifier: {}", binder),
+            span,
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn must_be_identifier(what: &str, name: &ExprKind, span: Span) -> Result<(), ParseError> {

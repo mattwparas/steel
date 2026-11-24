@@ -190,6 +190,7 @@ impl PlainGlobals {
                         | SteelVal::CharV(_)
                         | SteelVal::StringV(_)
                         | SteelVal::SymbolV(_)
+                        | SteelVal::KeywordV(_)
                 )
             })
             .map(|(slot, value)| (slot, value.clone()))
@@ -1516,6 +1517,7 @@ mod tests {
                 | SteelVal::CharV(_)
                 | SteelVal::StringV(_)
                 | SteelVal::SymbolV(_)
+                | SteelVal::KeywordV(_)
                 | SteelVal::Void => format!("{value}"),
                 SteelVal::ListV(l) => format!(
                     "list [{}]",

@@ -49,6 +49,10 @@ fn drop_value_post_fast_decrement(arg: SteelVal) {
             s.0 .0.fast_decrement_post_ref_count_dec();
         }
 
+        KeywordV(s) => {
+            s.0 .0.fast_decrement_post_ref_count_dec();
+        }
+
         Custom(gc) => {
             gc.0.fast_decrement_post_ref_count_dec();
         }
@@ -176,6 +180,10 @@ fn drop_value_slow_decrement(arg: SteelVal) {
         }
 
         SymbolV(s) => {
+            s.0 .0.raw_slow_decrement();
+        }
+
+        KeywordV(s) => {
             s.0 .0.raw_slow_decrement();
         }
 
