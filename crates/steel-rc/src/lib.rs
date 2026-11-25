@@ -1039,39 +1039,28 @@ impl QueueHandle {
             })))
         };
 
-        if let Some(mut q) = QUEUE.map.get_mut(&key) {
-            q.push(wrapper());
-        } else {
-            // Find or create under one lock. Two threads each creating the
-            // list would lose one.
-            QUEUE.unregistered.entry(key).or_default().push(wrapper());
-        }
+        // Two threads each creating the list would lose one, so push_wrapper
+        // finds or creates under one lock.
+        Self::push_wrapper(key, wrapper());
 
         core::mem::forget(value);
     }
 
     pub fn enqueue<T: ?Sized + 'static>(value: &BiasedRc<T>) {
-        // let key = value.meta().thread_id.load(Ordering::Relaxed);
         let key = value.meta().owner();
+        Self::push_wrapper(
+            key,
+            Wrapper(Box::new(ManuallyDrop::new(BiasedRc::from_inner(value.ptr)))),
+        );
+    }
 
-        // TODO: The thread ID needs to be registered once its created. Otherwise,
-        // this doesn't really work.
+    #[inline(never)]
+    fn push_wrapper(key: Option<ThreadId>, wrapper: Wrapper) {
         if let Some(mut q) = QUEUE.map.get_mut(&key) {
-            q.push(Wrapper(Box::new(ManuallyDrop::new(BiasedRc::from_inner(
-                value.ptr,
-            )))));
+            q.push(wrapper);
         } else {
             // Find or create under one lock, as in `enqueue_merge`
-            QUEUE
-                .unregistered
-                .entry(key)
-                .or_default()
-                .push(Wrapper(Box::new(ManuallyDrop::new(BiasedRc::from_inner(
-                    value.ptr,
-                )))));
-
-            // Fallback thread, for something that is unclaimed
-            // guard.insert_fallback(BiasedRc::from_inner(value.ptr));
+            QUEUE.unregistered.entry(key).or_default().push(wrapper);
         }
     }
 

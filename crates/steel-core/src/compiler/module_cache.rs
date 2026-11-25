@@ -519,7 +519,7 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
             expander: entry.compiled.expander.clone(),
             structs: entry.compiled.structs.clone(),
         };
-        let (body, tables) = steel_parser::tables::writing_tables(|| bincode::serialize(&body));
+        let (body, tables) = steel_parser::tables::writing_tables(|| crate::values::serde::bincode_to_vec(&body));
         let body = body.map_err(|e| e.to_string())?;
 
         let mut prefixes = FxHashMap::default();
@@ -558,9 +558,9 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
                 .map(|id| (*id, sources.get_path(&steel_parser::parser::SourceId(*id))))
                 .collect(),
         };
-        let header = bincode::serialize(&header).map_err(|e| e.to_string())?;
-        let numbering = bincode::serialize(&numbering).map_err(|e| e.to_string())?;
-        let tables = bincode::serialize(&tables).map_err(|e| e.to_string())?;
+        let header = crate::values::serde::bincode_to_vec(&header).map_err(|e| e.to_string())?;
+        let numbering = crate::values::serde::bincode_to_vec(&numbering).map_err(|e| e.to_string())?;
+        let tables = crate::values::serde::bincode_to_vec(&tables).map_err(|e| e.to_string())?;
         let bytes = file_bytes(&[&header, &numbering, &tables, &body]);
 
         let file = entry_file(path).ok_or("no cache directory")?;

@@ -81,7 +81,7 @@ impl LocalMacroManager {
     fn write_to_file(&self, path: PathBuf) -> Result<()> {
         let mut file = File::create(path)?;
 
-        match bincode::serialize(self) {
+        match crate::values::serde::bincode_to_vec(self) {
             Ok(bytes) => {
                 file.write_all(&bytes)?;
                 Ok(())

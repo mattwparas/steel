@@ -93,7 +93,7 @@ macro_rules! extern_binop {
 
 #[cross_platform_fn]
 fn extern_c_add_two(ctx: *mut VmCore, a: SteelVal, b: SteelVal) -> SteelVal {
-    match add_two(&a, &b) {
+    match add_two_fallible(&a, &b) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -109,7 +109,7 @@ fn extern_c_add_two(ctx: *mut VmCore, a: SteelVal, b: SteelVal) -> SteelVal {
 
 #[cross_platform_fn]
 fn extern_c_add_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -> SteelVal {
-    match add_two(&a, &b).and_then(|x| add_two(&x, &c)) {
+    match add_two_fallible(&a, &b).and_then(|x| add_two_fallible(&x, &c)) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -163,9 +163,9 @@ fn extern_c_add_four(
     c: SteelVal,
     d: SteelVal,
 ) -> SteelVal {
-    match add_two(&a, &b)
-        .and_then(|x| add_two(&x, &c))
-        .and_then(|x| add_two(&x, &d))
+    match add_two_fallible(&a, &b)
+        .and_then(|x| add_two_fallible(&x, &c))
+        .and_then(|x| add_two_fallible(&x, &d))
     {
         Ok(v) => v,
         Err(e) => {
@@ -190,10 +190,10 @@ fn extern_c_add_five(
     d: SteelVal,
     e: SteelVal,
 ) -> SteelVal {
-    match add_two(&a, &b)
-        .and_then(|x| add_two(&x, &c))
-        .and_then(|x| add_two(&x, &d))
-        .and_then(|x| add_two(&x, &e))
+    match add_two_fallible(&a, &b)
+        .and_then(|x| add_two_fallible(&x, &c))
+        .and_then(|x| add_two_fallible(&x, &d))
+        .and_then(|x| add_two_fallible(&x, &e))
     {
         Ok(v) => v,
         Err(e) => {
@@ -219,11 +219,11 @@ fn extern_c_add_six(
     e: SteelVal,
     f: SteelVal,
 ) -> SteelVal {
-    match add_two(&a, &b)
-        .and_then(|x| add_two(&x, &c))
-        .and_then(|x| add_two(&x, &d))
-        .and_then(|x| add_two(&x, &e))
-        .and_then(|x| add_two(&x, &f))
+    match add_two_fallible(&a, &b)
+        .and_then(|x| add_two_fallible(&x, &c))
+        .and_then(|x| add_two_fallible(&x, &d))
+        .and_then(|x| add_two_fallible(&x, &e))
+        .and_then(|x| add_two_fallible(&x, &f))
     {
         Ok(v) => v,
         Err(e) => {
@@ -250,12 +250,12 @@ fn extern_c_add_seven(
     f: SteelVal,
     g: SteelVal,
 ) -> SteelVal {
-    match add_two(&a, &b)
-        .and_then(|x| add_two(&x, &c))
-        .and_then(|x| add_two(&x, &d))
-        .and_then(|x| add_two(&x, &e))
-        .and_then(|x| add_two(&x, &f))
-        .and_then(|x| add_two(&x, &g))
+    match add_two_fallible(&a, &b)
+        .and_then(|x| add_two_fallible(&x, &c))
+        .and_then(|x| add_two_fallible(&x, &d))
+        .and_then(|x| add_two_fallible(&x, &e))
+        .and_then(|x| add_two_fallible(&x, &f))
+        .and_then(|x| add_two_fallible(&x, &g))
     {
         Ok(v) => v,
         Err(e) => {
@@ -283,13 +283,13 @@ fn extern_c_add_eight(
     g: SteelVal,
     h: SteelVal,
 ) -> SteelVal {
-    match add_two(&a, &b)
-        .and_then(|x| add_two(&x, &c))
-        .and_then(|x| add_two(&x, &d))
-        .and_then(|x| add_two(&x, &e))
-        .and_then(|x| add_two(&x, &f))
-        .and_then(|x| add_two(&x, &g))
-        .and_then(|x| add_two(&x, &h))
+    match add_two_fallible(&a, &b)
+        .and_then(|x| add_two_fallible(&x, &c))
+        .and_then(|x| add_two_fallible(&x, &d))
+        .and_then(|x| add_two_fallible(&x, &e))
+        .and_then(|x| add_two_fallible(&x, &f))
+        .and_then(|x| add_two_fallible(&x, &g))
+        .and_then(|x| add_two_fallible(&x, &h))
     {
         Ok(v) => v,
         Err(e) => {
@@ -310,7 +310,7 @@ fn extern_c_add_two_binop_register(ctx: *mut VmCore, reg: usize, b: SteelVal) ->
     let offset = ctx.get_offset();
     let a = &ctx.thread.stack[reg + offset];
 
-    match add_two(a, &b) {
+    match add_two_fallible(a, &b) {
         Ok(v) => v,
         Err(e) => {
             ctx.result = Some(Err(e));
@@ -327,7 +327,7 @@ fn extern_c_add_two_binop_register_both(ctx: *mut VmCore, reg1: usize, reg2: usi
     let a = &ctx.thread.stack[reg1 + offset];
     let b = &ctx.thread.stack[reg2 + offset];
 
-    match add_two(a, b) {
+    match add_two_fallible(a, b) {
         Ok(v) => v,
         Err(e) => {
             ctx.result = Some(Err(e));
@@ -505,9 +505,9 @@ extern_binop!(extern_c_sub_two, subtract_primitive);
 
 // Go through the primitive so a pair that cannot be ordered raises, the same
 // as `gt`/`gte`. `SteelVal::BoolV(a <= b)` would answer `#false` for it.
-extern_binop!(extern_c_lt_two, lt_primitive);
+extern_binop!(extern_c_lt_two, lt_outlined);
 
-extern_binop!(extern_c_lte_two, lte_primitive);
+extern_binop!(extern_c_lte_two, lte_outlined);
 
 // Bool-returning comparisons on two arbitrary values.
 //
@@ -623,7 +623,7 @@ fn extern_c_gte_two_value_bool(ctx: *mut VmCore, a: SteelVal, b: SteelVal) -> bo
 // `#false`.
 #[cross_platform_fn]
 fn extern_c_lt_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -> SteelVal {
-    match lt_primitive(&[a, b, c]) {
+    match lt_outlined(&[a, b, c]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -636,7 +636,7 @@ fn extern_c_lt_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) ->
 
 #[cross_platform_fn]
 fn extern_c_lte_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -> SteelVal {
-    match lte_primitive(&[a, b, c]) {
+    match lte_outlined(&[a, b, c]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -649,7 +649,7 @@ fn extern_c_lte_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -
 
 #[cross_platform_fn]
 fn extern_c_gt_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -> SteelVal {
-    match gt_primitive(&[a, b, c]) {
+    match gt_outlined(&[a, b, c]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -662,7 +662,7 @@ fn extern_c_gt_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) ->
 
 #[cross_platform_fn]
 fn extern_c_gte_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -> SteelVal {
-    match gte_primitive(&[a, b, c]) {
+    match gte_outlined(&[a, b, c]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -678,7 +678,7 @@ fn extern_c_gte_three(ctx: *mut VmCore, a: SteelVal, b: SteelVal, c: SteelVal) -
 #[cross_platform_fn]
 fn extern_c_lte_two_int(ctx: *mut VmCore, a: SteelVal, b: SteelVal) -> SteelVal {
     assert!(matches!(b, SteelVal::IntV(_)));
-    match lte_primitive(&[a, b]) {
+    match lte_outlined(&[a, b]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -852,7 +852,7 @@ fn extern_c_gt_register_int(ctx: *mut VmCore, reg: usize, b: SteelVal) -> bool {
 #[cross_platform_fn]
 fn extern_c_lt_two_int(ctx: *mut VmCore, a: SteelVal, b: SteelVal) -> SteelVal {
     assert!(matches!(b, SteelVal::IntV(_)));
-    match lt_primitive(&[a, b]) {
+    match lt_outlined(&[a, b]) {
         Ok(v) => v,
         Err(e) => {
             let guard = unsafe { &mut *ctx };
@@ -879,9 +879,9 @@ fn extern_c_null_handler(a: SteelVal) -> SteelVal {
     SteelVal::BoolV(result)
 }
 
-extern_binop!(extern_c_gt_two, gt_primitive);
+extern_binop!(extern_c_gt_two, gt_outlined);
 
-extern_binop!(extern_c_gte_two, gte_primitive);
+extern_binop!(extern_c_gte_two, gte_outlined);
 
 extern_binop!(extern_c_mult_two, multiply_primitive);
 
@@ -935,3 +935,26 @@ fn variadic_numeric_spilled(ctx: *mut VmCore<'_>, code: usize, arity: usize) -> 
         }
     }
 }
+
+// The comparisons are `#[inline(always)]` for the VM; these slow paths share
+// one copy of each instead.
+#[inline(never)]
+fn lt_outlined(args: &[SteelVal]) -> Result<SteelVal> {
+    lt_primitive(args)
+}
+
+#[inline(never)]
+fn lte_outlined(args: &[SteelVal]) -> Result<SteelVal> {
+    lte_primitive(args)
+}
+
+#[inline(never)]
+fn gt_outlined(args: &[SteelVal]) -> Result<SteelVal> {
+    gt_primitive(args)
+}
+
+#[inline(never)]
+fn gte_outlined(args: &[SteelVal]) -> Result<SteelVal> {
+    gte_primitive(args)
+}
+

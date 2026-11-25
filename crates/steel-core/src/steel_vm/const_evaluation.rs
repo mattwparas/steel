@@ -37,7 +37,6 @@ use steel_parser::span::Span;
 use steel_parser::tokens::{IntLiteral, RealLiteral};
 use thin_vec::ThinVec;
 
-use super::cache::MemoizationTable;
 
 type SharedEnv = Rc<RefCell<ConstantEnv>>;
 
@@ -190,13 +189,11 @@ pub struct ConstantEvaluatorManager<'a> {
     set_idents: FxHashSet<InternedString>,
     pub(crate) changed: bool,
     opt_level: OptLevel,
-    _memoization_table: &'a mut MemoizationTable,
     kernel: &'a mut Option<Kernel>,
 }
 
 impl<'a> ConstantEvaluatorManager<'a> {
     pub fn new(
-        memoization_table: &'a mut MemoizationTable,
         constant_bindings: HashMap<InternedString, SteelVal, FxBuildHasher>,
         opt_level: OptLevel,
         kernel: &'a mut Option<Kernel>,
@@ -206,7 +203,6 @@ impl<'a> ConstantEvaluatorManager<'a> {
             set_idents: HashSet::default(),
             changed: false,
             opt_level,
-            _memoization_table: memoization_table,
             kernel,
         }
     }
@@ -262,7 +258,6 @@ impl<'a> ConstantEvaluatorManager<'a> {
                 &self.set_idents,
                 &expr_level_set_idents,
                 self.opt_level,
-                self._memoization_table,
                 self.kernel,
             );
             let mut output = eval.visit(expr)?;
@@ -296,7 +291,6 @@ impl<'a> ConstantEvaluatorManager<'a> {
         //             &self.set_idents,
         //             &set,
         //             self.opt_level,
-        //             self.memoization_table,
         //             self.kernel,
         //         );
         //         let output = eval.visit(x);
@@ -313,7 +307,6 @@ struct ConstantEvaluator<'a> {
     expr_level_set_idents: &'a FxHashSet<InternedString>,
     changed: bool,
     opt_level: OptLevel,
-    _memoization_table: &'a mut MemoizationTable,
     kernel: &'a mut Option<Kernel>,
     scope_contains_define: bool,
 }
@@ -336,7 +329,6 @@ impl<'a> ConstantEvaluator<'a> {
         set_idents: &'a FxHashSet<InternedString>,
         expr_level_set_idents: &'a FxHashSet<InternedString>,
         opt_level: OptLevel,
-        memoization_table: &'a mut MemoizationTable,
         kernel: &'a mut Option<Kernel>,
     ) -> Self {
         Self {
@@ -345,7 +337,6 @@ impl<'a> ConstantEvaluator<'a> {
             expr_level_set_idents,
             changed: false,
             opt_level,
-            _memoization_table: memoization_table,
             kernel,
             scope_contains_define: false,
         }
@@ -522,28 +513,9 @@ impl<'a> ConstantEvaluator<'a> {
 
                     self.handle_output(output, func, raw_args)
                 }
-                // TODO: Eventually, re-enable the memoization table
                 SteelVal::FuncV(f) => {
-                    // TODO: Clean this up - we shouldn't even enter this section of the code w/o having
-                    // the actual atom itself.
-                    // let output = if let Some(output) = self
-                    // .memoization_table
-                    // .get(SteelVal::FuncV(f), args.to_vec())
-                    // {
-                    // output
-                    // } else {
-
                     let output = f(args)
                         .map_err(|e| e.set_span_if_none(func.atom_syntax_object().unwrap().span));
-
-                    // self.memoization_table.insert(
-                    //     SteelVal::FuncV(f),
-                    //     args.to_vec(),
-                    //     output.clone(),
-                    // );
-
-                    // output
-                    // };
 
                     self.handle_output(output, func, raw_args)
                 }

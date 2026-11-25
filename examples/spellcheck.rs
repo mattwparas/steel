@@ -14,8 +14,6 @@ use std::process;
 use steel::gc::{MutContainer, Shared, SharedMut};
 use steel::steel_vm::register_fn::RegisterFn;
 
-use env_logger::Builder;
-use log::LevelFilter;
 
 /// An implementation of a spell check in steel, with the levenshtein distance calculated
 /// via Rust, and a BKTree implementation in steel
@@ -29,11 +27,7 @@ use log::LevelFilter;
 /// This will launch a repl instance after building the spellchecker
 /// see `spellcheck.rkt` for the exact script
 fn main() {
-    let mut builder = Builder::new();
-
-    builder
-        .filter(Some("steel::compiler::code_generator"), LevelFilter::Trace)
-        .init();
+    steel_logger::init_from_spec("steel::compiler::code_generator=trace");
 
     let mut vm = configure_engine();
 

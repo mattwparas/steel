@@ -571,8 +571,7 @@ pub struct NonInteractiveProgramImage {
 
 impl NonInteractiveProgramImage {
     pub fn write_bytes_to_file(&self, out: &Path) {
-        let mut f = std::fs::File::create(out).unwrap();
-        bincode::serialize_into(&mut f, self).unwrap();
+        std::fs::write(out, self.as_bytes()).unwrap();
     }
 
     pub fn as_bytes(&self) -> Vec<u8> {

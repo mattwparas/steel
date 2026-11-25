@@ -1,0 +1,10 @@
+[package]
+name = "steel-unicode"
+edition = "2021"
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Unicode case mapping, case folding and decimal digits for steel, from generated tables"
+repository = "https://github.com/mattwparas/steel"
+exclude = ["generate"]
+
+[dependencies]

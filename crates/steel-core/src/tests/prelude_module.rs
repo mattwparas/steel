@@ -872,6 +872,19 @@ fn local_function_arity_errors_are_its_own() {
         ),
         "(4 6)"
     );
+    // A wrong call of one group function under a local that rebinds another is still seen
+    let program = "(define (h k)\n  (define (f x) (+ x k))\n  (define (g y) ((lambda (g) (f 1 2 3)) 0))\n  (g 0))\n(h 1)";
+    let (got, at) = error_at(&[], program);
+    assert!(got.contains("expected 1 arguments, found 3"), "{got}");
+    assert_eq!(at, "f");
+    // A local of the same name taking other arguments is another function
+    assert_eq!(
+        message(
+            &[],
+            "(define (g k) (define (f x) (if (> x 10) x (f (+ x k)))) (+ (f 1) ((lambda (f) (f 1 2)) (lambda (a b) (+ a b))))) (g 3)"
+        ),
+        "16"
+    );
 }
 
 // A syntax-rules literal named like a core form is that binding: a local of its name isn't it
@@ -926,7 +939,107 @@ fn phase1_locals_named_like_forms() {
                (f 5)"#,
             "5",
         ),
+        // Every spelling of a form: `fn` and `defn` are locals here too
+        (
+            r#"(define-syntax (f stx)
+                 (define (call fn) (fn 3))
+                 (define (twice defn) (defn (defn 4)))
+                 (datum->syntax stx (list 'quote (list (call list) (twice list)))))
+               (f)"#,
+            "((3) ((4)))",
+        ),
+        // A local `if` in one function isn't the `if` of another
+        (
+            r#"(begin-for-syntax
+                 (define (h if) (if 1))
+                 (define (k) (list (h list) (if #t 2 3))))
+               (define-syntax (f stx) (datum->syntax stx (list 'quote (k))))
+               (f)"#,
+            "((1) 2)",
+        ),
     ] {
         assert_eq!(message(&[], program), expected, "{program}");
     }
+}
+
+// A template that binds a name and also refers to its module's variable of that name keeps
+// the two apart in phase 1 code, as in Racket
+#[test]
+fn phase1_template_binders_are_scoped() {
+    let modules = [(
+        "tmp-macro",
+        r#"(provide m)
+           (define tmp 10)
+           (define-syntax m (syntax-rules () [(_ e) (list (let ([tmp 1]) (+ e tmp)) tmp)]))"#,
+    )];
+    let program = r#"(require (for-syntax "tmp-macro"))
+        (define-syntax (f stx) (datum->syntax stx (list 'quote (m 5))))
+        (f)"#;
+    assert_eq!(message(&modules, program), "(6 10)");
+
+    // Each binding form's own scope: a body's defines, a let*'s names one at a time, a
+    // default seeing only the parameters before it, a quasiquote's data, a local named lambda
+    let modules = [(
+        "scoped-macros",
+        r#"(provide m1 m2 m3 q1 q2)
+           (define tmp 10)
+           (define-syntax m1 (syntax-rules () [(_) (let ([a 1]) (define tmp 2) (+ a tmp))]))
+           (define-syntax m2 (syntax-rules () [(_) (let* ([tmp (+ tmp 1)]) tmp)]))
+           (define-syntax m3
+             (syntax-rules () [(_) (let () (define (f [a tmp] [tmp 2]) (list a tmp)) (f))]))
+           (define-syntax q1 (syntax-rules () [(_) (let ([tmp 1]) `(,tmp (let ([tmp 2]) tmp)))]))
+           (define-syntax q2
+             (syntax-rules () [(_) (let () (define (g lambda) (lambda tmp)) (g (lambda (x) x)))]))"#,
+    )];
+    let program = r#"(require (for-syntax "scoped-macros"))
+        (begin-for-syntax
+          (define (g) (let () (define (fn x) (list 'local x)) (fn 3))))
+        (define-syntax (f stx)
+          (datum->syntax stx (list 'quote (list (g) (m1) (m2) (m3) (q1) (q2)))))
+        (f)"#;
+    assert_eq!(
+        message(&modules, program),
+        "((local 3) 3 11 (10 2) (1 (let ((tmp 2)) tmp)) 10)"
+    );
+    // A local named quote or syntax is called, a letrec's values don't see its body's defines,
+    // a curried define's parameters and case-lambda's clauses are scopes
+    let modules = [(
+        "more-scoped-macros",
+        r#"(provide n1 n2 n3)
+           (define tmp 10)
+           (define-syntax n1
+             (syntax-rules () [(_) (let ([tmp 1]) (letrec ([a tmp]) (define tmp 2) a))]))
+           (define-syntax n2
+             (syntax-rules () [(_) (let () (define ((mk tmp) x) (+ tmp x)) (list ((mk 1) 2) tmp))]))
+           (define-syntax n3
+             (syntax-rules ()
+               [(_) (let ([f (case-lambda [(tmp) (+ tmp 1)] [(a b) (+ a b tmp)])])
+                      (list (f 1) (f 1 2)))]))"#,
+    )];
+    let program = r#"(require (for-syntax "more-scoped-macros"))
+        (begin-for-syntax (define (h quote) (quote 1)) (define (h2 syntax) (syntax 2)))
+        (define-syntax (f stx)
+          (datum->syntax stx (list 'quote (list (h list) (h2 list) (n1) (n2) (n3)))))
+        (f)"#;
+    assert_eq!(message(&modules, program), "((1) (2) 1 (3 10) (2 13))");
+}
+
+// A local renamed at phase 1 is renamed in a quasisyntax's holes too, and a call of a local
+// named `defn` in a body defines nothing
+#[test]
+fn phase1_renames_reach_holes_and_skip_local_calls() {
+    let program = r#"(define-syntax (m stx) (define (g if) #`(quote #,(if 1))) (g list))
+        (begin-for-syntax (define (f2 defn tmp) (defn tmp) tmp))
+        (define-syntax (n stx) (datum->syntax stx (f2 (lambda (x) x) 7)))
+        (list (m) (n))"#;
+    assert_eq!(message(&[], program), "((1) 7)");
+}
+
+// A letrec's body is a definition context of its own, as in Racket
+#[test]
+fn letrec_body_defines_are_its_own() {
+    assert_eq!(
+        message(&[], "(let ([tmp 1]) (letrec ([a tmp]) (define tmp 2) a))"),
+        "1"
+    );
 }

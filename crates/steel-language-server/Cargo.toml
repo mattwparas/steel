@@ -9,7 +9,7 @@ description = "Steel language server"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-env_logger = "0.10.0"
+steel-logger = { path = "../steel-logger", version = "0.8.3" }
 ropey = "1.5.0"
 serde_json = "1.0.92"
 tokio = { version = "1.29.1", features = ["full"] }

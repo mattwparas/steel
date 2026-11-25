@@ -3119,7 +3119,8 @@ impl SteelVal {
         | (1 << SteelVal::COMPLEX_TAG)
         | (1 << SteelVal::BYTEVECTOR_TAG)
         | (1 << SteelVal::BOXED_FUNCTION_TAG)
-        | (1 << SteelVal::MUTABLE_STRUCT_TAG);
+        | (1 << SteelVal::MUTABLE_STRUCT_TAG)
+        | (1 << SteelVal::KEYWORD_TAG);
 
     pub const WEAK_RC_MASK: u64 =
         (1 << SteelVal::HEAP_REF_VECTOR_TAG) | (1 << SteelVal::HEAP_REF_VALUE_TAG);
@@ -3809,13 +3810,12 @@ impl DatumSpans {
         match value {
             ListV(l) if !l.is_empty() => {
                 if let Some(SymbolV(head)) = l.first() {
-                    let head = head.as_str();
-                    let unprefixed = head.rsplit("__").next().unwrap_or(head);
+                    let unprefixed = crate::parser::expand_visitor::unmangled(head.as_str());
                     if LEFT_ALONE.contains(&unprefixed) {
                         return value.clone();
                     }
                 }
-                match self.spans.get(&list_key(l)) {
+                match self.spans.get(&list_key(l)).filter(|(_, x)| x.len() == l.len()) {
                     Some((span, elements)) => {
                         let rebuilt = l
                             .iter()

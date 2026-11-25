@@ -1717,6 +1717,17 @@ impl<'a> FunctionTranslator<'a> {
         merge: impl Fn(&mut Self),
         then_cold: bool,
     ) {
+        self.branch_then_merge_dyn(test_condition, &then, &merge, then_cold)
+    }
+
+    #[inline(never)]
+    fn branch_then_merge_dyn(
+        &mut self,
+        test_condition: Value,
+        then: &dyn Fn(&mut Self),
+        merge: &dyn Fn(&mut Self),
+        then_cold: bool,
+    ) {
         if let Some(taken) = self.const_bool(test_condition) {
             if taken {
                 then(self);
@@ -1874,6 +1885,18 @@ impl<'a> FunctionTranslator<'a> {
         test_condition: Value,
         then: impl Fn(&mut Self) -> Option<Value>,
         else_thunk: impl Fn(&mut Self) -> Option<Value>,
+        result_type: Option<Type>,
+        else_cold: bool,
+    ) -> Option<Value> {
+        self.converging_branches_dyn(test_condition, &then, &else_thunk, result_type, else_cold)
+    }
+
+    #[inline(never)]
+    fn converging_branches_dyn(
+        &mut self,
+        test_condition: Value,
+        then: &dyn Fn(&mut Self) -> Option<Value>,
+        else_thunk: &dyn Fn(&mut Self) -> Option<Value>,
         result_type: Option<Type>,
         else_cold: bool,
     ) -> Option<Value> {

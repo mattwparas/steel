@@ -14,7 +14,7 @@ use crate::{
     gc::Gc,
     primitives::{
         lists::{cdr_no_check_two, cons, list_ref, steel_list_contains, steel_memq},
-        numbers::add_two,
+        numbers::add_two_fallible,
         vectors::{mut_vec_push, mut_vec_set, steel_mut_vec_set},
     },
     rvals::Result,

@@ -102,7 +102,7 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<FutureResult> {
             if !args.is_empty() {
-                stop!(ArityMismatch => format!("{} expected 0 arguments, got {}", name, args.len()));
+                return Err(arity_error_zero(&name, args.len()));
             }
 
             let res = func();
@@ -158,7 +158,7 @@ impl<RET: IntoSteelVal, FN: Fn() -> RET + SendSyncStatic> RegisterFn<FN, Wrapper
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if !args.is_empty() {
-                stop!(ArityMismatch => format!("{} expected 0 arguments, got {}", name, args.len()));
+                return Err(arity_error_zero(&name, args.len()));
             }
 
             let res = func();
@@ -201,13 +201,10 @@ impl<RET: IntoSteelVal, SELF: AsRefSteelVal, FN: Fn(&SELF) -> RET + SendSyncStat
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&input);
 
@@ -250,13 +247,10 @@ impl<RET: IntoSteelVal, SELF: AsRefMutSteelVal, FN: Fn(&mut SELF) -> RET + SendS
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input);
 
@@ -302,13 +296,10 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut());
 
@@ -353,17 +344,11 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), &mut area);
 
@@ -408,17 +393,11 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), &mut area);
 
@@ -466,25 +445,13 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 4 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 4, args.len()));
+                return Err(arity_error(&name, 4, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, area, &mut frame.as_mut(), &mut ctx.as_mut());
 
@@ -538,25 +505,13 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 4 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 4, args.len()));
+                return Err(arity_error(&name, 4, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, area, &mut frame.as_mut(), &mut ctx.as_mut());
 
@@ -609,23 +564,14 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
             let mut nursery = <AREA as AsRefSteelVal>::Nursery::default();
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::as_ref(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::as_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, &area, &mut ctx.as_mut());
 
@@ -677,23 +623,14 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
             let mut nursery = <SELF as AsRefSteelVal>::Nursery::default();
 
-            let mut input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&input, area, ctx.as_ro());
 
@@ -748,18 +685,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
@@ -793,18 +724,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
@@ -854,18 +779,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
@@ -895,18 +814,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
@@ -952,18 +865,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
@@ -991,18 +898,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
@@ -1057,14 +958,11 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1155,14 +1053,11 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1249,18 +1144,12 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let arg = ARG::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let arg = ARG::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1347,21 +1236,15 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_ro() as *const _;
 
-            let arg = ARG::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let arg = ARG::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(unsafe { &(*pointer) }, arg);
 
@@ -1422,14 +1305,11 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_ro() as *const _;
 
@@ -1492,23 +1372,14 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
             let mut nursery = <AREA as AsRefSteelVal>::Nursery::default();
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::as_ref(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::as_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, &area, &mut ctx.as_mut());
 
@@ -1560,23 +1431,14 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
             let mut nursery = <SELF as AsRefSteelVal>::Nursery::default();
 
-            let mut input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let mut ctx = <CTX>::as_ref_from_ref(&args[2]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx = <CTX>::as_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&input, area, ctx.as_ro());
 
@@ -1631,18 +1493,12 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
@@ -1676,26 +1532,17 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 3 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 3, args.len()));
+                return Err(arity_error(&name, 3, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
                 temp_res.as_slice_repr(),
-                F::from_steelval(&args[2]).map_err(|mut e| {
-                    e.prepend_message(&format!("{}:", name));
-                    e
-                })?,
+                F::from_steelval(&args[2]).map_err(|e| prefix_error(e, &name))?,
             );
 
             let res = res.into_steelval();
@@ -1750,14 +1597,11 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1848,14 +1692,11 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1944,18 +1785,12 @@ impl<
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
-            let arg = ARG::from_steelval(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let arg = ARG::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -2101,7 +1936,7 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<FutureResult> {
             if !args.is_empty() {
-                stop!(ArityMismatch => format!("{} expected 0 arguments, got {}", name, args.len()));
+                return Err(arity_error_zero(&name, args.len()));
             }
 
             let res = func();
@@ -2130,7 +1965,7 @@ impl<RET: IntoSteelVal, FN: Fn() -> RET + SendSyncStatic> RegisterFn<FN, Wrapper
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if !args.is_empty() {
-                stop!(ArityMismatch => format!("{} expected 0 arguments, got {}", name, args.len()));
+                return Err(arity_error_zero(&name, args.len()));
             }
 
             let res = func();
@@ -2169,15 +2004,12 @@ impl<RET: IntoSteelVal, SELF: AsRefSteelVal, FN: Fn(&SELF) -> RET + SendSyncStat
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             let mut nursery = <SELF::Nursery>::default();
 
-            let input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&input);
 
@@ -2206,15 +2038,12 @@ impl<RET: IntoSteelVal, SELF: AsRefSteelVal, FN: Fn(&SELF) -> RET + SendSyncStat
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
             let mut nursery = <SELF::Nursery>::default();
 
-            let input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&input);
 
@@ -2256,13 +2085,10 @@ impl<RET: IntoSteelVal, SELF: AsRefMutSteelVal, FN: Fn(&mut SELF) -> RET + SendS
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input);
 
@@ -2308,13 +2134,10 @@ impl<
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut());
 
@@ -2355,13 +2178,10 @@ impl<RET: IntoSteelVal, SELF: AsRefSteelValFromRef, FN: Fn(&SELF) -> RET + SendS
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(input.as_ro());
 
@@ -2406,15 +2226,11 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             let mut input = <SELF>::as_ref_from_ref(&args[0])?;
-            let arg = <ARG>::from_steelval(&args[1]).map_err(|mut err| {
-                err.prepend_message(":");
-                err.prepend_message(name);
-                err
-            })?;
+            let arg = <ARG>::from_steelval(&args[1]).map_err(|err| prefix_error(err, &name))?;
 
             let res = func(input.as_ro(), arg);
 
@@ -2457,13 +2273,10 @@ impl<RET: IntoSteelVal, SELF: AsRefSteelValFromRef, FN: Fn(&SELF) -> RET + SendS
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 1 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 1, args.len()));
+                return Err(arity_error(&name, 1, args.len()));
             }
 
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(input.as_ro());
 
@@ -2523,22 +2336,16 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             let mut nursery = <A::Nursery>::default();
 
-            let one = A::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let one = A::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let mut nursery = <B::Nursery>::default();
 
-            let two = B::as_ref(&args[1]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+            let two = B::as_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&one, &two);
 
@@ -2588,7 +2395,7 @@ impl<
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             if args.len() != 2 {
-                stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 2, args.len()));
+                return Err(arity_error(&name, 2, args.len()));
             }
 
             let mut nursery = <B::Nursery>::default();
@@ -2596,11 +2403,7 @@ impl<
             let input = B::as_ref(&args[1])?;
 
             let res = func(
-                A::from_steelval(&args[0]).map_err(|mut err| {
-                    err.prepend_message(":");
-                    err.prepend_message(name);
-                    err
-                })?,
+                A::from_steelval(&args[0]).map_err(|err| prefix_error(err, &name))?,
                 &input,
             );
 
@@ -2664,14 +2467,10 @@ macro_rules! impl_register_fn {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
-                    let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|mut err| {
-                        err.prepend_message(":");
-                        err.prepend_message(name);
-                        err
-                    })?,)*);
+                    let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
                     // Check the declared argument types in debug builds.
                     #[cfg(debug_assertions)]
@@ -2729,14 +2528,10 @@ macro_rules! impl_register_fn {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
-                    let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|mut err| {
-                        err.prepend_message(":");
-                        err.prepend_message(name);
-                        err
-                    })?,)*);
+                    let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
                     // Check the declared argument types in debug builds.
                     #[cfg(debug_assertions)]
@@ -2798,7 +2593,7 @@ macro_rules! impl_register_fn {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<FutureResult> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
                     let res = func($(<$param>::from_steelval(&args[$idx])?,)*);
@@ -2831,7 +2626,7 @@ macro_rules! impl_register_fn {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<FutureResult> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
                     let res = func($(<$param>::from_steelval(&args[$idx])?,)*);
@@ -2881,21 +2676,14 @@ macro_rules! impl_register_fn_self {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
                     let mut nursery = <SELF::Nursery>::default();
 
-                    let input = <SELF>::as_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+                    let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-                    let res = func(&input, $(<$param>::from_steelval(&args[$idx]).map_err(|mut err| {
-                                    err.prepend_message(":");
-                                    err.prepend_message(name);
-                                    err
-                              })?,)*);
+                    let res = func(&input, $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
                     let res = res.into_steelval();
                     #[cfg(debug_assertions)]
@@ -2938,19 +2726,12 @@ macro_rules! impl_register_fn_self {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
-                    let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+                    let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-                    let res = func(&mut input, $(<$param>::from_steelval(&args[$idx]).map_err(|mut err| {
-                            err.prepend_message(":");
-                            err.prepend_message(name);
-                            err
-                        })?,)*);
+                    let res = func(&mut input, $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
                     let res = res.into_steelval();
                     #[cfg(debug_assertions)]
@@ -2994,19 +2775,12 @@ macro_rules! impl_register_fn_self {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                     if args.len() != $arg_count {
-                        stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                        return Err(arity_error(&name, $arg_count, args.len()));
                     }
 
-                    let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                e.prepend_message(&format!("{}:", name));
-                e
-            })?;
+                    let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-                    let res = func(&mut input.as_mut(), $(<$param>::from_steelval(&args[$idx]).map_err(|mut err| {
-                            err.prepend_message(":");
-                            err.prepend_message(name);
-                            err
-                        })?,)*);
+                    let res = func(&mut input.as_mut(), $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
                     let res = res.into_steelval();
                     #[cfg(debug_assertions)]
@@ -3033,18 +2807,12 @@ macro_rules! impl_register_fn_self {
 
              let f = move |args: &[SteelVal]| -> Result<SteelVal> {
                  if args.len() != $arg_count {
-                     stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, $arg_count, args.len()));
+                     return Err(arity_error(&name, $arg_count, args.len()));
                  }
 
-                 let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|mut e| {
-                    e.prepend_message(&format!("{}:", name));
-                    e
-                 })?;
+                 let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-                 let res = func(&mut input.as_mut(), $(<$param>::from_steelval(&args[$idx]).map_err(|mut e| {
-                    e.prepend_message(&format!("{}:", name));
-                    e
-                 })?,)*);
+                 let res = func(&mut input.as_mut(), $(<$param>::from_steelval(&args[$idx]).map_err(|e| prefix_error(e, &name))?,)*);
 
                  let res = res.into_steelval();
                  #[cfg(debug_assertions)]
@@ -3099,3 +2867,29 @@ impl_register_fn_self!(13 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, 
 impl_register_fn_self!(14 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11, M: 12, N: 13);
 impl_register_fn_self!(15 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11, M: 12, N: 13, O: 14);
 impl_register_fn_self!(16 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11, M: 12, N: 13, O: 14, P: 15);
+
+#[cold]
+#[inline(never)]
+fn arity_error(name: &str, expected: usize, got: usize) -> crate::rerrs::SteelErr {
+    crate::rerrs::SteelErr::new(
+        crate::rerrs::ErrorKind::ArityMismatch,
+        format!("{} expected {} argument, got {}", name, expected, got),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn arity_error_zero(name: &str, got: usize) -> crate::rerrs::SteelErr {
+    crate::rerrs::SteelErr::new(
+        crate::rerrs::ErrorKind::ArityMismatch,
+        format!("{} expected 0 arguments, got {}", name, got),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn prefix_error(mut err: crate::rerrs::SteelErr, name: &str) -> crate::rerrs::SteelErr {
+    err.prepend_message(":");
+    err.prepend_message(name);
+    err
+}

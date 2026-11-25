@@ -1,10 +1,85 @@
-use std::{error::Error, path::PathBuf, process::Command};
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::{error::Error, ffi::OsString};
 
-use cargo_metadata::{Message, MetadataCommand, Package, TargetKind};
-use std::process::Stdio;
+use serde_json::Value;
 
-fn package_contains_dependency_on_steel(packages: &[Package]) -> Option<&Package> {
-    packages.iter().find(|x| x.name.as_ref() == "steel-core")
+// `cargo metadata --format-version 1`, the way cargo_metadata ran it
+fn cargo_metadata(manifest_path: Option<&str>) -> Result<Value, Box<dyn Error>> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut command = Command::new(cargo);
+    command.args(["metadata", "--format-version", "1"]);
+    if let Some(path) = manifest_path {
+        command.arg("--manifest-path").arg(path);
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    let json = stdout
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .ok_or("cargo metadata printed no JSON")?;
+    Ok(serde_json::from_str(json)?)
+}
+
+fn packages(metadata: &Value) -> &[Value] {
+    metadata["packages"]
+        .as_array()
+        .map_or(&[], |p| p.as_slice())
+}
+
+// The resolve's root, or without a resolve, the package at the workspace root
+fn root_package(metadata: &Value) -> Option<&Value> {
+    let packages = packages(metadata);
+    if metadata["resolve"].is_object() {
+        let root = metadata["resolve"]["root"].as_str()?;
+        packages.iter().find(|p| p["id"].as_str() == Some(root))
+    } else {
+        let root = Path::new(metadata["workspace_root"].as_str()?).join("Cargo.toml");
+        packages
+            .iter()
+            .find(|p| p["manifest_path"].as_str().map(Path::new) == Some(root.as_path()))
+    }
+}
+
+// A normal (not dev or build) dependency of the package itself on steel-core
+fn package_depends_on_steel(package: &Value) -> bool {
+    package["dependencies"].as_array().is_some_and(|deps| {
+        deps.iter()
+            .any(|dep| dep["name"].as_str() == Some("steel-core") && dep["kind"].is_null())
+    })
+}
+
+// The files of a compiler-artifact message for a cdylib target
+fn cdylib_files(line: &str) -> Vec<PathBuf> {
+    let Ok(message) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    if message["reason"].as_str() != Some("compiler-artifact") {
+        return Vec::new();
+    }
+    let is_cdylib = message["target"]["kind"]
+        .as_array()
+        .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("cdylib")));
+    if !is_cdylib {
+        return Vec::new();
+    }
+    message["filenames"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| f.as_str().map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /*
@@ -71,27 +146,30 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
     }
 
     // --manifest-path
-    let mut metadata_command = MetadataCommand::new();
+    let mut manifest_path = None;
 
     for pair in args.chunks(2) {
         match &pair {
             &[arg, path] if arg == "--manifest-path" => {
-                metadata_command.manifest_path(path);
+                manifest_path = Some(path.as_str());
             }
             _ => {}
         }
     }
 
-    let metadata = metadata_command.exec()?;
+    let metadata = cargo_metadata(manifest_path)?;
 
-    let package = match metadata.root_package() {
+    let package = match root_package(&metadata) {
         Some(p) => p,
         None => return Err("cargo steel-lib must be run from within a crate".into()),
     };
 
-    println!("Attempting to install: {:#?}", package.name);
+    println!(
+        "Attempting to install: {:#?}",
+        package["name"].as_str().unwrap_or_default()
+    );
 
-    if package_contains_dependency_on_steel(&metadata.packages).is_none() {
+    if !package_depends_on_steel(package) {
         return Err(
             "Cannot install package as a steel dylib - does not contain a dependency on steel!"
                 .into(),
@@ -112,44 +190,37 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
 
     let reader = std::io::BufReader::new(command.stdout.take().unwrap());
 
-    let artifacts = cargo_metadata::Message::parse_stream(reader).filter_map(|x| {
-        if let Ok(Message::CompilerArtifact(artifact)) = x {
-            Some(artifact)
-        } else {
-            None
-        }
-    });
+    for line in reader.lines().map_while(Result::ok) {
+        for file in cdylib_files(&line) {
+            if file.extension() == Some(std::env::consts::DLL_EXTENSION.as_ref()) {
+                println!("Found a cdylib!");
+                let prefix = if cfg!(target_os = "windows") {
+                    "lib"
+                } else {
+                    ""
+                };
+                // Replace all hyphens with lowercase in order to match the naming
+                // conventions
+                let filename = format!("{}{}", prefix, file.file_name().unwrap().to_string_lossy())
+                    .replace("-", "_");
 
-    for last in artifacts {
-        if last.target.kind.contains(&TargetKind::CDyLib) {
-            for file in last.filenames {
-                if file.extension() == Some(std::env::consts::DLL_EXTENSION) {
-                    println!("Found a cdylib!");
-                    let prefix = if cfg!(target_os = "windows") {
-                        "lib"
-                    } else {
-                        ""
-                    };
-                    // Replace all hyphens with lowercase in order to match the naming
-                    // conventions
-                    let filename =
-                        format!("{}{}", prefix, file.file_name().unwrap()).replace("-", "_");
+                // If on windows, prefix with "lib" to match unix
+                steel_home.push(filename);
 
-                    // If on windows, prefix with "lib" to match unix
-                    steel_home.push(filename);
+                println!(
+                    "Copying {} to {}",
+                    file.display(),
+                    steel_home.to_str().unwrap()
+                );
 
-                    println!("Copying {} to {}", file, &steel_home.to_str().unwrap());
-
-                    if steel_home.exists() {
-                        std::fs::remove_file(&steel_home)
-                            .expect("Unable to delete the existing dylib");
-                    }
-
-                    std::fs::copy(file, &steel_home).unwrap();
-
-                    steel_home.pop();
-                    break;
+                if steel_home.exists() {
+                    std::fs::remove_file(&steel_home).expect("Unable to delete the existing dylib");
                 }
+
+                std::fs::copy(file, &steel_home).unwrap();
+
+                steel_home.pop();
+                break;
             }
         }
     }

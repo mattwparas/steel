@@ -597,9 +597,9 @@ fn to_tabled_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
             format!("saving a boot image: {e}"),
         )
     };
-    let (body, tables) = steel_parser::tables::writing_tables(|| bincode::serialize(value));
+    let (body, tables) = steel_parser::tables::writing_tables(|| crate::values::serde::bincode_to_vec(value));
     let body = body.map_err(error)?;
-    let tables = bincode::serialize(&tables).map_err(error)?;
+    let tables = crate::values::serde::bincode_to_vec(&tables).map_err(error)?;
     let mut bytes = Vec::with_capacity(8 + tables.len() + body.len());
     bytes.extend_from_slice(&(tables.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&tables);
@@ -1217,7 +1217,7 @@ mod tests {
             engine.virtual_machine.global_env.roots(),
         )
         .unwrap();
-        let bytes = bincode::serialize(&saved).unwrap();
+        let bytes = crate::values::serde::bincode_to_vec(&saved).unwrap();
         let saved: SavedValues = bincode::deserialize(&bytes).unwrap();
         let restored = saved.restore(&mut engine).unwrap();
 

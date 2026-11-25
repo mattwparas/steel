@@ -229,8 +229,10 @@ impl CycleDetector {
             SymbolV(s) => match crate::rvals::keyword_argument_symbol(s) {
                 // A keyword argument prints as its keyword
                 Some(keyword) => write!(f, "{keyword}"),
-                // Written so it reads back as the symbol, not the keyword, as Racket writes it
-                None if self.external && s.starts_with("#:") => write!(f, "|{s}|"),
+                // Written so it reads back as the symbol, as Racket writes it
+                None if self.external && needs_bars(s) => {
+                    write!(f, "|{}|", s.replace('\\', "\\\\").replace('|', "\\|"))
+                }
                 None => write!(f, "{s}"),
             },
             KeywordV(name) => write!(f, "#:{name}"),
@@ -3100,4 +3102,20 @@ impl PartialEq for SteelVal {
             }
         }
     }
+}
+
+// Whether a symbol's name would read back as something else written bare: a number, a boolean
+// or another `#` form, a keyword, more than one datum, or nothing. Checked without the lexer,
+// which interns every name it reads.
+fn needs_bars(name: &str) -> bool {
+    let Some(first) = name.chars().next() else {
+        return true;
+    };
+    name == "."
+        // `##` and `#%` names read as themselves
+        || (first == '#' && !name.starts_with("##") && !name.starts_with("#%"))
+        || name
+            .chars()
+            .any(|c| c.is_whitespace() || "()[]{}\"';`,|\\".contains(c))
+        || steel_parser::lexer::parse_number(name, None).is_some()
 }

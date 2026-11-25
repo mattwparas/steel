@@ -5264,10 +5264,60 @@ type BoxedCallSiteModifier<'a> =
 // number of arguments it doesn't take
 struct WrongArityCall<'r> {
     arities: &'r FxHashMap<InternedString, (usize, bool)>,
+    // Names of the group a function or let around the call binds again
+    shadowed: Vec<InternedString>,
     found: bool,
 }
 
+impl WrongArityCall<'_> {
+    // The group names a binder binds again
+    fn rebound(&self, binder: &ExprKind) -> Option<InternedString> {
+        let binder = match binder {
+            ExprKind::List(default) => default.args.first(),
+            binder => Some(binder),
+        };
+        binder
+            .and_then(ExprKind::atom_identifier)
+            .copied()
+            .filter(|x| self.arities.contains_key(x))
+    }
+
+    fn shadowing<'a>(&mut self, names: Vec<InternedString>, body: &'a ExprKind)
+    where
+        Self: VisitorMutUnitRef<'a>,
+    {
+        let depth = self.shadowed.len();
+        self.shadowed.extend(names);
+        self.visit(body);
+        self.shadowed.truncate(depth);
+    }
+}
+
 impl<'a> VisitorMutUnitRef<'a> for WrongArityCall<'_> {
+    // A function or let that binds one of the names again calls its own by that name
+    // A parameter's default sees the parameters before it
+    fn visit_lambda_function(&mut self, l: &'a LambdaFunction) {
+        let depth = self.shadowed.len();
+        for arg in l.args.iter() {
+            if let ExprKind::List(default) = arg {
+                default.args.iter().skip(1).for_each(|x| self.visit(x));
+            }
+            if let Some(name) = self.rebound(arg) {
+                self.shadowed.push(name);
+            }
+        }
+        self.visit(&l.body);
+        self.shadowed.truncate(depth);
+    }
+
+    fn visit_let(&mut self, l: &'a Let) {
+        for (_, value) in l.bindings.iter() {
+            self.visit(value);
+        }
+        let names = l.bindings.iter().filter_map(|(x, _)| self.rebound(x)).collect();
+        self.shadowing(names, &l.body_expr);
+    }
+
     fn visit_list(&mut self, l: &'a List) {
         let callee = match l.args.first() {
             Some(ExprKind::Atom(a)) => a.ident(),
@@ -5276,6 +5326,7 @@ impl<'a> VisitorMutUnitRef<'a> for WrongArityCall<'_> {
             }
             _ => None,
         };
+        let callee = callee.filter(|x| !self.shadowed.contains(x));
         if let Some(&(params, rest)) = callee.and_then(|x| self.arities.get(x)) {
             let given = l.args.len() - 1;
             let takes = if rest {
@@ -5481,9 +5532,14 @@ impl<'a> LiftClosuresToGlobalScope<'a> {
                 }
                 let mut calls = WrongArityCall {
                     arities: &arities,
+                    shadowed: Vec::new(),
                     found: false,
                 };
-                calls.visit_let(l);
+                // The group's own let binds the names, so its parts are looked at directly
+                for (_, value) in l.bindings.iter() {
+                    calls.visit(value);
+                }
+                calls.visit(&l.body_expr);
                 if calls.found {
                     if crate::config::config().lift_debug {
                         eprintln!("LIFT BAIL: a call with the wrong number of arguments");

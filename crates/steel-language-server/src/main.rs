@@ -19,7 +19,7 @@ use tower_lsp::{lsp_types::Url, LspService, Server};
 
 #[tokio::main]
 async fn main() {
-    env_logger::init();
+    steel_logger::init();
 
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();

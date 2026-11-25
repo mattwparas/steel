@@ -8,21 +8,20 @@ use crate::{builtin_stop, stop, Vector};
 use std::hint::unreachable_unchecked;
 use std::io::Write as _;
 
-use icu_casemap::CaseMapper;
 use steel_derive::{function, native};
 
-fn compiled_regex(pattern: &str) -> Result<regex::Regex> {
+fn compiled_regex(pattern: &str) -> Result<regex_lite::Regex> {
     steel_parser::process_state! {
         #[state(Cache, local)]
         thread_local! {
-            static COMPILED: core::cell::RefCell<rustc_hash::FxHashMap<String, regex::Regex>> =
+            static COMPILED: core::cell::RefCell<rustc_hash::FxHashMap<String, regex_lite::Regex>> =
                 core::cell::RefCell::new(rustc_hash::FxHashMap::default());
         }
     }
     if let Some(regex) = COMPILED.with(|x| x.borrow().get(pattern).cloned()) {
         return Ok(regex);
     }
-    let regex = regex::Regex::new(pattern).map_err(|e| {
+    let regex = regex_lite::Regex::new(pattern).map_err(|e| {
         crate::rerrs::SteelErr::new(crate::rerrs::ErrorKind::Generic, e.to_string())
     })?;
     COMPILED.with(|x| {
@@ -58,7 +57,7 @@ fn regexp_match(pattern: SteelString, input: SteelString) -> Result<SteelVal> {
 
 // Racket's insert strings: `&` and `\0` are the match, `\n` the nth group, `\&` and `\\` the
 // characters themselves, and `\$` nothing
-fn expand_insert(insert: &str, captures: &regex::Captures, out: &mut String) {
+fn expand_insert(insert: &str, captures: &regex_lite::Captures, out: &mut String) {
     let mut chars = insert.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -89,7 +88,7 @@ fn regexp_replace(
     let regex = compiled_regex(pattern.as_str())?;
     Ok(SteelVal::StringV(
         regex
-            .replace(input.as_str(), |captures: &regex::Captures| {
+            .replace(input.as_str(), |captures: &regex_lite::Captures| {
                 let mut out = String::new();
                 expand_insert(insert.as_str(), captures, &mut out);
                 out
@@ -107,7 +106,7 @@ fn regexp_replace_all(
     let regex = compiled_regex(pattern.as_str())?;
     Ok(SteelVal::StringV(
         regex
-            .replace_all(input.as_str(), |captures: &regex::Captures| {
+            .replace_all(input.as_str(), |captures: &regex_lite::Captures| {
                 let mut out = String::new();
                 expand_insert(insert.as_str(), captures, &mut out);
                 out
@@ -435,8 +434,7 @@ macro_rules! impl_str_comparison {
         $(#[$attr])*
         #[function(name = $ext_name, constant = true)]
         pub fn $name(rest: RestArgsIter<&SteelString>) -> Result<SteelVal> {
-            let cm = CaseMapper::new();
-            monotonic!(rest.map(|val| val.map(|s| cm.fold_string(s))), $op)
+            monotonic!(rest.map(|val| val.map(|s| steel_unicode::fold_string(s))), $op)
         }
     };
     ($name:ident, $ext_name:literal, $mode:literal, $op:expr, $(#[$attr:meta])*) => {
@@ -601,9 +599,8 @@ pub fn string_equals(rest: RestArgsIter<&SteelString>) -> Result<SteelVal> {
 /// ```
 #[function(name = "string-ci=?", constant = true, returns = Bool)]
 pub fn string_ci_equals(rest: RestArgsIter<&SteelString>) -> Result<SteelVal> {
-    let cm = CaseMapper::new();
     monotonic!(
-        rest.map(|val| val.map(|s| cm.fold_string(s))),
+        rest.map(|val| val.map(|s| steel_unicode::fold_string(s))),
         |s1: &_, s2: &_| s1 == s2
     )
 }
@@ -966,8 +963,7 @@ pub fn string_downcase(value: &SteelString) -> String {
 /// ```
 #[function(name = "string-foldcase", args(String), raises = BadArgs)]
 pub fn string_foldcase(value: &SteelString) -> String {
-    let cm = CaseMapper::new();
-    cm.fold_string(value).into_owned()
+    steel_unicode::fold_string(value).into_owned()
 }
 
 /// Returns a new string with the leading and trailing whitespace removed.
@@ -1273,9 +1269,8 @@ pub fn char_equals_binop(l: SteelVal, r: SteelVal) -> Result<SteelVal> {
 /// ```
 #[function(name = "char-ci=?", constant = true, returns = Bool)]
 pub fn char_ci_equals(rest: RestArgsIter<char>) -> Result<SteelVal> {
-    let cm = CaseMapper::new();
     monotonic!(
-        rest.map(|ch| ch.map(|ch| cm.simple_fold(ch))),
+        rest.map(|ch| ch.map(steel_unicode::simple_fold)),
         |ch1: &_, ch2: &_| ch1 == ch2
     )
 }
@@ -1291,8 +1286,7 @@ macro_rules! impl_char_comparison {
         $(#[$attr])*
         #[function(name = $ext_name, constant = true)]
         pub fn $name(rest: RestArgsIter<&char>) -> Result<SteelVal> {
-            let cm = CaseMapper::new();
-            monotonic!(rest.map(|ch| ch.map(|ch| cm.simple_fold(*ch))), $op)
+            monotonic!(rest.map(|ch| ch.map(|ch| steel_unicode::simple_fold(*ch))), $op)
         }
     };
     ($name:ident, $ext_name:literal, $mode:literal, $op:expr, $(#[$attr:meta])*) => {
@@ -1591,8 +1585,7 @@ fn bounds(
 /// ```
 #[function(name = "char-upcase", args(Char), raises = BadArgs)]
 fn char_upcase(c: char) -> char {
-    let cm = CaseMapper::new();
-    cm.simple_uppercase(c)
+    steel_unicode::simple_uppercase(c)
 }
 
 /// Returns the lower case version of a character, if defined by Unicode,
@@ -1609,8 +1602,7 @@ fn char_upcase(c: char) -> char {
 /// ```
 #[function(name = "char-downcase", args(Char), raises = BadArgs)]
 fn char_downcase(c: char) -> char {
-    let cm = CaseMapper::new();
-    cm.simple_lowercase(c)
+    steel_unicode::simple_lowercase(c)
 }
 
 /// Apply simple unicode case-folding to a char
@@ -1626,8 +1618,7 @@ fn char_downcase(c: char) -> char {
 /// ```
 #[function(name = "char-foldcase", args(Char), raises = BadArgs)]
 fn char_foldcase(c: char) -> char {
-    let cm = CaseMapper::new();
-    cm.simple_fold(c)
+    steel_unicode::simple_fold(c)
 }
 
 /// Returns `#t` if the character is a whitespace character.
@@ -1677,10 +1668,7 @@ fn char_is_alphabetic(c: char) -> bool {
 /// ```
 #[function(name = "char-numeric?", args(Char), raises = BadArgs)]
 fn char_is_numeric(c: char) -> bool {
-    use icu_properties::{props::GeneralCategory, CodePointMapData};
-    c.is_ascii_digit()
-        || (!c.is_ascii()
-            && CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::DecimalNumber)
+    steel_unicode::is_decimal_digit(c)
 }
 
 /// Returns `#t` if the character is upper case, which is Unicode's Uppercase

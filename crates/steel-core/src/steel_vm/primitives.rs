@@ -1,6 +1,5 @@
 use super::{
     builtin::{Arity, BuiltInModule, MarkdownDoc},
-    cache::WeakMemoizationTable,
     engine::Engine,
     register_fn::RegisterFn,
     vm::{
@@ -730,13 +729,6 @@ pub fn private_prim_module() -> BuiltInModule {
     module.register_value("error", ControlOperations::error());
 
     module.register_value("#%error", ControlOperations::error());
-
-    module.register_value(
-        "%memo-table",
-        WeakMemoizationTable::new().into_steelval().unwrap(),
-    );
-    module.register_fn("%memo-table-ref", WeakMemoizationTable::get);
-    module.register_fn("%memo-table-set!", WeakMemoizationTable::insert);
 
     module
 }

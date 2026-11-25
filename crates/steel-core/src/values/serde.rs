@@ -130,7 +130,7 @@ pub fn steel_serialize<T: ?Sized>(value: &T) -> Result<Vec<u8>>
 where
     T: serde::Serialize,
 {
-    bincode::serialize::<T>(value)
+    crate::values::serde::bincode_to_vec(value)
         .map_err(|e| throw!(Generic => "Unable to serialize value: {}", e)())
 }
 
@@ -212,7 +212,7 @@ mod serialization_tests {
                 baz: value.baz.clone(),
             };
 
-            bincode::serialize(&the_rest)
+            crate::values::serde::bincode_to_vec(&the_rest)
                 .map_err(|e| throw!(Generic => "Unable to serialize value: {}", e)())
         });
 
@@ -358,4 +358,12 @@ mod serialization_tests {
             )
             .unwrap();
     }
+}
+
+// bincode::serialize without its size-counting pass, so every Serialize impl
+// is instantiated once, for the Vec writer.
+pub fn bincode_to_vec<T: ?Sized + serde::Serialize>(value: &T) -> bincode::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    bincode::serialize_into(&mut out, value)?;
+    Ok(out)
 }

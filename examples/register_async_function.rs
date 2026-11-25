@@ -1,8 +1,6 @@
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 
-use env_logger::Builder;
-use log::LevelFilter;
 
 async fn test_function() -> usize {
     println!("Inside async function!");
@@ -14,11 +12,7 @@ async fn await_within() -> usize {
 }
 
 pub fn main() {
-    let mut builder = Builder::new();
-
-    builder
-        .filter(Some("steel::steel_vm::contracts"), LevelFilter::Trace)
-        .init();
+    steel_logger::init_from_spec("steel::steel_vm::contracts=trace");
 
     let mut vm = Engine::new();
 

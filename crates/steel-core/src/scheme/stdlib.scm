@@ -901,9 +901,11 @@
 
 (define-syntax #%letrec*-helper
   (syntax-rules ()
+    ;; The body is a definition context of its own, as in Racket: its defines aren't seen by
+    ;; the values
     [(#%letrec*-helper () body ...)
-     (begin
-       body ...)]
+     ((lambda ()
+        body ...))]
     [(#%letrec*-helper ((var val) rest ...) body ...)
      (begin
        (define var val)

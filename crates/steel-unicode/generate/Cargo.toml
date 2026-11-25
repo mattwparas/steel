@@ -1,0 +1,17 @@
+[package]
+name = "steel-unicode-generate"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+# Its own workspace, so ICU never reaches steel's build
+[workspace]
+
+[dependencies]
+icu_casemap = "=2.1.1"
+icu_properties = "=2.1.2"
+steel-unicode = { path = "..", optional = true }
+
+[features]
+# `cargo run --features check -- check` compares the crate with ICU
+check = ["dep:steel-unicode"]

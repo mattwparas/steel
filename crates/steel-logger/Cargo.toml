@@ -1,0 +1,11 @@
+[package]
+name = "steel-logger"
+edition = "2021"
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "A small stderr logger for steel's binaries, configured by RUST_LOG like env_logger"
+repository = "https://github.com/mattwparas/steel"
+
+[dependencies]
+log = { version = "0.4.17", features = ["std"] }
+regex-lite = "0.1.9"

@@ -7,7 +7,7 @@ use std::{
 };
 
 use compact_str::CompactString;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(feature = "sync")]
 use once_cell::sync::Lazy;
@@ -18,8 +18,8 @@ use crate::{
     compiler::{
         modules::{MANGLER_PREFIX, MANGLER_SEPARATOR},
         passes::mangle::{is_unquote, NameMangler},
-        passes::{analysis::SemanticAnalysis, VisitorMutRefUnit, VisitorMutUnitRef},
-        program::{BEGIN, BEGIN_FOR_SYNTAX, DEFMACRO},
+        passes::{VisitorMutRefUnit, VisitorMutUnitRef},
+        program::{BEGIN_FOR_SYNTAX, DEFMACRO},
     },
     parser::{
         ast::{Atom, Define, LambdaFunction, Let, Quote, Set},
@@ -402,22 +402,16 @@ impl Phase1Expander<'_> {
 }
 
 // The forms the phase 1 expander reads by their names, which a binding of the name hides
-fn is_form_name(name: &str) -> bool {
-    matches!(
-        name,
-        "if" | "let"
-            | "return!"
-            | "begin"
-            | "lambda"
-            | "quote"
-            | "define-syntax"
-            | "set!"
-            | "require"
-            | "let*"
+fn is_form_name(name: InternedString) -> bool {
+    // Every spelling of a core form, `fn`, `λ` and `defn` included, and the macros read here
+    steel_parser::ast::CoreForm::is_core_spelling(name)
+        || matches!(
+            name.resolve(),
+            "begin"
+                | "define-syntax"
+                | "let*"
                 | "letrec"
                 | "letrec*"
-                | "%plain-let"
-                | "define"
                 | "syntax-case"
                 | "with-syntax"
                 | "case"
@@ -755,7 +749,7 @@ impl VisitorMutRef for Phase1Expander<'_> {
                     }
 
                     // A phase 1 variable or local of the name of a form is called, not the form
-                    if hidden && is_form_name(name.resolve()) {
+                    if hidden && is_form_name(name) {
                         return l.args.iter_mut().try_for_each(|x| self.visit(x));
                     }
                 }
@@ -1350,144 +1344,377 @@ pub(crate) fn rename_introduced_binders(exprs: &mut [ExprKind], top_level: bool)
 // are both `(lambda ...)`, and a template's `lambda` is the form wherever it lands.
 pub(crate) fn rename_core_spelled_binders(exprs: &mut [ExprKind], top_level: bool) {
     rename_binders(exprs, top_level, &|syn| {
-        let core_spelled = syn
-            .ty
-            .identifier()
-            .is_some_and(|x| steel_parser::ast::CoreForm::is_core_spelling(*x));
+        let name = binder_name(syn)?;
         let introduced = syn.scopes.scopes().iter().any(|x| x.is_introduction());
-        (core_spelled && !introduced).then(|| "local".to_owned())
+        (steel_parser::ast::CoreForm::is_core_spelling(name) && !introduced)
+            .then(|| "local".to_owned())
     });
 }
 
-// Renames the binders `key` gives a key, and the references with the same name and key
+// The name an atom binds or refers to: an identifier's, or a core form's for a head the reader
+// made a keyword, which a binder of the name hides
+fn binder_name(syn: &SyntaxObject) -> Option<InternedString> {
+    match &syn.ty {
+        Datum::Identifier(name) => Some(*name),
+        other => other.core_name().map(InternedString::from),
+    }
+}
+
+// Renames the binders `key` gives a key, and the references in their scope with the same name
+// and key
 type BinderKey<'a> = &'a dyn Fn(&SyntaxObject) -> Option<String>;
 
 fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
-    struct Binders<'k>(FxHashSet<(InternedString, String)>, BinderKey<'k>);
+    type Bound = FxHashSet<(InternedString, String)>;
 
-    impl Binders<'_> {
-        fn bind(&mut self, expr: &ExprKind) {
-            if let Some(syn) = expr.atom_syntax_object() {
-                if let (Some(name), Some(key)) = (syn.ty.identifier(), (self.1)(syn)) {
-                    self.0.insert((*name, key));
-                }
-            }
-        }
+    struct Scoped<'k> {
+        scopes: Vec<Bound>,
+        key: BinderKey<'k>,
     }
 
-    impl<'a> VisitorMutUnitRef<'a> for Binders<'_> {
-        fn visit_lambda_function(&mut self, l: &'a LambdaFunction) {
-            l.args.iter().for_each(|x| self.bind(x));
-            self.visit(&l.body);
+    impl Scoped<'_> {
+        // What a binder or reference is, by name and key
+        fn binding(&self, expr: &ExprKind) -> Option<(InternedString, String)> {
+            self.binding_of(expr.atom_syntax_object()?)
         }
 
-        fn visit_let(&mut self, l: &'a Let) {
-            for (name, value) in l.bindings.iter() {
-                self.bind(name);
-                self.visit(value);
-            }
-            self.visit(&l.body_expr);
+        fn binding_of(&self, syn: &SyntaxObject) -> Option<(InternedString, String)> {
+            Some((binder_name(syn)?, (self.key)(syn)?))
         }
 
-        fn visit_define(&mut self, d: &'a Define) {
-            self.bind(&d.name);
-            self.visit(&d.body);
+        fn bind(&self, expr: &ExprKind, out: &mut Bound) {
+            out.extend(self.binding(expr));
         }
 
-        fn visit_quote(&mut self, _: &'a Quote) {}
-
-        // The same forms before they're parsed
-        fn visit_list(&mut self, l: &'a super::ast::List) {
-            let head = match l
-                .first()
-                .and_then(ExprKind::atom_syntax_object)
-                .map(|x| &x.ty)
-            {
-                Some(Datum::Let) => Some("let"),
-                Some(Datum::Lambda) => Some("lambda"),
-                Some(Datum::Define) => Some("define"),
-                // A module's template writes the stdlib's forms under its prefix, and the
-                // module's own definitions of those names under it too
-                _ => form_name(l)
-                    .filter(|x| !crate::compiler::modules::names_own_definition(x))
-                    .map(crate::parser::expand_visitor::unmangled),
-            };
-            match head {
-                Some("let" | "let*" | "letrec" | "letrec*") => {
-                    // A named let binds its name too
-                    let bindings = match l.args.get(1) {
-                        Some(name @ ExprKind::Atom(_)) => {
-                            self.bind(name);
-                            l.args.get(2)
-                        }
-                        bindings => bindings,
-                    };
-                    if let Some(ExprKind::List(bindings)) = bindings {
-                        for binding in bindings.args.iter() {
-                            if let Some(name) = binding.list().and_then(|x| x.args.first()) {
-                                self.bind(name);
-                            }
-                        }
+        // A parameter, or one with a default, `[name default]`
+        fn bind_param(&self, param: &ExprKind, out: &mut Bound) {
+            match param {
+                ExprKind::List(default) => {
+                    if let Some(name) = default.args.first() {
+                        self.bind(name, out);
                     }
                 }
-                Some("lambda" | "λ" | "fn") => match l.args.get(1) {
-                    Some(ExprKind::List(args)) => args.args.iter().for_each(|x| self.bind(x)),
-                    Some(arg) => self.bind(arg),
-                    None => {}
-                },
-                Some("define" | "defn" | "#%define") => match l.args.get(1) {
-                    Some(ExprKind::List(header)) => header.args.iter().for_each(|x| self.bind(x)),
-                    Some(name) => self.bind(name),
-                    None => {}
-                },
-                Some("quote" | "syntax" | "quasisyntax" | "quote-syntax") => return,
-                _ => {}
+                param => self.bind(param, out),
             }
-            l.args.iter().for_each(|x| self.visit(x));
+        }
+
+        // The names a body's defines bind, which are in scope in all of the body
+        fn body_defines(&self, body: &[ExprKind], out: &mut Bound) {
+            for form in body {
+                match form {
+                    ExprKind::Define(d) => self.bind(&d.name, out),
+                    ExprKind::Begin(b) => self.body_defines(&b.exprs, out),
+                    // A call of a local named `define` defines nothing
+                    ExprKind::List(l) if self.head_is_local(l) => {}
+                    ExprKind::List(l) => match form_head(l) {
+                        Some("define" | "defn" | "#%define" | "define-syntax") => {
+                            // A curried define's name is innermost
+                            let mut target = l.args.get(1);
+                            while let Some(ExprKind::List(header)) = target {
+                                target = header.args.first();
+                            }
+                            if let Some(name) = target {
+                                self.bind(name, out);
+                            }
+                        }
+                        Some("begin") => self.body_defines(&l.args[1..], out),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        fn within(&mut self, names: Bound, f: impl FnOnce(&mut Self)) {
+            self.scopes.push(names);
+            f(self);
+            self.scopes.pop();
+        }
+
+        fn rename(&self, a: &mut Atom) {
+            let Some(binding) = self
+                .binding_of(&a.syn)
+                .filter(|x| self.scopes.iter().any(|scope| scope.contains(x)))
+            else {
+                return;
+            };
+            a.syn.ty =
+                Datum::Identifier(format!("##{}#{}", binding.0.resolve(), binding.1).into());
+        }
+
+        fn rename_expr(&self, expr: &mut ExprKind) {
+            if let ExprKind::Atom(a) = expr {
+                self.rename(a);
+            }
+        }
+
+        fn rename_param(&mut self, param: &mut ExprKind) {
+            match param {
+                ExprKind::List(default) => {
+                    if let Some(name) = default.args.first_mut() {
+                        self.rename_expr(name);
+                    }
+                }
+                param => self.rename_expr(param),
+            }
+        }
+
+        // A function's parameters and body, in a scope of its own. A parameter's default sees
+        // the parameters before it, and the body all of them and its own defines.
+        fn function(&mut self, params: &mut [ExprKind], body: &mut [ExprKind]) {
+            self.scopes.push(Bound::default());
+            for param in params.iter_mut() {
+                if let ExprKind::List(default) = param {
+                    default.args.iter_mut().skip(1).for_each(|x| self.visit(x));
+                }
+                let mut names = Bound::default();
+                self.bind_param(param, &mut names);
+                self.scopes.last_mut().unwrap().extend(names);
+                self.rename_param(param);
+            }
+            let mut names = Bound::default();
+            self.body_defines(body, &mut names);
+            self.scopes.last_mut().unwrap().extend(names);
+            body.iter_mut().for_each(|x| self.visit(x));
+            self.scopes.pop();
+        }
+
+        // A define's `(name param ...)` header and body. A curried define, `((name a) b)`, is
+        // a function of `a` returning one of `b`, each level's parameters in scope inside it.
+        fn define_header(&mut self, header: &mut super::ast::List, body: &mut [ExprKind]) {
+            let opened = self.open_curried(header);
+            let params = header.args.get_mut(1..).unwrap_or_default();
+            self.function(params, body);
+            for _ in 0..opened {
+                self.scopes.pop();
+            }
+        }
+
+        // Renames a header's name, and opens a scope for the parameters of each level around
+        // its last, returning how many
+        fn open_curried(&mut self, header: &mut super::ast::List) -> usize {
+            match header.args.first_mut() {
+                Some(ExprKind::List(inner)) => {
+                    let opened = self.open_curried(inner);
+                    self.scopes.push(Bound::default());
+                    for param in inner.args.iter_mut().skip(1) {
+                        if let ExprKind::List(default) = param {
+                            default.args.iter_mut().skip(1).for_each(|x| self.visit(x));
+                        }
+                        let mut names = Bound::default();
+                        self.bind_param(param, &mut names);
+                        self.scopes.last_mut().unwrap().extend(names);
+                        self.rename_param(param);
+                    }
+                    opened + 1
+                }
+                Some(name) => {
+                    self.rename_expr(name);
+                    0
+                }
+                None => 0,
+            }
+        }
+
+        // Whether a list's head is a local, which makes the list a call whatever it's spelled
+        fn head_is_local(&self, l: &super::ast::List) -> bool {
+            l.first()
+                .and_then(|x| self.binding(x))
+                .is_some_and(|x| self.scopes.iter().any(|scope| scope.contains(&x)))
         }
     }
 
-    struct Rename<'a, 'k>(&'a FxHashSet<(InternedString, String)>, BinderKey<'k>);
+    // The form a list is before it's parsed, by its head
+    fn form_head(l: &super::ast::List) -> Option<&str> {
+        match l.first().and_then(ExprKind::atom_syntax_object).map(|x| &x.ty) {
+            Some(Datum::Let) => Some("let"),
+            Some(Datum::Lambda) => Some("lambda"),
+            Some(Datum::Define) => Some("define"),
+            // A module's template writes the stdlib's forms under its prefix, and the module's
+            // own definitions of those names under it too
+            _ => form_name(l)
+                .filter(|x| !crate::compiler::modules::names_own_definition(x))
+                .map(crate::parser::expand_visitor::unmangled),
+        }
+    }
 
-    impl VisitorMutRefUnit for Rename<'_, '_> {
+    impl VisitorMutRefUnit for Scoped<'_> {
         fn visit_atom(&mut self, a: &mut Atom) {
-            let Some(key) = (self.1)(&a.syn) else {
-                return;
-            };
-            if let Datum::Identifier(name) = &mut a.syn.ty {
-                if self.0.contains(&(*name, key.clone())) {
-                    *name = format!("##{}#{}", name.resolve(), key).into();
-                }
+            self.rename(a);
+        }
+
+        fn visit_lambda_function(&mut self, l: &mut LambdaFunction) {
+            let mut params = core::mem::take(&mut l.args);
+            self.function(&mut params, core::slice::from_mut(&mut l.body));
+            l.args = params;
+        }
+
+        fn visit_let(&mut self, l: &mut Let) {
+            for (_, value) in l.bindings.iter_mut() {
+                self.visit(value);
             }
+            let mut names = Bound::default();
+            for (name, _) in l.bindings.iter() {
+                self.bind(name, &mut names);
+            }
+            self.body_defines(core::slice::from_ref(&l.body_expr), &mut names);
+            self.within(names, |this| {
+                for (name, _) in l.bindings.iter_mut() {
+                    this.rename_expr(name);
+                }
+                this.visit(&mut l.body_expr);
+            });
+        }
+
+        fn visit_define(&mut self, d: &mut Define) {
+            self.rename_expr(&mut d.name);
+            self.visit(&mut d.body);
         }
 
         fn visit_quote(&mut self, _: &mut Quote) {}
 
-        // Syntax templates are data the transformer returns
         fn visit_list(&mut self, l: &mut super::ast::List) {
-            if !matches!(
-                form_name(l),
-                Some("syntax" | "quasisyntax" | "quote-syntax")
-            ) {
-                l.args.iter_mut().for_each(|x| self.visit(x));
+            match form_head(l) {
+                // A local's call, whatever its head is spelled
+                _ if self.head_is_local(l) => l.args.iter_mut().for_each(|x| self.visit(x)),
+                // Syntax templates are data the transformer returns
+                Some("quote" | "syntax" | "quote-syntax") => {}
+                // Quasi templates are data apart from their holes, which are code
+                Some("quasiquote" | "quasisyntax" | "#%quasisyntax") => {
+                    let _ = quasi_holes::<()>(l, &mut |x| {
+                        self.visit(x);
+                        Ok(())
+                    });
+                }
+                Some(head @ ("let" | "let*" | "letrec" | "letrec*")) => {
+                    let recursive = matches!(head, "letrec" | "letrec*");
+                    let sequential = head == "let*";
+                    // A named let binds its name in its body
+                    let named = matches!(l.args.get(1), Some(ExprKind::Atom(_)));
+                    let at = if named { 2 } else { 1 };
+                    let split = (at + 1).min(l.args.len());
+                    let (front, body) = l.args.split_at_mut(split);
+                    if let Some(head) = front.first_mut() {
+                        self.visit(head);
+                    }
+                    let mut names = Bound::default();
+                    if named {
+                        self.bind(&front[1], &mut names);
+                    }
+                    let binders = |this: &Self, front: &[ExprKind], out: &mut Bound| {
+                        if let Some(ExprKind::List(bindings)) = front.get(at) {
+                            for binding in bindings.args.iter() {
+                                if let Some(name) = binding.list().and_then(|x| x.args.first()) {
+                                    this.bind(name, out);
+                                }
+                            }
+                        }
+                    };
+                    // A let's values are outside it, a letrec's see all its names, and a let*'s
+                    // each see the names before them
+                    if !recursive && !sequential {
+                        if let Some(ExprKind::List(bindings)) = front.get_mut(at) {
+                            for binding in bindings.args.iter_mut() {
+                                if let ExprKind::List(binding) = binding {
+                                    binding.args.iter_mut().skip(1).for_each(|x| self.visit(x));
+                                }
+                            }
+                        }
+                    }
+                    if !sequential {
+                        binders(self, front, &mut names);
+                    }
+                    // The body's defines are in its scope, not the values'
+                    let mut body_names = Bound::default();
+                    self.body_defines(body, &mut body_names);
+                    self.within(names, |this| {
+                        if named {
+                            this.rename_expr(&mut front[1]);
+                        }
+                        if let Some(ExprKind::List(bindings)) = front.get_mut(at) {
+                            for binding in bindings.args.iter_mut() {
+                                if let ExprKind::List(binding) = binding {
+                                    if recursive || sequential {
+                                        binding.args.iter_mut().skip(1).for_each(|x| this.visit(x));
+                                    }
+                                    if let Some(name) = binding.args.first_mut() {
+                                        if sequential {
+                                            let mut one = Bound::default();
+                                            this.bind(name, &mut one);
+                                            this.scopes.last_mut().unwrap().extend(one);
+                                        }
+                                        this.rename_expr(name);
+                                    }
+                                }
+                            }
+                        }
+                        this.scopes.last_mut().unwrap().extend(body_names);
+                        body.iter_mut().for_each(|x| this.visit(x));
+                    });
+                }
+                // Each clause is a function
+                Some("case-lambda") => {
+                    for clause in l.args.iter_mut().skip(1) {
+                        let ExprKind::List(clause) = clause else {
+                            self.visit(clause);
+                            continue;
+                        };
+                        let split = 1.min(clause.args.len());
+                        let (front, body) = clause.args.split_at_mut(split);
+                        match front.first_mut() {
+                            Some(ExprKind::List(params)) => self.function(&mut params.args, body),
+                            Some(rest) => self.function(core::slice::from_mut(rest), body),
+                            None => {}
+                        }
+                    }
+                }
+                Some("lambda" | "λ" | "fn") => {
+                    let split = 2.min(l.args.len());
+                    let (front, body) = l.args.split_at_mut(split);
+                    if let Some(head) = front.first_mut() {
+                        self.visit(head);
+                    }
+                    match front.get_mut(1) {
+                        Some(ExprKind::List(params)) => self.function(&mut params.args, body),
+                        Some(rest) => self.function(core::slice::from_mut(rest), body),
+                        None => {}
+                    }
+                }
+                // A procedural macro's transformer is a function of its header's parameters too
+                Some("define" | "defn" | "#%define" | "define-syntax") => {
+                    let split = 2.min(l.args.len());
+                    let (front, body) = l.args.split_at_mut(split);
+                    if let Some(head) = front.first_mut() {
+                        self.visit(head);
+                    }
+                    match front.get_mut(1) {
+                        // The function's name is bound around it, its parameters in its body
+                        Some(ExprKind::List(header)) => self.define_header(header, body),
+                        Some(name) => {
+                            self.rename_expr(name);
+                            body.iter_mut().for_each(|x| self.visit(x));
+                        }
+                        None => {}
+                    }
+                }
+                _ => l.args.iter_mut().for_each(|x| self.visit(x)),
             }
         }
     }
 
-    let mut binders = Binders(FxHashSet::default(), key);
-    for expr in exprs.iter() {
-        VisitorMutUnitRef::visit(&mut binders, expr);
+    // At the top level, definitions are the module's phase 1 variables, which keep their names.
+    // Elsewhere the forms are a body, whose defines are in scope in all of it.
+    let mut scoped = Scoped {
+        scopes: Vec::new(),
+        key,
+    };
+    let mut names = Bound::default();
+    if !top_level {
+        scoped.body_defines(exprs, &mut names);
     }
-    if top_level {
-        let mut names = Vec::new();
-        exprs.iter().for_each(|x| phase1_definitions(x, &mut names));
-        binders.0.retain(|(name, _)| !names.contains(name));
-    }
-    if !binders.0.is_empty() {
-        let mut rename = Rename(&binders.0, key);
-        for expr in exprs.iter_mut() {
-            rename.visit(expr);
-        }
+    scoped.scopes.push(names);
+    for expr in exprs.iter_mut() {
+        scoped.visit(expr);
     }
 }
 
@@ -2921,141 +3148,6 @@ impl Kernel {
         }
 
         result.map(|_| ())
-    }
-
-    // TODO: Have this report errors
-    pub fn load_program_for_comptime(
-        &mut self,
-        constants: crate::values::HashMap<InternedString, SteelVal, FxBuildHasher>,
-        exprs: &mut Vec<ExprKind>,
-    ) -> Result<()> {
-        let mut analysis = SemanticAnalysis::new(exprs);
-
-        let result = analysis.run_black_box(constants, false);
-
-        // Only select expressions which are identified as constant
-        let subset = analysis
-            .exprs
-            .iter()
-            .filter_map(|expr| {
-                match expr {
-                    ExprKind::Define(define) => {
-                        if let ExprKind::LambdaFunction(_) = &define.body {
-                            let name = define.name.atom_identifier().unwrap();
-
-                            return if result.contains_key(name) {
-                                Some(expr.clone())
-                            } else if self.engine.global_exists(name.resolve()) {
-                                // If this global exists, nuke it in the engine
-
-                                self.engine.register_value(name.resolve(), SteelVal::Void);
-
-                                None
-                            } else {
-                                None
-                            };
-                        }
-                    }
-                    ExprKind::Begin(b) => {
-                        let begin = b
-                            .exprs
-                            .iter()
-                            .filter(|expr| {
-                                if let ExprKind::Define(define) = expr {
-                                    if let ExprKind::LambdaFunction(_) = &define.body {
-                                        let name = define.name.atom_identifier().unwrap();
-
-                                        return result.contains_key(name);
-
-                                        // return if result.contains_key(&name) {
-                                        //     true
-                                        // } else if self.engine.global_exists(name.resolve()) {
-                                        //     false
-                                        // } else {
-                                        //     false
-                                        // };
-                                    }
-                                }
-
-                                false
-                            })
-                            .cloned()
-                            .collect();
-
-                        return Some(ExprKind::Begin(Box::new(crate::parser::ast::Begin::new(
-                            begin,
-                            b.location.clone(),
-                        ))));
-                    }
-
-                    _ => {}
-                }
-
-                None
-
-                // TODO: Also check begin statements here as well
-                // if let ExprKind::Define(define) = expr {
-                //     if let ExprKind::LambdaFunction(_) = &define.body {
-                //         let name = define.name.atom_identifier().unwrap().clone();
-
-                //         return result.contains_key(&name);
-                //     }
-                // }
-            })
-            // .cloned()
-            .collect::<Vec<_>>();
-
-        log::debug!("Loading constant functions");
-
-        if subset.is_empty() {
-            log::debug!("Found no constant functions");
-
-            return Ok(());
-        }
-
-        self.engine.run_raw_program_from_exprs(subset)?;
-
-        fn set(var: ExprKind, expr: ExprKind) -> ExprKind {
-            ExprKind::Set(Box::new(Set::new(
-                var,
-                expr,
-                SyntaxObject::default(Datum::Set),
-            )))
-        }
-
-        let mut set_idents = Vec::with_capacity(result.len());
-
-        let memoize: InternedString = "%make-memoize".into();
-
-        for ident in result.keys() {
-            self.constants.insert(*ident);
-
-            let set_ident = ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
-                ident.clone(),
-            ))));
-            let memoize_expr = expr_list!(
-                ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::Identifier(
-                    memoize.clone()
-                )))),
-                set_ident.clone()
-            );
-
-            set_idents.push(set(set_ident, memoize_expr));
-        }
-
-        self.engine.run_raw_program_from_exprs(set_idents)?;
-
-        log::debug!("Constant functions loaded");
-
-        // dbg!(&self
-        //     .constants
-        //     .iter()
-        //     .map(|x| x.resolve())
-        //     .collect::<Vec<_>>());
-
-        Ok(())
-
-        // todo!("Run through every expression, and memoize them by calling (set! <ident> (make-memoize <ident>))")
     }
 
     // Whether transformer code has a global of this name. The kernel loads the prelude as

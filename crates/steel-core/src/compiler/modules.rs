@@ -3560,7 +3560,7 @@ impl CompiledModuleCache {
                 return;
             }
 
-            let encoded = bincode::serialize(&module).unwrap();
+            let encoded = crate::values::serde::bincode_to_vec(&module).unwrap();
             log::info!("Writing to key: {:?}", key);
             let parent = key.parent().unwrap();
             if !parent.exists() {

@@ -21,7 +21,7 @@ use crate::{
         },
     },
     rvals::{AsRefSteelVal, SteelString},
-    steel_vm::{cache::MemoizationTable, engine::ModuleContainer, primitives::constant_primitives},
+    steel_vm::{engine::ModuleContainer, primitives::constant_primitives},
     LambdaMetadataTable,
 };
 use crate::{
@@ -440,7 +440,6 @@ pub struct Compiler {
     pub(crate) kernel: Option<Kernel>,
     // Compiler passes written in Steel, run in the kernel
     pub(crate) steel_passes: crate::compiler::passes::steel_passes::SteelPasses,
-    memoization_table: MemoizationTable,
     mangled_identifiers: FxHashMap<InternedString, InternedString>,
     // Try this out?
     lifted_kernel_environments: HashMap<String, KernelDefMacroSpec>,
@@ -504,7 +503,7 @@ struct ModuleKeep {
 }
 
 /// A compiler's state for a boot image saved to disk: what a later compile
-/// reads. Caches (the analysis, memoization, the renamer), the Steel passes'
+/// reads. Caches (the analysis, the renamer), the Steel passes'
 /// settings, search directories and the builtin modules come fresh where it's
 /// restored. Constants are saved separately (`steel_vm::boot_image`), since
 /// executables and the compiler share the map.
@@ -538,7 +537,7 @@ pub(crate) struct MapDelta<K, V> {
 
 pub(crate) fn same_when_written<T: Serialize>(a: &T, b: &T) -> bool {
     steel_parser::tables::comparing(
-        || matches!((bincode::serialize(a), bincode::serialize(b)), (Ok(a), Ok(b)) if a == b),
+        || matches!((crate::values::serde::bincode_to_vec(a), crate::values::serde::bincode_to_vec(b)), (Ok(a), Ok(b)) if a == b),
     )
 }
 
@@ -753,8 +752,6 @@ impl Compiler {
             kernel: _,
             // Settings, read from the environment again
             steel_passes: _,
-            // Constant folding results, a cache of pure calls
-            memoization_table: _,
             mangled_identifiers,
             lifted_kernel_environments,
             phase1_imports,
@@ -999,7 +996,6 @@ impl Compiler {
             module_manager,
             opt_level: OptLevel::Three,
             kernel: None,
-            memoization_table: MemoizationTable::new(),
             mangled_identifiers: FxHashMap::default(),
             lifted_kernel_environments: HashMap::new(),
             steel_passes: crate::compiler::passes::steel_passes::SteelPasses::from_config(),
@@ -1040,7 +1036,6 @@ impl Compiler {
             module_manager,
             opt_level: OptLevel::Three,
             kernel: Some(kernel),
-            memoization_table: MemoizationTable::new(),
             mangled_identifiers: FxHashMap::default(),
             lifted_kernel_environments: HashMap::new(),
             steel_passes: crate::compiler::passes::steel_passes::SteelPasses::from_config(),
@@ -2437,7 +2432,7 @@ impl Compiler {
     pub fn expand_to_file(&mut self, exprs: Vec<ExprKind>, path: Option<PathBuf>) -> Result<()> {
         let expanded_statements = self.lower_expressions_impl(exprs, path)?;
         let mut file = std::fs::File::create("fully-expanded.bin").unwrap();
-        let buffer = bincode::serialize(&expanded_statements).unwrap();
+        let buffer = crate::values::serde::bincode_to_vec(&expanded_statements).unwrap();
         std::io::Write::write_all(&mut file, &buffer).unwrap();
         Ok(())
     }
@@ -2522,13 +2517,6 @@ impl Compiler {
         res
     }
 
-    fn _run_const_evaluation_with_memoization(
-        &mut self,
-        mut _expanded_statements: Vec<ExprKind>,
-    ) -> Result<Vec<ExprKind>> {
-        todo!("Implement kernel level const evaluation here!")
-    }
-
     // Where a compiler pass written in Steel could run (STEEL_PASSES_IN_STEEL_PLAN.md).
     // A pass with a Steel version, where its Rust version runs (`rust`). `None`
     // when the Rust version is to run as it always has.
@@ -2607,14 +2595,7 @@ impl Compiler {
             constants.insert(*name, value.clone());
         }
 
-        if use_kernel {
-            if let Some(kernel) = self.kernel.as_mut() {
-                kernel.load_program_for_comptime(constants.clone(), &mut expanded_statements)?;
-            }
-        }
-
         let mut manager = ConstantEvaluatorManager::new(
-            &mut self.memoization_table,
             constants.clone(),
             self.opt_level,
             if use_kernel {
@@ -2642,7 +2623,6 @@ impl Compiler {
             }
             OptLevel::Two => {
                 expanded_statements = ConstantEvaluatorManager::new(
-                    &mut self.memoization_table,
                     constants,
                     self.opt_level,
                     if use_kernel {

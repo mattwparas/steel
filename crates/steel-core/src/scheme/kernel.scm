@@ -802,16 +802,6 @@
             (#%prim.list-ref ,getter-proto-list-gensym ,(#%prim.list-ref field 1))))
        (enumerate 0 '() fields)))
 
-(define (%make-memoize f)
-  (lambda n
-    (let ([previous-value (%memo-table-ref %memo-table f n)])
-      (if (and (Ok? previous-value) (Ok->value previous-value))
-          (begin
-            (Ok->value previous-value))
-          (let ([new-value (apply f n)])
-            (%memo-table-set! %memo-table f n new-value)
-            new-value)))))
-
 (define *gensym-counter* 0)
 (define (gensym)
   (set! *gensym-counter* (+ 1 *gensym-counter*))

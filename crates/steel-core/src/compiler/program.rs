@@ -886,7 +886,7 @@ impl SerializableProgram {
 
         let mut file = File::create(format!("{filename}.txt")).unwrap();
 
-        let buffer = bincode::serialize(self).unwrap();
+        let buffer = crate::values::serde::bincode_to_vec(self).unwrap();
 
         file.write_all(&buffer)?;
         Ok(())
@@ -969,7 +969,7 @@ impl SerializableRawProgramWithSymbols {
 
         let mut file = File::create(format!("{filename}.txt")).unwrap();
 
-        let buffer = bincode::serialize(self).unwrap();
+        let buffer = crate::values::serde::bincode_to_vec(self).unwrap();
 
         file.write_all(&buffer)?;
         Ok(())
