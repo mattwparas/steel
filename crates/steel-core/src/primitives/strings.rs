@@ -10,6 +10,8 @@ use std::io::Write as _;
 
 use steel_derive::{function, native};
 
+// The regexp-* builtins use regex-lite's syntax: `(?i)` folds ASCII only, no `\p{..}` classes,
+// no backreferences or lookaround (see RACKET-DIFF.md section 9)
 fn compiled_regex(pattern: &str) -> Result<regex_lite::Regex> {
     steel_parser::process_state! {
         #[state(Cache, local)]

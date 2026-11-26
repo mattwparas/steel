@@ -1134,7 +1134,8 @@ mod completion_tests {
         // inside (+ alpha 1), right before alpha
         let labels = completion_labels(&mut server, &uri, position(1, 5));
 
-        for expected in ["map", "car", "outer", "gamma"] {
+        // Functions, macros and the file's own definitions
+        for expected in ["map", "car", "cond", "when", "outer", "gamma"] {
             assert!(
                 labels.contains(&expected.to_string()),
                 "expected {:?} among the completions",
@@ -1143,10 +1144,12 @@ mod completion_tests {
         }
 
         for internal in ["mangler#%", "##mm", "__module-", "!!dummy-rest"] {
+            let leaked: Vec<_> = labels.iter().filter(|label| label.starts_with(internal)).collect();
             assert!(
-                !labels.iter().any(|label| label.starts_with(internal)),
-                "{:?} leaked into the completions",
-                internal
+                leaked.is_empty(),
+                "{:?} leaked into the completions: {:?}",
+                internal,
+                leaked
             );
         }
 

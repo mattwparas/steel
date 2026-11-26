@@ -769,9 +769,7 @@ struct AnalysisPass<'a> {
     contains_lambda_func: bool,
 
     // TODO: Have these all re-use some memory
-    // vars_used: im_rc::HashSet<InternedString>,
     vars_used: smallvec::SmallVec<[InternedString; 24]>,
-    // total_vars_used: im_rc::HashSet<InternedString>,
     // ids_referenced_in_tail_position: HashSet<SyntaxObjectId>,
 }
 
@@ -798,9 +796,7 @@ impl<'a> AnalysisPass<'a> {
             stack_offset: 0,
             function_context: None,
             contains_lambda_func: false,
-            // vars_used: im_rc::HashSet::new(),
             vars_used: SmallVec::new(),
-            // total_vars_used: im_rc::HashSet::new(),
             // ids_referenced_in_tail_position: HashSet::new(),
         }
     }
@@ -1631,9 +1627,7 @@ impl<'a> VisitorMutUnitRef<'a> for AnalysisPass<'a> {
 
         self.defining_context_depth += 1;
 
-        // Set the single used to this scope to be a new set
-        // self.vars_used = im_rc::HashSet::new();
-
+        // Start an empty set of used vars for this scope
         let mut enclosing_vars_used = core::mem::take(&mut self.vars_used);
 
         self.contains_lambda_func = false;

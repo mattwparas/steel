@@ -9,7 +9,7 @@
 //!
 //! The longest matching target wins, and a later directive for the same target replaces an
 //! earlier one. With no directives only errors are written. `RUST_LOG_STYLE` is `auto` (the
-//! default: colours when stderr is a terminal), `always` or `never`.
+//! default: colours when stderr is a terminal, never on Windows), `always` or `never`.
 //!
 //! Records are written to stderr as `[2026-11-24T21:38:00Z INFO  target] message`.
 
@@ -162,7 +162,10 @@ impl Logger {
             Ok("always") => true,
             Ok("never") => false,
             _ => {
-                std::io::stderr().is_terminal()
+                // Older Windows consoles print the escape codes unless VT mode is turned on,
+                // which env_logger did and this doesn't
+                !cfg!(windows)
+                    && std::io::stderr().is_terminal()
                     && std::env::var_os("NO_COLOR").is_none()
                     && std::env::var("TERM").map_or(true, |t| t != "dumb")
             }

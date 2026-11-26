@@ -206,13 +206,6 @@ mod json_tests {
 
     use crate::rvals::SteelVal::*;
 
-    #[cfg(not(feature = "sync"))]
-    use im_rc::hashmap;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::hashmap;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_hashmap as hashmap;
 
     #[test]

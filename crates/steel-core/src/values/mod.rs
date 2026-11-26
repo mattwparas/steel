@@ -21,33 +21,6 @@ pub use im_shims::{
     HashMap, HashMapConsumingIter, HashSet, HashSetConsumingIter, Vector, VectorConsumingIter,
 };
 
-#[cfg(not(feature = "sync"))]
-mod im_shims {
-    use std::hash::RandomState;
-
-    pub type Vector<T> = im_rc::Vector<T>;
-    pub type HashMap<K, V, S = RandomState> = im_rc::HashMap<K, V, S>;
-    pub type HashSet<K, S = RandomState> = im_rc::HashSet<K, S>;
-
-    pub type VectorConsumingIter<T> = im_rc::vector::ConsumingIter<T>;
-    pub type HashSetConsumingIter<T> = im_rc::hashset::ConsumingIter<T>;
-    pub type HashMapConsumingIter<K, V> = im_rc::hashmap::ConsumingIter<(K, V)>;
-}
-
-#[cfg(all(feature = "sync", not(feature = "imbl")))]
-mod im_shims {
-    use std::hash::RandomState;
-
-    pub type Vector<T> = im::Vector<T>;
-    pub type HashMap<K, V, S = RandomState> = im::HashMap<K, V, S>;
-    pub type HashSet<K, S = RandomState> = im::HashSet<K, S>;
-
-    pub type VectorConsumingIter<T> = im::vector::ConsumingIter<T>;
-    pub type HashSetConsumingIter<T> = im::hashset::ConsumingIter<T>;
-    pub type HashMapConsumingIter<K, V> = im::hashmap::ConsumingIter<(K, V)>;
-}
-
-#[cfg(all(feature = "sync", feature = "imbl"))]
 mod im_shims {
 
     use std::hash::RandomState;

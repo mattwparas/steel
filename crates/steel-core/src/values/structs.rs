@@ -2209,13 +2209,7 @@ steel_parser::process_state! {
     pub static STATIC_VTABLE: Lazy<RwLock<VTable>> = Lazy::new(|| {
         let mut map = rustc_hash::FxHashMap::default();
 
-        #[cfg(feature = "imbl")]
         let result_options = Gc::new(steel_imbl::generic_hashmap! {
-            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-        });
-
-        #[cfg(not(feature = "imbl"))]
-        let result_options = Gc::new(im::hashmap! {
             SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
 
@@ -2304,18 +2298,7 @@ steel_parser::process_state! {
 
             let mut map = rustc_hash::FxHashMap::default();
 
-            #[cfg(all(feature = "sync", not(feature = "imbl")))]
-            let result_options = Gc::new(im::hashmap! {
-                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-            });
-
-            #[cfg(all(feature = "sync", feature = "imbl"))]
             let result_options = Gc::new(steel_imbl::generic_hashmap! {
-                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-            });
-
-            #[cfg(not(feature = "sync"))]
-            let result_options = Gc::new(im_rc::hashmap! {
                 SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
             });
 
@@ -2338,22 +2321,7 @@ steel_parser::process_state! {
     }
     #[state(Constant)]
     thread_local! {
-        #[cfg(all(feature = "sync", not(feature = "imbl")))]
-        pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-        });
-    }
-    #[state(Constant)]
-    thread_local! {
-        #[cfg(all(feature = "sync", feature = "imbl"))]
         pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
-                SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-        });
-    }
-    #[state(Constant)]
-    thread_local! {
-        #[cfg(not(feature = "sync"))]
-        pub static STANDARD_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
                 SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });
     }
@@ -2393,21 +2361,6 @@ steel_parser::process_state! {
     }
     #[state(Constant)]
     thread_local! {
-        #[cfg(not(feature = "sync"))]
-        pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im_rc::hashmap! {
-            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-        });
-    }
-    #[state(Constant)]
-    thread_local! {
-        #[cfg(all(feature = "sync", not(feature = "imbl")))]
-        pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(im::hashmap! {
-            SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
-        });
-    }
-    #[state(Constant)]
-    thread_local! {
-        #[cfg(all(feature = "sync", feature = "imbl"))]
         pub static OPTION_OPTIONS: Gc<HashMap<SteelVal, SteelVal>> = Gc::new(steel_imbl::generic_hashmap! {
             SteelVal::KeywordV("transparent".into()) => SteelVal::BoolV(true),
         });

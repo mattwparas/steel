@@ -549,22 +549,8 @@ pub fn hm_union(mut hml: &mut SteelVal, mut hmr: &mut SteelVal) -> Result<SteelV
 mod hashmap_tests {
     use super::*;
 
-    #[cfg(not(feature = "sync"))]
-    use im_rc::hashmap;
-
-    #[cfg(not(feature = "sync"))]
-    use im_rc::vector;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::hashmap;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::vector;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_hashmap as hashmap;
 
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_vector as vector;
 
     use crate::rvals::{SteelString, SteelVal::*};

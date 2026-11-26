@@ -2382,15 +2382,8 @@ impl Backend {
                     .ok()?
                     .in_scope_macros()
                     .keys()
-                    .filter_map(|x| {
-                        if let Some(c) = filter_character {
-                            if !x.resolve().starts_with(c) {
-                                return None;
-                            }
-                        }
-
-                        Some(x.resolve().to_string())
-                    })
+                    // Skips the module-mangled copies (`##mm1__%#__define`) like the rest
+                    .filter_map(filter_interned_string)
                     .collect::<Vec<_>>(),
             );
 

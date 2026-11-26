@@ -902,7 +902,7 @@ pub(crate) mod drop_impls {
                 DROP_BUFFER
                     .try_with(|drop_buffer| {
                         if let Ok(mut drop_buffer) = drop_buffer.try_borrow_mut() {
-                            for value in core::mem::take(inner) {
+                            for value in core::mem::take(inner).into_unique_iter() {
                                 drop_buffer.push_back(value);
                             }
 
@@ -941,7 +941,7 @@ pub(crate) mod drop_impls {
                 DROP_BUFFER
                     .try_with(|drop_buffer| {
                         if let Ok(mut drop_buffer) = drop_buffer.try_borrow_mut() {
-                            for (key, value) in core::mem::take(inner) {
+                            for (key, value) in core::mem::take(inner).into_unique_iter() {
                                 drop_buffer.push_back(key);
                                 drop_buffer.push_back(value);
                             }
@@ -1082,7 +1082,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
 
     fn visit_immutable_vector(&mut self, mut vector: SteelVector) {
         if let Some(inner) = vector.0.get_mut() {
-            for value in core::mem::take(inner) {
+            for value in core::mem::take(inner).into_unique_iter() {
                 self.push_back(value);
             }
         }
@@ -1099,7 +1099,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
 
     fn visit_hash_map(&mut self, mut hashmap: SteelHashMap) {
         if let Some(inner) = hashmap.0.get_mut() {
-            for (key, value) in core::mem::take(inner) {
+            for (key, value) in core::mem::take(inner).into_unique_iter() {
                 self.push_back(key);
                 self.push_back(value);
             }
@@ -1108,7 +1108,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
 
     fn visit_hash_set(&mut self, mut hashset: SteelHashSet) {
         if let Some(inner) = hashset.0.get_mut() {
-            for key in core::mem::take(inner) {
+            for key in core::mem::take(inner).into_unique_iter() {
                 self.push_back(key);
             }
         }
@@ -1467,7 +1467,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
 
     fn visit_immutable_vector(&mut self, mut vector: SteelVector) {
         if let Some(inner) = vector.0.get_mut() {
-            for value in core::mem::take(inner) {
+            for value in core::mem::take(inner).into_unique_iter() {
                 self.push_back(value);
             }
         }
@@ -1487,7 +1487,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
 
     fn visit_hash_map(&mut self, mut hashmap: SteelHashMap) {
         if let Some(inner) = hashmap.0.get_mut() {
-            for (key, value) in core::mem::take(inner) {
+            for (key, value) in core::mem::take(inner).into_unique_iter() {
                 self.push_back(key);
                 self.push_back(value);
             }
@@ -1496,7 +1496,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
 
     fn visit_hash_set(&mut self, mut hashset: SteelHashSet) {
         if let Some(inner) = hashset.0.get_mut() {
-            for key in core::mem::take(inner) {
+            for key in core::mem::take(inner).into_unique_iter() {
                 self.push_back(key);
             }
         }

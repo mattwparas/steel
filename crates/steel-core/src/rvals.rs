@@ -1385,7 +1385,7 @@ pub enum SteelVal {
     Rational(Rational32),
     /// Represents a character type
     CharV(char),
-    /// Vectors are represented as `im_rc::Vector`'s, which are immutable
+    /// Vectors are represented as `steel_imbl` vectors, which are immutable
     /// data structures
     VectorV(SteelVector),
     /// Void return value
@@ -3584,14 +3584,7 @@ mod or_else_tests {
 
     use super::*;
 
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::vector;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_vector as vector;
-
-    #[cfg(not(feature = "sync"))]
-    use im_rc::vector;
 
     #[test]
     fn bool_or_else_test_good() {

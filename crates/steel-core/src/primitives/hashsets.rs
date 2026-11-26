@@ -186,11 +186,6 @@ pub fn hashset_intersection(l: &SteelHashSet, r: &SteelHashSet) -> SteelVal {
     raises = BadArgs
 )]
 pub fn hashset_difference(l: &SteelHashSet, r: &SteelHashSet) -> SteelVal {
-    #[cfg(not(feature = "imbl"))]
-    {
-        SteelVal::HashSetV(SteelHashSet(Gc::new(l.0.unwrap().difference(r.0.unwrap()))))
-    }
-    #[cfg(feature = "imbl")]
     SteelVal::HashSetV(SteelHashSet(Gc::new(
         l.0.unwrap().symmetric_difference(r.0.unwrap()),
     )))
@@ -288,13 +283,6 @@ mod hashset_tests {
 
     use super::*;
 
-    #[cfg(not(feature = "sync"))]
-    use im_rc::vector;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::vector;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_vector as vector;
 
     #[test]

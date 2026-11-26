@@ -269,7 +269,7 @@ impl<K: FromSteelVal + Eq + core::hash::Hash, V: FromSteelVal> FromSteelVal for 
 // BTreeMap
 // impl<K: IntoSteelVal, V: IntoSteelVal> IntoSteelVal for BTreeMap<K, V> {
 //     fn into_steelval(self) -> Result<SteelVal> {
-//         let mut hm = im_rc::HashMap::new();
+//         let mut hm = HashMap::new();
 //         for (key, val) in self.drain() {
 //             hm.insert(key.into_steelval()?, val.into_steelval()?);
 //         }
@@ -352,31 +352,10 @@ mod conversion_tests {
 
     use super::*;
 
-    #[cfg(not(feature = "sync"))]
-    use im_rc::vector;
-
-    #[cfg(not(feature = "sync"))]
-    use im_rc::hashmap;
-
-    #[cfg(not(feature = "sync"))]
-    use im_rc::hashset;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::vector;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::hashmap;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::hashset;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_vector as vector;
 
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_hashmap as hashmap;
 
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_hashset as hashset;
 
     #[test]

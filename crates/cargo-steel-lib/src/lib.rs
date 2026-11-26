@@ -5,10 +5,14 @@ use std::{error::Error, ffi::OsString};
 
 use serde_json::Value;
 
+// The cargo that ran us (`cargo steel-lib` sets `$CARGO`), else the one on the path
+fn cargo() -> OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
+}
+
 // `cargo metadata --format-version 1`, the way cargo_metadata ran it
 fn cargo_metadata(manifest_path: Option<&str>) -> Result<Value, Box<dyn Error>> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let mut command = Command::new(cargo);
+    let mut command = Command::new(cargo());
     command.args(["metadata", "--format-version", "1"]);
     if let Some(path) = manifest_path {
         command.arg("--manifest-path").arg(path);
@@ -176,7 +180,7 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
         );
     }
 
-    let mut command = Command::new("cargo")
+    let mut command = Command::new(cargo())
         .args([
             "build",
             "--release",
@@ -225,9 +229,13 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
         }
     }
 
-    println!("Done!");
-
     let exit_status = command.wait().expect("Couldn't get cargo's exit status");
+
+    if exit_status.success() {
+        println!("Done!");
+    } else {
+        eprintln!("cargo build failed: {exit_status}");
+    }
 
     Ok(exit_status.success())
 }

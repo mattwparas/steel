@@ -116,6 +116,10 @@ fn check_engine_timeout_infinite_loop() {
 fn check_engine_does_not_timeout() {
     let mut engine = Engine::new();
 
+    // The first run does the engine's lazy setup, which can take over the timeout under load;
+    // only time a run after it
+    engine.run("(list 1 2)").unwrap();
+
     let interrupt_handler = InterruptHandler::new(&mut engine, Duration::from_millis(500));
 
     let res = interrupt_handler.run_with_timeout(|| {

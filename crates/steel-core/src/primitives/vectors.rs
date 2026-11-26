@@ -1842,13 +1842,6 @@ fn bounds(
 mod vector_prim_tests {
     use super::*;
 
-    #[cfg(not(feature = "sync"))]
-    use im_rc::vector;
-
-    #[cfg(all(feature = "sync", not(feature = "imbl")))]
-    use im::vector;
-
-    #[cfg(all(feature = "sync", feature = "imbl"))]
     use steel_imbl::generic_vector as vector;
 
     #[test]
