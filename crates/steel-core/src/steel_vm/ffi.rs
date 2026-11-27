@@ -1343,6 +1343,9 @@ pub fn ffi_module() -> BuiltInModule {
         .register_fn("mutable-string-clear", |str: &mut MutableString| {
             str.string.clear();
         })
+        .register_fn("mutable-string->string", |str: &mut MutableString| {
+            str.string.as_str().to_string()
+        })
         .register_fn(
             "mutable-byte-buffer-clear",
             |str: &mut MutableByteVector| {
