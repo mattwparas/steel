@@ -3336,6 +3336,21 @@ pub fn closure_to_boxed_function(ctx: &mut VmCore, args: &[SteelVal]) -> Option<
     Some(function_to_ffi_impl(ctx, args))
 }
 
+/// Returns the names a module provides. The module is found as `require` finds it from the
+/// running module (or the working directory at the top level), and must already be loaded:
+/// this doesn't load it, so asking about a module nothing has required is an error. A Rust
+/// builtin module needs no loading, its exports are its functions.
+///
+/// (module->exports module) -> (listof symbol?)
+///
+/// * module : (or string? symbol?)
+///
+/// # Examples
+///
+/// ```scheme
+/// > (require "sorting/quick-sort.scm")
+/// > (module->exports "sorting/quick-sort.scm") ;; => '(quicksort)
+/// ```
 #[steel_derive::context(
     name = "module->exports",
     arity = Exact(1),
@@ -3348,18 +3363,33 @@ fn module_exports(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal
 
         match module {
             SteelVal::StringV(s) | SteelVal::SymbolV(s) => {
+                // Found as `require` would find it from here: the running module, or at the top
+                // level the working directory
+                let requirer = ctx
+                    .thread
+                    .module_context
+                    .last()
+                    .map(|x| PathBuf::from(x.as_str()))
+                    .filter(|x| x.exists())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+
                 let guard = ctx.thread.compiler.read();
                 let modules = guard.modules();
+                let resolved = guard.resolve_require(&requirer, s.as_str());
 
-                let mut as_path = PathBuf::from(s.as_str());
+                // A path from the working directory, as this took before
+                let from_cwd = std::fs::canonicalize(s.as_str()).ok();
 
-                if let Ok(p) = std::fs::canonicalize(&as_path) {
-                    as_path = p;
-                }
+                let module = resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|x| modules.get(x))
+                    .or_else(|| from_cwd.as_ref().and_then(|x| modules.get(x)));
 
                 let mut symbols = Vec::new();
 
-                if let Some(module) = modules.get(&as_path) {
+                if let Some(module) = module {
                     let provides = module.get_provides();
 
                     for p in provides {
@@ -3374,9 +3404,26 @@ fn module_exports(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal
                         }
                     }
 
-                    symbols.into_steelval()
-                } else {
-                    stop!(Generic => "Unable to resolve module: {:?}", as_path);
+                    return symbols.into_steelval();
+                }
+
+                match resolved {
+                    // A Rust module has nothing to run: its names are its exports
+                    Ok(path) => match path.to_str().and_then(|x| guard.builtin_modules.get(x)) {
+                        Some(builtin) => {
+                            let mut names = builtin.names();
+                            names.sort();
+                            names
+                                .into_iter()
+                                .map(|x| SteelVal::SymbolV(x.into()))
+                                .collect::<Vec<_>>()
+                                .into_steelval()
+                        }
+                        None => {
+                            stop!(Generic => "module->exports: {:?} ({}) is not loaded; require it before asking for its exports", s.as_str(), path.to_string_lossy())
+                        }
+                    },
+                    Err(e) => Err(e),
                 }
             }
             _ => {
@@ -3410,11 +3457,25 @@ fn meta_module() -> BuiltInModule {
         .register_value("memory-address", MetaOperations::memory_address())
         // .register_value("async-exec", MetaOperations::exec_async())
         .register_value("poll!", MetaOperations::poll_value())
-        .register_value("block-on", MetaOperations::block_on())
+        .register_native_fn_definition(crate::primitives::futures::BLOCK_ON_DEFINITION)
+        // The waiting block-on had this name before block-on waited
         .register_value(
             "local-executor/block-on",
-            MetaOperations::block_on_with_local_executor(),
+            SteelVal::FuncV(crate::primitives::futures::block_on),
         )
+        .register_native_fn_definition(crate::primitives::futures::FUTURE_POLL_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::FUTURE_READY_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::READY_FUTURE_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::FAILED_FUTURE_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::MAKE_COMPLETER_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::IS_COMPLETER_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::COMPLETER_FUTURE_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::COMPLETE_DEFINITION)
+        .register_native_fn_definition(
+            crate::primitives::futures::COMPLETE_WITH_ERROR_DEFINITION,
+        )
+        .register_native_fn_definition(crate::primitives::futures::COMPLETER_DONE_DEFINITION)
+        .register_native_fn_definition(crate::primitives::futures::FUTURE_FORWARD_DEFINITION)
         .register_value("join!", MetaOperations::join_futures())
         .register_value("futures-join-all", MetaOperations::join_futures())
         .register_fn(
@@ -3454,6 +3515,8 @@ fn meta_module() -> BuiltInModule {
         .register_native_fn_definition(EXPAND_SYNTAX_CASE_DEFINITION)
         .register_native_fn_definition(MACRO_CASE_BINDINGS_DEFINITION)
         .register_native_fn_definition(EVAL_STRING_DEFINITION)
+        .register_native_fn_definition(super::vm::GLOBAL_MARK_DEFINITION)
+        .register_native_fn_definition(super::vm::GLOBALS_SINCE_DEFINITION)
         .register_native_fn_definition(CALL_WITH_EXCEPTION_HANDLER_DEFINITION)
         .register_value("breakpoint!", SteelVal::BuiltIn(super::vm::breakpoint))
         .register_native_fn_definition(INSPECT_DEFINITION)
@@ -4056,9 +4119,9 @@ mod read_datum_tests {
 
     fn port_over(source: impl Read + Send + Sync + 'static) -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::DynReader(Peekable::new(BufReader::new(
-                Box::new(source) as Box<dyn Read + Send + Sync>,
-            )))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(Peekable::new(
+                BufReader::new(Box::new(source) as Box<dyn Read + Send + Sync>),
+            ))),
         }
     }
 
@@ -4351,7 +4414,9 @@ mod read_datum_tests {
         server.set_nonblocking(true).unwrap();
 
         let port = SteelPort {
-            port: Gc::new_lock(SteelPortRepr::TcpStream(Peekable::with_deadline(server))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
+                Peekable::with_deadline(server),
+            )),
         };
 
         client.write_all(b"(a b").unwrap();

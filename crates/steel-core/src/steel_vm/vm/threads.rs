@@ -826,6 +826,9 @@ fn serialize_thread_impl(ctx: &mut VmCore, _args: &[SteelVal]) -> Result<SteelVa
 struct Sent {
     next: u64,
     values: std::collections::VecDeque<(u64, SteelVal)>,
+    // Futures `future-forward!` will send the result of, by number, so what they hold is
+    // found here until the result is in `values`
+    forwarding: Vec<(u64, SteelVal)>,
 }
 
 type InTransit = Arc<Mutex<Sent>>;
@@ -834,7 +837,8 @@ fn visit_in_transit(
     in_transit: &InTransit,
     context: &mut crate::values::closed::MarkAndSweepContext,
 ) {
-    for (_, value) in in_transit.lock().unwrap().values.iter() {
+    let in_transit = in_transit.lock().unwrap();
+    for (_, value) in in_transit.values.iter().chain(in_transit.forwarding.iter()) {
         context.push_back(value.clone());
     }
 }
@@ -958,12 +962,51 @@ pub fn channels_receiver(value: &SteelVal) -> Result<SteelVal> {
     Channels::as_ref(value).map(|x| x.receiver())
 }
 
+// An error unless `sender` is the sending end of a channel
+pub(crate) fn check_sender(sender: &SteelVal, who: &str) -> Result<()> {
+    SteelSender::as_ref(sender).map(|_| ()).map_err(|_| {
+        crate::rerrs::SteelErr::new(
+            crate::rerrs::ErrorKind::TypeMismatch,
+            format!("{who}: expected the sending end of a channel, found: {sender}"),
+        )
+    })
+}
+
+// Keeps `future` where a collection finds it until `send_forwarded` is called with the number
+// this returns
+pub(crate) fn hold_forwarded(sender: &SteelVal, future: SteelVal) -> Result<u64> {
+    let sender = SteelSender::as_ref(sender)?;
+    let mut in_transit = sender.in_transit.lock().unwrap();
+    let held = in_transit.next;
+    in_transit.next += 1;
+    in_transit.forwarding.push((held, future));
+    Ok(held)
+}
+
+// Sends what a forwarded future came to, or with `None` gives up on it, and lets the future go
+pub(crate) fn send_forwarded(sender: &SteelVal, held: u64, value: Option<SteelVal>) -> Result<()> {
+    let sender = SteelSender::as_ref(sender)?;
+    let mut in_transit = sender.in_transit.lock().unwrap();
+    // The future goes once its result is in `values`, under the same lock
+    let result = match value {
+        Some(value) => send_locked(&sender, &mut in_transit, value),
+        None => Ok(()),
+    };
+    in_transit.forwarding.retain(|(number, _)| *number != held);
+    result
+}
+
 #[steel_derive::function(name = "channel/send", returns = Void)]
 pub fn channel_send(sender: &SteelVal, value: SteelVal) -> Result<SteelVal> {
     let sender = SteelSender::as_ref(sender)?;
 
     // Held across the send so the two stay in the same order.
     let mut in_transit = sender.in_transit.lock().unwrap();
+    send_locked(&sender, &mut in_transit, value)?;
+    Ok(SteelVal::Void)
+}
+
+fn send_locked(sender: &SteelSender, in_transit: &mut Sent, value: SteelVal) -> Result<()> {
     let message = in_transit.next;
     sender.sender.send((message, value.clone())).map_err(|e| {
         throw!(Generic => "channel disconnected -
@@ -972,7 +1015,7 @@ pub fn channel_send(sender: &SteelVal, value: SteelVal) -> Result<SteelVal> {
     in_transit.next += 1;
     in_transit.values.push_back((message, value));
 
-    Ok(SteelVal::Void)
+    Ok(())
 }
 
 #[steel_derive::function(name = "channel/recv")]

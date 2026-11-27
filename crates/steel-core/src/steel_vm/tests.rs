@@ -2022,3 +2022,755 @@ mod source_gc_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod unified_require_tests {
+    use crate::steel_vm::{builtin::BuiltInModule, engine::Engine, register_fn::RegisterFn};
+
+    fn run(engine: &mut Engine, src: &str) -> String {
+        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+        values.last().unwrap().to_string()
+    }
+
+    fn with_host_module() -> Engine {
+        let mut engine = Engine::new();
+        let mut module = BuiltInModule::new("host/greet");
+        module.register_fn("greet", |name: String| format!("hi {name}"));
+        module.register_fn("shout", |name: String| name.to_uppercase());
+        engine.register_module(module);
+        engine
+    }
+
+    #[test]
+    fn require_finds_a_rust_module() {
+        let mut engine = with_host_module();
+        assert_eq!(
+            run(&mut engine, "(require \"host/greet\") (greet \"steel\")"),
+            "\"hi steel\""
+        );
+    }
+
+    #[test]
+    fn require_specs_work_on_a_rust_module() {
+        let mut engine = with_host_module();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require (prefix-in g. \"host/greet\"))
+                 (require (only-in \"host/greet\" shout))
+                 (require (rename-in \"host/greet\" [greet hello]))
+                 (list (g.greet \"a\") (shout \"b\") (hello \"c\"))"
+            ),
+            "(\"hi a\" \"B\" \"hi c\")"
+        );
+        // only-in leaves the rest out
+        let mut engine = with_host_module();
+        assert!(engine
+            .compile_and_run_raw_program(
+                "(require (only-in \"host/greet\" shout)) (greet \"a\")".to_string()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn require_of_a_rust_module_from_a_module() {
+        let mut engine = with_host_module();
+        engine.register_steel_module(
+            "uses-greet".to_string(),
+            "(require \"host/greet\") (provide greet-twice) (define (greet-twice x) (greet (greet x)))"
+                .to_string(),
+        );
+        assert_eq!(
+            run(&mut engine, "(require \"uses-greet\") (greet-twice \"x\")"),
+            "\"hi hi x\""
+        );
+    }
+
+    #[test]
+    fn require_builtin_falls_back_to_a_steel_module() {
+        // No Rust module by this name, so the Steel one stands in
+        let mut engine = Engine::new();
+        engine.register_steel_module(
+            "stand-in/greet".to_string(),
+            "(provide greet) (define (greet name) (string-append \"hey \" name))".to_string(),
+        );
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require-builtin stand-in/greet) (greet \"a\")"
+            ),
+            "\"hey a\""
+        );
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require-builtin stand-in/greet as s.) (s.greet \"b\")"
+            ),
+            "\"hey b\""
+        );
+    }
+
+    #[test]
+    fn require_builtin_prefers_the_rust_module() {
+        let mut engine = with_host_module();
+        engine.register_steel_module(
+            "host/greet".to_string(),
+            "(provide greet) (define (greet name) \"steel\")".to_string(),
+        );
+        assert_eq!(
+            run(&mut engine, "(require-builtin host/greet) (greet \"a\")"),
+            "\"hi a\""
+        );
+    }
+
+    #[test]
+    fn require_builtin_of_a_missing_module_is_an_error() {
+        let mut engine = Engine::new();
+        let err = engine
+            .compile_and_run_raw_program("(require-builtin no/such-module)".to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no/such-module"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod globals_since_tests {
+    use crate::steel_vm::engine::Engine;
+
+    fn run(engine: &mut Engine, src: &str) -> String {
+        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+        values.last().unwrap().to_string()
+    }
+
+    #[test]
+    fn lists_what_an_eval_string_defined() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(let ([mark (global-mark)])
+                   (eval-string \"(define (greet) 'hi) (define answer 42)\")
+                   (eval-string \"(define greet 1)\")
+                   (globals-since mark))"
+            ),
+            "(greet answer)"
+        );
+    }
+
+    #[test]
+    fn lists_names_from_macros_and_requires() {
+        let mut engine = Engine::new();
+        engine.register_steel_module(
+            "w3/lib".to_string(),
+            "(provide lib-fn) (define (lib-fn) 1) (define hidden 2)".to_string(),
+        );
+        assert_eq!(
+            run(
+                &mut engine,
+                "(let ([mark (global-mark)])
+                   (eval-string \"(define-syntax make (syntax-rules () [(_ n) (define n 1)]))
+                                  (make from-macro)
+                                  (require (prefix-in w3. \\\"w3/lib\\\"))\")
+                   (globals-since mark))"
+            ),
+            "(from-macro w3.lib-fn)"
+        );
+    }
+
+    #[test]
+    fn a_mark_from_an_earlier_input() {
+        let mut engine = Engine::new();
+        run(&mut engine, "(define old 1)");
+        run(&mut engine, "(define mark (global-mark))");
+        run(&mut engine, "(define old 2) (define new 3)");
+        assert_eq!(run(&mut engine, "(globals-since mark)"), "(new)");
+    }
+
+    #[test]
+    fn zero_lists_what_readable_globals_does() {
+        let mut engine = Engine::new();
+        run(&mut engine, "(define (mine) 1)");
+        let listed = run(&mut engine, "(globals-since 0)");
+        let expected: Vec<String> = engine
+            .readable_globals(0)
+            .iter()
+            .map(|x| x.resolve().to_string())
+            .collect();
+        assert_eq!(listed, format!("({})", expected.join(" ")));
+        assert!(expected.iter().any(|x| x == "mine"));
+        assert!(!expected
+            .iter()
+            .any(|x| x.starts_with('#') || x.starts_with("__module")));
+    }
+
+    #[test]
+    fn rejects_a_negative_mark() {
+        let mut engine = Engine::new();
+        let err = engine
+            .compile_and_run_raw_program("(globals-since -1)".to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("globals-since"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod module_exports_tests {
+    use crate::steel_vm::{builtin::BuiltInModule, engine::Engine, register_fn::RegisterFn};
+
+    fn run(engine: &mut Engine, src: &str) -> String {
+        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+        values.last().unwrap().to_string()
+    }
+
+    fn error(engine: &mut Engine, src: &str) -> String {
+        engine
+            .compile_and_run_raw_program(src.to_string())
+            .unwrap_err()
+            .to_string()
+    }
+
+    // The repository's cogs, as a search directory
+    fn with_cogs() -> Engine {
+        let mut engine = Engine::new();
+        engine.add_search_directory(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cogs"),
+        );
+        engine
+    }
+
+    #[test]
+    fn finds_a_module_through_the_search_directories() {
+        let mut engine = with_cogs();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require \"sorting/quick-sort.scm\")
+                 (list (module->exports \"sorting/quick-sort.scm\")
+                       (module->exports \"sorting/quick-sort\"))"
+            ),
+            "((quicksort) (quicksort))"
+        );
+    }
+
+    #[test]
+    fn a_module_not_loaded_is_an_error() {
+        // Found, but nothing required it, and module->exports doesn't load it
+        let mut engine = with_cogs();
+        let err = error(&mut engine, "(module->exports \"http/chars.scm\")");
+        assert!(err.contains("is not loaded"), "{err}");
+        assert!(engine
+            .compile_and_run_raw_program("(module->exports \"http/chars.scm\")".to_string())
+            .is_err());
+    }
+
+    #[test]
+    fn a_module_that_does_not_exist_is_an_error() {
+        let mut engine = Engine::new();
+        let err = error(&mut engine, "(module->exports \"no/such/module.scm\")");
+        assert!(err.contains("Module not found"), "{err}");
+    }
+
+    #[test]
+    fn registered_and_rust_modules() {
+        let mut engine = Engine::new();
+        engine.register_steel_module(
+            "w31/lib".to_string(),
+            "(provide lib-fn) (define (lib-fn) 1) (define hidden 2)".to_string(),
+        );
+        let mut module = BuiltInModule::new("w31/host");
+        module.register_fn("shout", |x: String| x.to_uppercase());
+        module.register_fn("greet", |x: String| x);
+        engine.register_module(module);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require \"w31/lib\")
+                 (list (module->exports \"w31/lib\") (module->exports \"w31/host\"))"
+            ),
+            "((lib-fn) (greet shout))"
+        );
+        // A registered Steel module nothing required isn't loaded either
+        engine.register_steel_module(
+            "w31/unused".to_string(),
+            "(provide x) (define x 1)".to_string(),
+        );
+        let err = error(&mut engine, "(module->exports \"w31/unused\")");
+        assert!(err.contains("is not loaded"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod futures_tests {
+    use crate::steel_vm::engine::Engine;
+    use crate::steel_vm::register_fn::RegisterFn;
+
+    fn run(engine: &mut Engine, src: &str) -> String {
+        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+        values.last().unwrap().to_string()
+    }
+
+    fn error(engine: &mut Engine, src: &str) -> String {
+        engine
+            .compile_and_run_raw_program(src.to_string())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn future_poll_tells_pending_from_false() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define pending (list 'pending))
+                 (define waiting (make-completer))
+                 (list (future-poll (ready-future #f) pending)
+                       (eq? (future-poll (completer-future waiting) pending) pending)
+                       (future-ready? (ready-future #f))
+                       (poll! (ready-future #f)))"
+            ),
+            "(#false #true #true #false)"
+        );
+    }
+
+    #[test]
+    fn block_on_times_out_then_gets_the_value() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define c (make-completer))
+                 (define f (completer-future c))
+                 (define first (block-on f 20 'timed-out))
+                 (complete! c 'done)
+                 (list first (block-on f) (block-on f 20 'timed-out) (eq? f (completer-future c)))"
+            ),
+            "(timed-out done done #true)"
+        );
+    }
+
+    #[test]
+    fn block_on_is_woken_by_another_thread() {
+        let mut engine = Engine::new();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require-builtin steel/time)
+                 (define c (make-completer))
+                 (spawn-native-thread (lambda () (time/sleep-ms 50) (complete! c 'from-thread)))
+                 (block-on (completer-future c) 5000 'timed-out)"
+            ),
+            "from-thread"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn completing_twice_and_failing() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define c (make-completer))
+                 (list (completer? c) (completer-done? c) (complete! c 1) (complete! c 2)
+                       (completer-done? c) (block-on (completer-future c)))"
+            ),
+            "(#true #false #true #false #true 1)"
+        );
+        let err = error(
+            &mut engine,
+            "(define e (make-completer))
+             (complete-with-error! e \"it broke\")
+             (block-on (completer-future e))",
+        );
+        assert!(err.contains("it broke"), "{err}");
+        let err = error(&mut engine, "(block-on (failed-future \"no luck\"))");
+        assert!(err.contains("no luck"), "{err}");
+    }
+
+    #[test]
+    fn a_dropped_completer_fails_its_future() {
+        let mut engine = Engine::new();
+        let err = error(
+            &mut engine,
+            "(define f ((lambda () (completer-future (make-completer)))))
+             (block-on f 2000 'timed-out)",
+        );
+        assert!(err.contains("dropped before completing"), "{err}");
+    }
+
+    #[test]
+    fn forwarding_to_a_channel() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define ch (channels/new))
+                 (define tx (channels-sender ch))
+                 (define rx (channels-receiver ch))
+                 (define late (make-completer))
+                 (future-forward! (completer-future late) tx 'late)
+                 (future-forward! (ready-future 1) tx 'first)
+                 (future-forward! (failed-future \"bad\") tx 'failed)
+                 (define got (list (channel/recv rx) (channel/recv rx)))
+                 (complete! late 'finally)
+                 (define last (channel/recv rx))
+                 (future-forward! (ready-future 2) tx)
+                 (list (map car got)
+                       (Ok->value (cdr (car (filter (lambda (x) (equal? (car x) 'first)) got))))
+                       (Err? (cdr (car (filter (lambda (x) (equal? (car x) 'failed)) got))))
+                       last
+                       (channel/recv rx))"
+            )
+            .replace("(failed first)", "(first failed)"),
+            "((first failed) 1 #true (late . (Ok finally)) (Ok 2))"
+        );
+        let err = error(&mut engine, "(future-forward! (ready-future 1) 10)");
+        assert!(err.contains("sending end of a channel"), "{err}");
+    }
+
+    #[test]
+    fn spawn_future_runs_on_a_thread() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(require \"steel/async\")
+                 (block-on (spawn-future (lambda () (+ 1 2))))"
+            ),
+            "3"
+        );
+        let err = error(
+            &mut engine,
+            "(block-on (spawn-future (lambda () (error \"thread failed\"))))",
+        );
+        assert!(err.contains("thread failed"), "{err}");
+    }
+
+    #[test]
+    fn a_waiting_value_survives_a_collection() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define c (make-completer))
+                 (define f (completer-future c))
+                 (complete! c (let ([b (box (list 1 2))]) (set-box! b (list 3 4)) b))
+                 (set! c #f)
+                 (#%gc-collect)
+                 (unbox (block-on f))"
+            ),
+            "(3 4)"
+        );
+    }
+
+    // A future that holds up the executor thread while it's polled
+    fn register_stall(engine: &mut Engine) {
+        use crate::gc::Gc;
+        use crate::rvals::{FutureResult, SteelVal};
+        engine.register_fn("stall-executor", || {
+            SteelVal::FutureV(Gc::new(FutureResult::new(Box::pin(async {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(SteelVal::Void)
+            }))))
+        });
+    }
+
+    #[test]
+    fn a_forwarded_value_survives_a_collection_before_it_is_sent() {
+        let mut engine = Engine::new();
+        register_stall(&mut engine);
+        // Once the completer is dropped, its value is held only by the forwarded future, which
+        // the executor can't send yet
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define ch (channels/new))
+                 (define tx (channels-sender ch))
+                 (define rx (channels-receiver ch))
+                 (future-forward! (stall-executor) tx 'stall)
+                 (define c (make-completer))
+                 (future-forward! (completer-future c) tx 'value)
+                 (complete! c (let ([b (box (list 1 2))]) (set-box! b (list 3 4)) b))
+                 (set! c #f)
+                 (#%gc-collect)
+                 (define got (list (channel/recv rx) (channel/recv rx)))
+                 (unbox (Ok->value (cdr (car (filter (lambda (x) (equal? (car x) 'value)) got)))))"
+            ),
+            "(3 4)"
+        );
+    }
+
+    #[test]
+    fn a_panicking_future_is_forwarded_as_an_error() {
+        use crate::gc::Gc;
+        use crate::rvals::{FutureResult, SteelVal};
+        let mut engine = Engine::new();
+        engine.register_fn("panicking-future", || {
+            SteelVal::FutureV(Gc::new(FutureResult::new(Box::pin(async {
+                panic!("a future panicking on purpose")
+            }))))
+        });
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define ch (channels/new))
+                 (define tx (channels-sender ch))
+                 (define rx (channels-receiver ch))
+                 (future-forward! (panicking-future) tx 'panicked)
+                 (define first (channel/recv rx))
+                 ;; The executor is still running
+                 (future-forward! (ready-future 1) tx 'after)
+                 (list (car first) (Err? (cdr first)) (channel/recv rx))"
+            ),
+            "(panicked #true (after . (Ok 1)))"
+        );
+    }
+}
+
+#[cfg(test)]
+mod custom_port_tests {
+    use crate::steel_vm::engine::Engine;
+
+    fn run(engine: &mut Engine, src: &str) -> String {
+        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+        values.last().unwrap().to_string()
+    }
+
+    fn error(engine: &mut Engine, src: &str) -> String {
+        engine
+            .compile_and_run_raw_program(src.to_string())
+            .unwrap_err()
+            .to_string()
+    }
+
+    // An input port giving out `chunks` (byte vectors) one per read-in
+    const CHUNKED: &str = "
+        (define closes 0)
+        (define (chunked-port chunks)
+          (make-input-port 'chunks
+                           (lambda (buffer)
+                             (if (null? chunks)
+                                 (eof-object)
+                                 (let ([next (car chunks)])
+                                   (set! chunks (cdr chunks))
+                                   (bytes-copy! buffer 0 next)
+                                   (bytes-length next))))
+                           #f
+                           (lambda () (set! closes (+ closes 1)))))";
+
+    #[test]
+    fn reading_across_chunks() {
+        let mut engine = Engine::new();
+        run(&mut engine, CHUNKED);
+        // "αβ" split in the middle of β
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define in (chunked-port (list (string->bytes \"hel\") (string->bytes \"lo\\nwo\")
+                                                (string->bytes \"rld\\nα\") (bytes #xce) (bytes #xb2))))
+                 (list (peek-char in) (read-line in) (read-char in) (read-line in)
+                       (read-port-to-string in) (eof-object? (read-char in)))"
+            ),
+            "(#\\h \"hello\" #\\w \"orld\" \"αβ\" #true)"
+        );
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define in2 (chunked-port (list (string->bytes \"(a b) 4\") (string->bytes \"2 x\"))))
+                 (list (read in2) (read in2) (read-bytes 2 in2) (eof-object? (read-byte in2)))"
+            ),
+            "((a b) 42 #u8(#x20 #x78) #true)"
+        );
+    }
+
+    #[test]
+    fn closing_calls_close_once() {
+        let mut engine = Engine::new();
+        run(&mut engine, CHUNKED);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define in (chunked-port '()))
+                 (close-port in)
+                 (close-input-port in)
+                 (list closes (input-port? in) in)"
+            ),
+            "(1 #false #<input-port:chunks>)"
+        );
+    }
+
+    #[test]
+    fn bad_read_in_results_and_peek() {
+        let mut engine = Engine::new();
+        let err = error(
+            &mut engine,
+            "(read-char (make-input-port 'bad (lambda (buffer) 0) #f #f))",
+        );
+        assert!(
+            err.contains("read-in: expected the number of bytes"),
+            "{err}"
+        );
+        let err = error(
+            &mut engine,
+            "(read-char (make-input-port 'bad (lambda (buffer) 99999) #f #f))",
+        );
+        assert!(err.contains("more than the 4096 bytes"), "{err}");
+        let err = error(
+            &mut engine,
+            "(make-input-port 'bad (lambda (buffer) 0) (lambda (b s e) 0) #f)",
+        );
+        assert!(err.contains("peek must be #f"), "{err}");
+    }
+
+    // An output port collecting what write-out gets, as a string, taking at most `most` bytes
+    // per call
+    const COLLECTING: &str = "
+        (define seen \"\")
+        (define flushes 0)
+        (define closes 0)
+        (define (collecting-port most)
+          (make-output-port 'log
+                            #f
+                            (lambda (bytes start end non-block? enable-break?)
+                              (if (= start end)
+                                  (set! flushes (+ flushes 1))
+                                  (let ([taken (min most (- end start))])
+                                    (set! seen (string-append seen (bytes->string/utf-8 bytes #f start (+ start taken))))
+                                    taken)))
+                            (lambda () (set! closes (+ closes 1)))))";
+
+    #[test]
+    fn writing_to_an_output_port() {
+        let mut engine = Engine::new();
+        run(&mut engine, COLLECTING);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define out (collecting-port 1000))
+                 (display '(1 \"two\" #\\3) out)
+                 (write \"q\" out)
+                 (newline out)
+                 (write-char #\\λ out)
+                 (write-string \"str\" out)
+                 (write-bytes (bytes 65 66) out)
+                 (write-byte 67 out)
+                 (parameterize ([current-output-port out]) (displayln \"via parameter\"))
+                 (flush-output-port out)
+                 (close-port out)
+                 (close-output-port out)
+                 (list seen flushes closes (output-port? out) out)"
+            ),
+            "(\"(1 two 3)\\\"q\\\"\\nλstrABCvia parameter\\n\" 1 1 #false #<output-port:log>)"
+        );
+    }
+
+    #[test]
+    fn read_bytes_waits_for_the_amount() {
+        let mut engine = Engine::new();
+        run(&mut engine, CHUNKED);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define in (chunked-port (list (string->bytes \"ab\") (string->bytes \"cd\") (string->bytes \"ef\"))))
+                 (define buf (make-bytes 3 0))
+                 (list (read-bytes 3 in) (read-bytes! buf in) buf (read-bytes 5 in) (eof-object? (read-bytes 1 in)))"
+            ),
+            "(#u8(#x61 #x62 #x63) 3 #u8(#x64 #x65 #x66) #<eof> #true)"
+                .replace("#<eof>", &run(&mut engine, "(eof-object)"))
+        );
+    }
+
+    #[test]
+    fn a_close_that_raises_still_closes_the_port() {
+        let mut engine = Engine::new();
+        run(&mut engine, COLLECTING);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define calls 0)
+                 (define out (make-output-port 'raising #f (lambda (b s e n? e?) #t)
+                                               (lambda () (set! calls (+ calls 1)) (error \"close failed\"))))
+                 (define raised (with-handler (lambda (err) (string-contains? (error-object-message err) \"close failed\")) (close-port out)))
+                 (close-port out)
+                 (list raised calls (output-port? out))"
+            ),
+            "(#true 1 #false)"
+        );
+    }
+
+    #[test]
+    fn closing_or_flushing_the_wrong_way_does_nothing() {
+        let mut engine = Engine::new();
+        run(&mut engine, COLLECTING);
+        run(&mut engine, CHUNKED);
+        let err = error(
+            &mut engine,
+            "(define out (collecting-port 1000)) (close-input-port out)",
+        );
+        assert!(err.contains("expected an input port"), "{err}");
+        let err = error(&mut engine, "(close-output-port (chunked-port '()))");
+        assert!(err.contains("expected an output port"), "{err}");
+        let err = error(&mut engine, "(flush-output-port (chunked-port '()))");
+        assert!(err.contains("expected an open output port"), "{err}");
+        assert_eq!(
+            run(
+                &mut engine,
+                "(close-output-port out)
+                 (list closes (output-port? out))"
+            ),
+            "(1 #false)"
+        );
+    }
+
+    #[test]
+    fn write_out_taking_a_byte_at_a_time() {
+        let mut engine = Engine::new();
+        run(&mut engine, COLLECTING);
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define out (collecting-port 1))
+                 (write-string \"abc\" out)
+                 seen"
+            ),
+            "\"abc\""
+        );
+        let err = error(
+            &mut engine,
+            "(write-string \"x\" (make-output-port 'bad #f (lambda (b s e n? e?) 0) #f))",
+        );
+        assert!(
+            err.contains("write-out: expected the number of bytes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn procedures_survive_a_collection() {
+        let mut engine = Engine::new();
+        assert_eq!(
+            run(
+                &mut engine,
+                "(define in
+                   (let ([source (box (list (string->bytes \"kept\")))])
+                     (make-input-port 'boxed
+                                      (lambda (buffer)
+                                        (if (null? (unbox source))
+                                            (eof-object)
+                                            (let ([next (car (unbox source))])
+                                              (set-box! source (cdr (unbox source)))
+                                              (bytes-copy! buffer 0 next)
+                                              (bytes-length next))))
+                                      #f
+                                      #f)))
+                 (#%gc-collect)
+                 (read-port-to-string in)"
+            ),
+            "\"kept\""
+        );
+    }
+}

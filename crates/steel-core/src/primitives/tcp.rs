@@ -111,7 +111,9 @@ pub fn tcp_input_port(stream: &SteelVal) -> Result<SteelVal> {
 pub fn tcp_output_port(stream: &SteelVal) -> Result<SteelVal> {
     let reader = TcpStream::as_ref(stream)?.try_clone().unwrap();
     Ok(SteelVal::PortV(SteelPort {
-        port: Gc::new_lock(SteelPortRepr::TcpStream(Peekable::with_deadline(reader))),
+        port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
+            Peekable::with_deadline(reader),
+        )),
     }))
 }
 
@@ -125,9 +127,9 @@ pub fn tcp_output_port(stream: &SteelVal) -> Result<SteelVal> {
 pub fn tcp_buffered_output_port(stream: &SteelVal) -> Result<SteelVal> {
     let reader = TcpStream::as_ref(stream)?.try_clone().unwrap();
     Ok(SteelVal::PortV(SteelPort {
-        port: Gc::new_lock(SteelPortRepr::DynReader(Peekable::with_deadline(
-            BufReader::new(Box::new(reader)),
-        ))),
+        port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(
+            Peekable::with_deadline(BufReader::new(Box::new(reader))),
+        )),
     }))
 }
 

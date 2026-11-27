@@ -96,24 +96,64 @@
          newline
          write-char
          write
-         write-string)
+         write-string
+         #%custom-drain!
+         #%custom-write-out)
 
 (define current-input-port (make-parameter (#%default-input-port)))
 (define current-output-port (make-parameter (#%default-output-port)))
 (define current-error-port (make-parameter (#%default-error-port)))
 
+;; Calls an output port's `write-out` (from `make-output-port`) with `bytes` from `start` until
+;; it has taken them all. It returns how many it took; anything but a number means all of them.
+;; An empty range asks it to flush.
+(define (#%custom-write-out port bytes start end)
+  (define write-out (#%custom-port-procedure port))
+  (let loop ([start start])
+    (let ([taken (write-out bytes start end #f #f)])
+      (cond
+        [(not (int? taken)) void]
+        [(= start end) void]
+        [(and (> taken 0) (<= (+ start taken) end))
+         (when (< (+ start taken) end)
+           (loop (+ start taken)))]
+        [else
+         (error "write-out: expected the number of bytes it took, from 1 to"
+                (- end start)
+                "found:"
+                taken)]))))
+
+;; Hands what's been written to a port made by `make-output-port` to its `write-out`
+(define (#%custom-drain! port)
+  (when (#%custom-port? port)
+    (let ([bytes (#%custom-port-take-written port)])
+      (when (> (bytes-length bytes) 0)
+        (#%custom-write-out port bytes 0 (bytes-length bytes))))))
+
 (define (simple-display x)
-  (#%raw-display x (current-output-port)))
+  (let ([port (current-output-port)])
+    (#%raw-display x port)
+    (#%custom-drain! port)))
 
 (define write-string
   (case-lambda
-    [(arg) (#%raw-write-string arg (current-output-port))]
-    [(arg port) (#%raw-write-string arg port)]))
+    [(arg)
+     (let ([port (current-output-port)])
+       (#%raw-write-string arg port)
+       (#%custom-drain! port))]
+    [(arg port)
+     (#%raw-write-string arg port)
+     (#%custom-drain! port)]))
 
 (define newline
   (case-lambda
-    [() (#%raw-write-char #\newline (current-output-port))]
-    [(port) (#%raw-write-char #\newline port)]))
+    [()
+     (let ([port (current-output-port)])
+       (#%raw-write-char #\newline port)
+       (#%custom-drain! port))]
+    [(port)
+     (#%raw-write-char #\newline port)
+     (#%custom-drain! port)]))
 
 (#%set-parameter-printer! (λ (obj printer) (simple-display "<procedure:parameter-procedure>")))
 
@@ -123,13 +163,23 @@
 
 (define write-char
   (case-lambda
-    [(char) (#%raw-write-char char (current-output-port))]
-    [(char port) (#%raw-write-char char port)]))
+    [(char)
+     (let ([port (current-output-port)])
+       (#%raw-write-char char port)
+       (#%custom-drain! port))]
+    [(char port)
+     (#%raw-write-char char port)
+     (#%custom-drain! port)]))
 
 (define write
   (case-lambda
-    [(arg) (#%raw-write arg (current-output-port))]
-    [(arg port) (#%raw-write arg port)]))
+    [(arg)
+     (let ([port (current-output-port)])
+       (#%raw-write arg port)
+       (#%custom-drain! port))]
+    [(arg port)
+     (#%raw-write arg port)
+     (#%custom-drain! port)]))
 
 ;;;;;;;;;;;;;;;;;;;;; Dynamic Wind ;;;;;;;;;;;;;;;;;;;;;;;
 

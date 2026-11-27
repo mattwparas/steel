@@ -104,6 +104,28 @@ And all imported identifiers will have that prefix. Continuing the example above
 (quux.baz) ;; Prints "baz"
 ```
 
+A builtin module can also be required like any other module, which allows the
+usual require specs:
+
+```scheme
+(require "foo/bar")
+(require (only-in "foo/bar" baz))
+(require (prefix-in quux. "foo/bar"))
+```
+
+`require` looks for a module in this order: the standard library, modules
+registered with `register_steel_module`, builtin modules, then a file beside
+the requiring module, in a search directory (those listed in
+`STEEL_SEARCH_PATHS`, separated like `PATH`, and those added with
+`Engine::add_search_directory`), and last in `$STEEL_HOME/cogs`. A name without an extension also matches the same name with
+`.scm`, so `(require "foo/bar")` finds `foo/bar.scm`.
+
+When no builtin module has the name, `(require-builtin foo/bar)` is the same
+as `(require "foo/bar")`, and `(require-builtin foo/bar as quux.)` the same as
+`(require (prefix-in quux. "foo/bar"))`. So Steel code can stand in for a
+builtin module where the embedder that provides it isn't present: put a
+`foo/bar.scm` in a directory on `STEEL_SEARCH_PATHS`.
+
 
 ## Registering steel modules directly from Rust
 

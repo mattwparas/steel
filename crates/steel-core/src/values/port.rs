@@ -30,7 +30,7 @@ steel_parser::process_state! {
     thread_local! {
         // TODO: This needs to be per engine, not global, and functions should accept the port they use
         // Probably by boxing up the port that gets used
-        pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort { port: Gc::new_lock(SteelPortRepr::StdOutput(io::stdout())) } );
+        pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort { port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())) } );
     }
     #[state(Runtime)]
     thread_local! {
@@ -43,7 +43,165 @@ steel_parser::process_state! {
 pub struct SteelPort {
     // TODO: Convert this to be a GcMut but with exclusive locks instead?
     // pub(crate) port: GcMut<SteelPortRepr>,
-    pub(crate) port: GcLock<SteelPortRepr>,
+    pub(crate) port: Gc<PortCell>,
+}
+
+#[cfg(feature = "sync")]
+type PortLock = parking_lot::Mutex<SteelPortRepr>;
+#[cfg(not(feature = "sync"))]
+type PortLock = core::cell::RefCell<SteelPortRepr>;
+
+/// A port's allocation: the port behind its lock, and for a port made by `make-input-port` or
+/// `make-output-port` what Steel keeps beside it. That's outside the lock so the collector can
+/// read the procedures without taking it (a thread can hold the lock while it blocks on stdin).
+#[derive(Debug)]
+pub struct PortCell {
+    lock: PortLock,
+    pub(crate) custom: Option<Arc<CustomPort>>,
+}
+
+impl PortCell {
+    pub fn new(port: SteelPortRepr) -> Gc<PortCell> {
+        Gc::new(PortCell {
+            lock: PortLock::new(port),
+            custom: None,
+        })
+    }
+
+    pub(crate) fn custom(port: SteelPortRepr, custom: CustomPort) -> Gc<PortCell> {
+        Gc::new(PortCell {
+            lock: PortLock::new(port),
+            custom: Some(Arc::new(custom)),
+        })
+    }
+}
+
+// The port's lock, as `GcLock`'s methods reach it
+#[cfg(feature = "sync")]
+impl ShareableMut<SteelPortRepr> for Gc<PortCell> {
+    type ShareableRead<'a> = parking_lot::MutexGuard<'a, SteelPortRepr>;
+    type ShareableWrite<'a> = parking_lot::MutexGuard<'a, SteelPortRepr>;
+    type TryReadResult<'a> = Option<parking_lot::MutexGuard<'a, SteelPortRepr>>;
+    type TryWriteResult<'a> = Option<parking_lot::MutexGuard<'a, SteelPortRepr>>;
+
+    fn read<'a>(&'a self) -> Self::ShareableRead<'a> {
+        self.lock.lock()
+    }
+
+    fn write<'a>(&'a self) -> Self::ShareableWrite<'a> {
+        self.lock.lock()
+    }
+
+    fn try_read<'a>(&'a self) -> Self::TryReadResult<'a> {
+        self.lock.try_lock()
+    }
+
+    fn try_write<'a>(&'a self) -> Self::TryWriteResult<'a> {
+        self.lock.try_lock()
+    }
+}
+
+#[cfg(not(feature = "sync"))]
+impl ShareableMut<SteelPortRepr> for Gc<PortCell> {
+    type ShareableRead<'a> = core::cell::Ref<'a, SteelPortRepr>;
+    type ShareableWrite<'a> = core::cell::RefMut<'a, SteelPortRepr>;
+    type TryReadResult<'a> =
+        core::result::Result<core::cell::Ref<'a, SteelPortRepr>, core::cell::BorrowError>;
+    type TryWriteResult<'a> =
+        core::result::Result<core::cell::RefMut<'a, SteelPortRepr>, core::cell::BorrowMutError>;
+
+    fn read<'a>(&'a self) -> Self::ShareableRead<'a> {
+        self.lock.borrow()
+    }
+
+    fn write<'a>(&'a self) -> Self::ShareableWrite<'a> {
+        self.lock.borrow_mut()
+    }
+
+    fn try_read<'a>(&'a self) -> Self::TryReadResult<'a> {
+        self.lock.try_borrow()
+    }
+
+    fn try_write<'a>(&'a self) -> Self::TryWriteResult<'a> {
+        self.lock.try_borrow_mut()
+    }
+}
+
+impl core::ops::Deref for PortCell {
+    type Target = PortLock;
+
+    fn deref(&self) -> &PortLock {
+        &self.lock
+    }
+}
+
+/// What Steel's `make-input-port` and `make-output-port` keep beside the port. Reads and writes
+/// go through an ordinary `DynReader` or `DynWriter` over `fed` or `written`; the Steel side
+/// calls the procedures to fill one or drain the other.
+#[derive(Debug)]
+pub struct CustomPort {
+    pub(crate) name: SteelVal,
+    // `read-in` or `write-out`
+    pub(crate) procedure: SteelVal,
+    pub(crate) close: SteelVal,
+    pub(crate) fed: Option<Arc<Mutex<Fed>>>,
+    pub(crate) written: Option<Arc<Mutex<Vec<u8>>>>,
+    // `close` has been called
+    pub(crate) closed: core::sync::atomic::AtomicBool,
+}
+
+impl CustomPort {
+    pub(crate) fn values(&self) -> [SteelVal; 3] {
+        [
+            self.name.clone(),
+            self.procedure.clone(),
+            self.close.clone(),
+        ]
+    }
+}
+
+/// The bytes Steel's `read-in` has produced and nothing has read yet.
+#[derive(Debug, Default)]
+pub struct Fed {
+    pub(crate) bytes: std::collections::VecDeque<u8>,
+    // `read-in` returned eof: the next read gets it once
+    pub(crate) eof: bool,
+}
+
+/// The source of a custom input port: what's been fed, else "would block", so the Steel side
+/// knows to call `read-in`.
+pub(crate) struct FedReader(pub(crate) Arc<Mutex<Fed>>);
+
+impl Read for FedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut fed = self.0.lock().unwrap();
+        if !fed.bytes.is_empty() {
+            let amt = usize::min(buf.len(), fed.bytes.len());
+            for (slot, byte) in buf.iter_mut().zip(fed.bytes.drain(..amt)) {
+                *slot = byte;
+            }
+            return Ok(amt);
+        }
+        if fed.eof {
+            fed.eof = false;
+            return Ok(0);
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+/// The sink of a custom output port: a buffer the Steel side hands to `write-out`.
+pub(crate) struct WrittenBuffer(pub(crate) Arc<Mutex<Vec<u8>>>);
+
+impl Write for WrittenBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl PartialEq for SteelPort {
@@ -62,7 +220,11 @@ impl Hash for SteelPort {
 
 impl core::fmt::Display for SteelPort {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.port.read())
+        match &self.port.custom {
+            Some(custom) if custom.fed.is_some() => write!(f, "#<input-port:{}>", custom.name),
+            Some(custom) => write!(f, "#<output-port:{}>", custom.name),
+            None => write!(f, "{}", self.port.read()),
+        }
     }
 }
 
@@ -690,16 +852,18 @@ impl SteelPort {
     pub fn from_sendable_port(value: SendablePort) -> Self {
         match value {
             SendablePort::StdInput => SteelPort {
-                port: Gc::new_lock(SteelPortRepr::StdInput(Peekable::new(io::stdin()))),
+                port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
+                    io::stdin(),
+                ))),
             },
             SendablePort::StdOutput => SteelPort {
-                port: Gc::new_lock(SteelPortRepr::StdOutput(io::stdout())),
+                port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())),
             },
             SendablePort::StdError => SteelPort {
-                port: Gc::new_lock(SteelPortRepr::StdError(io::stderr())),
+                port: crate::values::port::PortCell::new(SteelPortRepr::StdError(io::stderr())),
             },
             SendablePort::Closed => SteelPort {
-                port: Gc::new_lock(SteelPortRepr::Closed),
+                port: crate::values::port::PortCell::new(SteelPortRepr::Closed),
             },
         }
     }
@@ -1310,7 +1474,7 @@ impl SteelPort {
         let file = OpenOptions::new().read(true).open(path)?;
 
         Ok(SteelPort {
-            port: Gc::new_lock(SteelPortRepr::FileInput(
+            port: crate::values::port::PortCell::new(SteelPortRepr::FileInput(
                 path.to_string(),
                 Peekable::new(BufReader::new(file)),
             )),
@@ -1325,7 +1489,7 @@ impl SteelPort {
             .open(path)?;
 
         Ok(SteelPort {
-            port: Gc::new_lock(SteelPortRepr::FileOutput(
+            port: crate::values::port::PortCell::new(SteelPortRepr::FileOutput(
                 path.to_string(),
                 BufWriter::new(file),
             )),
@@ -1339,7 +1503,7 @@ impl SteelPort {
         let file = open_options.open(path)?;
 
         Ok(SteelPort {
-            port: Gc::new_lock(SteelPortRepr::FileOutput(
+            port: crate::values::port::PortCell::new(SteelPortRepr::FileOutput(
                 path.to_string(),
                 BufWriter::new(file),
             )),
@@ -1353,7 +1517,7 @@ impl SteelPort {
         let file = open_options.open(path)?;
 
         Ok(SteelPort {
-            port: Gc::new_lock(SteelPortRepr::FileInputOutput(
+            port: crate::values::port::PortCell::new(SteelPortRepr::FileInputOutput(
                 path.to_string(),
                 Peekable::new(BufReader::new(file)),
             )),
@@ -1362,21 +1526,23 @@ impl SteelPort {
 
     pub fn new_input_port_string(string: String) -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::StringInput(Peekable::new(Cursor::new(
-                string.into_bytes(),
-            )))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::StringInput(Peekable::new(
+                Cursor::new(string.into_bytes()),
+            ))),
         }
     }
 
     pub fn new_input_port_bytevector(vec: Vec<u8>) -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::StringInput(Peekable::new(Cursor::new(vec)))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::StringInput(Peekable::new(
+                Cursor::new(vec),
+            ))),
         }
     }
 
     pub fn new_output_port_string() -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::StringOutput(Vec::new())),
+            port: crate::values::port::PortCell::new(SteelPortRepr::StringOutput(Vec::new())),
         }
     }
 
@@ -1492,7 +1658,9 @@ impl SteelPort {
 
     pub fn default_input_port() -> Self {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::StdInput(Peekable::new(io::stdin()))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
+                io::stdin(),
+            ))),
         }
     }
 
@@ -1500,13 +1668,13 @@ impl SteelPort {
         if cfg!(test) {
             // Write out to thread safe port
             SteelPort {
-                port: Gc::new_lock(SteelPortRepr::DynWriter(Arc::new(Mutex::new(
-                    BufWriter::new(Vec::new()),
-                )))),
+                port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
+                    Mutex::new(BufWriter::new(Vec::new())),
+                ))),
             }
         } else {
             SteelPort {
-                port: Gc::new_lock(SteelPortRepr::StdOutput(io::stdout())),
+                port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())),
             }
         }
     }
@@ -1515,13 +1683,13 @@ impl SteelPort {
         if cfg!(test) {
             // Write out to thread safe port
             SteelPort {
-                port: Gc::new_lock(SteelPortRepr::DynWriter(Arc::new(Mutex::new(
-                    BufWriter::new(Vec::new()),
-                )))),
+                port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
+                    Mutex::new(BufWriter::new(Vec::new())),
+                ))),
             }
         } else {
             SteelPort {
-                port: Gc::new_lock(SteelPortRepr::StdError(io::stderr())),
+                port: crate::values::port::PortCell::new(SteelPortRepr::StdError(io::stderr())),
             }
         }
     }

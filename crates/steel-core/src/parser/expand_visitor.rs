@@ -2328,7 +2328,6 @@ fn report_syntax_error(l: &List, mut text: String, forms: &[ExprKind]) -> Result
     stop!(BadSyntax => text; span)
 }
 
-
 // Where a form is written, if it's known. A list a template builds keeps the template's span,
 // so a list's own span only counts when the atoms in it are inside it, as they are in one the
 // use wrote. An empty one can't say, so it doesn't count.
@@ -2359,9 +2358,7 @@ fn written_span(form: &ExprKind) -> Option<steel_parser::span::Span> {
 fn written_form(form: &ExprKind) -> String {
     match form {
         ExprKind::Atom(a) => match &a.syn.ty {
-            Datum::Identifier(name) => {
-                crate::compiler::passes::begin::written_name(name.resolve())
-            }
+            Datum::Identifier(name) => crate::compiler::passes::begin::written_name(name.resolve()),
             Datum::StringLiteral(text) => format!("{:?}", text.resolve()),
             _ => a.to_string(),
         },
@@ -5269,6 +5266,35 @@ enum KernelUse {
     },
 }
 
+// What `(require-builtin name)` becomes when there's no Rust module by that name:
+// `(require "name")`, or `(require (prefix-in prefix "name"))`, so a Steel module or file
+// can stand in for it
+fn require_instead(
+    name: &InternedString,
+    prefix: Option<InternedString>,
+    span: steel_parser::span::Span,
+) -> ExprKind {
+    let spec = ExprKind::Atom(Atom::new(SyntaxObject::new(
+        Datum::StringLiteral(name.resolve().to_string().into()),
+        span,
+    )));
+    let spec = match prefix {
+        Some(prefix) => ExprKind::List(List::new(thin_vec![
+            ExprKind::atom("prefix-in"),
+            ExprKind::atom(prefix),
+            spec
+        ])),
+        None => spec,
+    };
+    ExprKind::List(List::new(thin_vec![
+        ExprKind::Atom(Atom::new(SyntaxObject::new(
+            Datum::Identifier("require".into()),
+            span
+        ))),
+        spec
+    ]))
+}
+
 pub struct KernelExpander<'a> {
     pub(crate) map: Option<&'a mut Kernel>,
     pub(crate) changed: bool,
@@ -5697,7 +5723,7 @@ impl<'a> KernelExpander<'a> {
                     if let Some(module) = self.builtin_modules.get(s.resolve()) {
                         return Ok(Some(KernelUse::Done(module.to_syntax(None))));
                     } else {
-                        stop!(BadSyntax => format!("require-builtin: module not found: {}", s); *span);
+                        return Ok(Some(KernelUse::Done(require_instead(s, None, *span))));
                     }
                 }
 
@@ -5712,7 +5738,7 @@ impl<'a> KernelExpander<'a> {
                     if let Some(module) = self.builtin_modules.get(s.resolve()) {
                         return Ok(Some(KernelUse::Done(module.to_syntax(None))));
                     } else {
-                        stop!(BadSyntax => format!("require-builtin: module not found: {}", s); *span);
+                        return Ok(Some(KernelUse::Done(require_instead(s, None, *span))));
                     }
                 }
 
@@ -5741,7 +5767,11 @@ impl<'a> KernelExpander<'a> {
                             module.to_syntax(Some(prefix.resolve())),
                         )));
                     } else {
-                        stop!(BadSyntax => format!("require-builtin: module not found: {}", s); *span);
+                        return Ok(Some(KernelUse::Done(require_instead(
+                            s,
+                            Some(*prefix),
+                            *span,
+                        ))));
                     }
                 }
 
@@ -5770,7 +5800,11 @@ impl<'a> KernelExpander<'a> {
                             module.to_syntax(Some(prefix.resolve())),
                         )));
                     } else {
-                        stop!(BadSyntax => format!("require-builtin: module not found: {}", s); *span);
+                        return Ok(Some(KernelUse::Done(require_instead(
+                            s,
+                            Some(*prefix),
+                            *span,
+                        ))));
                     }
                 }
 

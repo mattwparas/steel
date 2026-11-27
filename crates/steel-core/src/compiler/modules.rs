@@ -682,6 +682,29 @@ impl ModuleManager {
         &self.compiled_modules.compiled_modules
     }
 
+    /// Where `(require "spec")` in `requirer` (a module's path, or a directory) finds the
+    /// module, without loading it: the key in `modules()`.
+    pub(crate) fn resolve_require(
+        &self,
+        requirer: &Path,
+        builtin_modules: &ModuleContainer,
+        search_dirs: &[PathBuf],
+        spec: &str,
+    ) -> Result<PathBuf> {
+        let home = cogs_home();
+        let (path, _) = resolve_require_spec(
+            requirer,
+            &self.custom_builtins,
+            &self.module_resolvers,
+            builtin_modules,
+            search_dirs,
+            &home,
+            spec,
+            Span::default(),
+        )?;
+        Ok(path.get_path().into_owned())
+    }
+
     pub fn modules_mut(&mut self) -> &mut crate::HashMap<PathBuf, CompiledModule> {
         &mut self.compiled_modules.compiled_modules
     }
@@ -3420,100 +3443,112 @@ impl DependencyGraph {
 }
 */
 
-// Where a require of the string `s` in the module `name` finds the module: a
-// builtin or registered module, else a file beside it, in STEEL_HOME, or in a
-// search directory
+// A Steel module providing what a Rust module has, for `(require "name")`. Names the reader
+// wouldn't read back as one identifier are left out, `require-builtin` still reaches them
+fn rust_module_source(module: &crate::steel_vm::builtin::BuiltInModule) -> String {
+    let mut names = module.names();
+    names.retain(|name| {
+        !name.is_empty()
+            && !name.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';' | '|'
+                    )
+            })
+    });
+    names.sort();
+    let mut source = format!("(require-builtin {:?})\n(provide", module.name().as_ref());
+    for name in names {
+        source.push(' ');
+        source.push_str(&name);
+    }
+    source.push_str(")\n");
+    source
+}
+
+// `spec` in `dir`: as written, or with `.scm` when it has no extension. Returns the path and the
+// spec as found
+fn find_in_dir(dir: &Path, spec: &str) -> Option<(PathBuf, String)> {
+    let path = dir.join(spec);
+    if path.exists() {
+        return Some((path, spec.to_string()));
+    }
+    if Path::new(spec).extension().is_none() {
+        let spec = format!("{spec}.scm");
+        let path = dir.join(&spec);
+        if path.is_file() {
+            return Some((path, spec));
+        }
+    }
+    None
+}
+
+// Where a require of the string `s` in the module `name` finds the module: the
+// stdlib, a module the host registered, a resolver's or a Rust builtin module, else
+// a file beside it, in a search directory (`STEEL_SEARCH_PATHS` and
+// `add_search_directory`) or the cogs. Also returns
+// how a file was found, and the spec as found (with `.scm` when that was added)
 #[allow(clippy::too_many_arguments)]
 fn resolve_require_spec<'b>(
     name: &Path,
     custom_builtins: &HashMap<String, String>,
     module_resolvers: &[Arc<dyn SourceModuleResolver>],
+    builtin_modules: &ModuleContainer,
     search_dirs: &'b [PathBuf],
     home: &'b Option<PathBuf>,
     s: &str,
     span: Span,
-) -> Result<(PathOrBuiltIn, Option<Found<'b>>)> {
-    struct Spec<'s>(&'s str);
-    impl Spec<'_> {
-        fn resolve(&self) -> &str {
-            self.0
-        }
-    }
-    let s = Spec(s);
-    // Try this?
-    if let Some(lib) = BUILT_INS.iter().cloned().find(|x| x.0 == s.resolve()) {
+) -> Result<(PathOrBuiltIn, Option<(Found<'b>, String)>)> {
+    if let Some(lib) = BUILT_INS.iter().cloned().find(|x| x.0 == s) {
         return Ok((PathOrBuiltIn::BuiltIn(lib.0.into()), None));
     }
 
-    if custom_builtins.contains_key(s.resolve()) {
-        return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
+    if custom_builtins.contains_key(s) || module_resolvers.iter().any(|x| x.exists(s)) {
+        return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
     }
 
-    if module_resolvers.iter().any(|x| x.exists(s.resolve())) {
-        return Ok((PathOrBuiltIn::BuiltIn(s.resolve().to_string().into()), None));
+    // A Rust module, which `load_requires` wraps in a Steel one
+    if builtin_modules.get(s).is_some() {
+        return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
     }
 
     if cfg!(target_family = "wasm") {
         stop!(Generic => "requiring modules is not supported for wasm");
     }
 
-    let mut current = name.to_path_buf();
-    if current.is_file() {
-        current.pop();
-    }
-    current.push(PathBuf::from(s.resolve()));
-
-    let mut found = Found::Beside;
-
-    // // If the path exists on its own, we can continue
-    // // But theres the case where we're searching for a module on the STEEL_HOME
-    if !current.exists() {
-        if let Some(home_dir) = home.as_ref() {
-            let mut home = home_dir.clone();
-            home.push(PathBuf::from(s.resolve()));
-            current = home;
-            found = Found::Home(home_dir);
-
-            log::info!("Searching STEEL_HOME for {:?}", current);
-
-            if !current.exists() {
-                for search_dir in search_dirs {
-                    let mut dir = search_dir.clone();
-                    dir.push(s.resolve());
-
-                    if dir.exists() {
-                        current = dir;
-                        found = Found::Search(search_dir);
-                        break;
-                    }
-                }
-            }
-        } else {
-            // TODO: Check if this module exists in STEEL_HOME first. If it does, we'll take that as our candidate
-            // and then continue on to the final module resolution part.
-            //
-            // If it doesn't exist, we should iterate through the search directories and attempt to find
-            // a matching path there.
-            for dir in search_dirs {
-                let mut dir = dir.clone();
-                dir.push(s.resolve());
-
-                if dir.exists() {
-                    current = dir;
-                    break;
-                }
-            }
-
-            stop!(Generic => format!("Module not found: {:?} with STEEL_HOME: {:?}", current, home); span)
-        }
+    let mut beside = name.to_path_buf();
+    if beside.is_file() {
+        beside.pop();
     }
 
-    // Get the absolute path and store that
-    // self.requires.push(current)
+    let found = find_in_dir(&beside, s)
+        .map(|(path, spec)| (path, Found::Beside, spec))
+        .or_else(|| {
+            search_dirs.iter().find_map(|dir| {
+                find_in_dir(dir, s).map(|(path, spec)| (path, Found::Search(dir), spec))
+            })
+        })
+        .or_else(|| {
+            let home = home.as_ref()?;
+            log::info!("Searching STEEL_HOME for {:?}", s);
+            find_in_dir(home, s).map(|(path, spec)| (path, Found::Home(home), spec))
+        });
 
-    let current = try_canonicalize(current);
+    let Some((current, found, spec)) = found else {
+        let cogs = home
+            .as_ref()
+            .map_or(String::new(), |x| format!(", or in {}", x.display()));
+        stop!(Generic => format!(
+            "Module not found: {s:?}: no builtin module by that name, and no file beside {}, in the search directories{cogs}",
+            beside.display()
+        ); span)
+    };
 
-    Ok((PathOrBuiltIn::Path(current), Some(found)))
+    Ok((
+        PathOrBuiltIn::Path(try_canonicalize(current)),
+        Some((found, spec)),
+    ))
 }
 
 #[derive(Clone)]
@@ -5437,6 +5472,11 @@ impl<'a> ModuleBuilder<'a> {
                         })
                         .map(Cow::Owned)
                 })
+                .or_else(|| {
+                    self.builtin_modules
+                        .get(module.to_str().unwrap())
+                        .map(|x| Cow::Owned(rust_module_source(&x)))
+                })
                 .ok_or_else(
                     crate::throw!(Generic => "Unable to find builtin module: {:?}", module),
                 )?;
@@ -5683,6 +5723,7 @@ impl<'a> ModuleBuilder<'a> {
                 path,
                 builder.custom_builtins,
                 builder.module_resolvers,
+                &builder.builtin_modules,
                 builder.search_dirs,
                 &home,
                 spec,
@@ -7385,14 +7426,15 @@ impl<'a> ModuleBuilder<'a> {
                     &self.name,
                     self.custom_builtins,
                     self.module_resolvers,
+                    &self.builtin_modules,
                     self.search_dirs,
                     home,
                     s.resolve(),
                     *span,
                 )?;
-                if let (PathOrBuiltIn::Path(current), Some(found)) = (&path, found) {
+                if let (PathOrBuiltIn::Path(current), Some((found, spec))) = (&path, found) {
                     self.origins
-                        .record(&self.name, self.main, found, s.resolve(), current);
+                        .record(&self.name, self.main, found, &spec, current);
                 }
                 require_object.spec = Some(s.resolve().to_string());
                 require_object.path = Some(path);
@@ -7762,5 +7804,120 @@ impl ModuleManager {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod resolve_require_spec_tests {
+    use super::*;
+
+    fn src(dir: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(dir)
+    }
+
+    fn resolve(
+        requirer: &Path,
+        builtins: &ModuleContainer,
+        search: &[PathBuf],
+        home: &Option<PathBuf>,
+        spec: &str,
+    ) -> Result<(PathBuf, String)> {
+        let (path, found) = resolve_require_spec(
+            requirer,
+            &HashMap::new(),
+            &[],
+            builtins,
+            search,
+            home,
+            spec,
+            Span::default(),
+        )?;
+        Ok((
+            path.get_path().into_owned(),
+            found.map_or(String::new(), |(found, spec)| {
+                let how = match found {
+                    Found::Beside => "beside".to_string(),
+                    Found::Search(dir) => format!("search {}", dir.display()),
+                    Found::Home(dir) => format!("home {}", dir.display()),
+                };
+                format!("{how}: {spec}")
+            }),
+        ))
+    }
+
+    #[test]
+    fn search_directories_come_before_the_cogs() {
+        // values/ and steel_vm/ both have a mod.rs, scheme/ doesn't
+        let builtins = ModuleContainer::with_expected_capacity();
+        let (path, how) = resolve(
+            &src("scheme/kernel.scm"),
+            &builtins,
+            &[src("steel_vm")],
+            &Some(src("values")),
+            "mod.rs",
+        )
+        .unwrap();
+        assert_eq!(path, try_canonicalize(src("steel_vm/mod.rs")));
+        assert_eq!(how, format!("search {}: mod.rs", src("steel_vm").display()));
+    }
+
+    #[test]
+    fn search_directories_without_a_home() {
+        let builtins = ModuleContainer::with_expected_capacity();
+        let (path, _) = resolve(
+            &src("scheme/kernel.scm"),
+            &builtins,
+            &[src("steel_vm")],
+            &None,
+            "mod.rs",
+        )
+        .unwrap();
+        assert_eq!(path, try_canonicalize(src("steel_vm/mod.rs")));
+    }
+
+    #[test]
+    fn beside_comes_first() {
+        let builtins = ModuleContainer::with_expected_capacity();
+        let (path, how) = resolve(
+            &src("values/structs.rs"),
+            &builtins,
+            &[src("steel_vm")],
+            &None,
+            "mod.rs",
+        )
+        .unwrap();
+        assert_eq!(path, try_canonicalize(src("values/mod.rs")));
+        assert_eq!(how, "beside: mod.rs");
+    }
+
+    #[test]
+    fn scm_is_optional() {
+        let builtins = ModuleContainer::with_expected_capacity();
+        let (path, how) =
+            resolve(&src("scheme/kernel.scm"), &builtins, &[], &None, "print").unwrap();
+        assert_eq!(path, try_canonicalize(src("scheme/print.scm")));
+        assert_eq!(how, "beside: print.scm");
+        // Only added when the spec has no extension
+        assert!(resolve(
+            &src("scheme/kernel.scm"),
+            &builtins,
+            &[],
+            &None,
+            "print.rkt"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rust_modules_come_before_files() {
+        let mut builtins = ModuleContainer::with_expected_capacity();
+        builtins.insert(
+            "print".into(),
+            crate::steel_vm::builtin::BuiltInModule::new("print"),
+        );
+        let (path, how) =
+            resolve(&src("scheme/kernel.scm"), &builtins, &[], &None, "print").unwrap();
+        assert_eq!(path, PathBuf::from("print"));
+        assert_eq!(how, "");
     }
 }

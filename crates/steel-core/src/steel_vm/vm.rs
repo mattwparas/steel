@@ -6956,6 +6956,66 @@ fn eval_file(ctx: &mut crate::steel_vm::vm::VmCore, args: &[SteelVal]) -> Option
     }
 }
 
+/// Returns a mark for the globals defined so far, for `globals-since`.
+///
+/// (global-mark) -> int?
+///
+/// # Examples
+///
+/// ```scheme
+/// > (define mark (global-mark))
+/// > (eval-string "(define (greet) 'hi)")
+/// > (globals-since mark) ;; => '(greet)
+/// ```
+#[steel_derive::context(name = "global-mark", arity = Exact(0), args())]
+fn global_mark(ctx: &mut VmCore, _args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    let len = ctx.thread.compiler.read().symbol_map.values().len();
+    Some(len.into_steelval())
+}
+
+/// Returns the names of the globals defined after `mark` (from `global-mark`), in the order
+/// they were defined. Internal names (mangled module names, names starting with `#` or `%`)
+/// are left out, and a name defined twice is listed once. `(globals-since 0)` lists them all.
+///
+/// Whatever defined them counts: `define`, a macro that defines, a `require`, `eval` or
+/// `eval-string`. Redefining a name that existed before `mark` doesn't list it. A program's own
+/// definitions exist once it's compiled, before it runs, so take the mark before compiling
+/// what it's for: around an `eval-string`, or in an earlier input.
+///
+/// (globals-since mark) -> (listof symbol?)
+///
+/// * mark : int?
+///
+/// # Examples
+///
+/// ```scheme
+/// > (define mark (global-mark))
+/// > (eval-string "(define (greet) 'hi) (define answer 42)")
+/// > (globals-since mark) ;; => '(greet answer)
+/// ```
+#[steel_derive::context(name = "globals-since", arity = Exact(1), args(Int), returns = List)]
+fn globals_since(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    let mark = match &args[0] {
+        SteelVal::IntV(n) if *n >= 0 => *n as usize,
+        other => {
+            return Some(Err(crate::rerrs::SteelErr::new(
+                crate::rerrs::ErrorKind::TypeMismatch,
+                format!("globals-since expects a mark from global-mark, found: {other}"),
+            )))
+        }
+    };
+    let names = crate::steel_vm::engine::readable_globals(
+        ctx.thread.compiler.read().symbol_map.values(),
+        mark,
+    );
+    Some(Ok(SteelVal::ListV(
+        names
+            .into_iter()
+            .map(|x| SteelVal::SymbolV(x.resolve().into()))
+            .collect(),
+    )))
+}
+
 #[steel_derive::context(name = "eval-string", arity = Exact(1), args(String))]
 fn eval_string(
     ctx: &mut crate::steel_vm::vm::VmCore,

@@ -129,15 +129,36 @@ pub type BoxedFutureResult = Pin<Box<dyn Future<Output = Result<SteelVal>> + Sen
 // pub type BoxedFutureResult = Pin<Box<dyn Future<Output = Result<SteelVal>> + Send + 'static>>;
 
 #[derive(Clone)]
-pub struct FutureResult(Shared<BoxedFutureResult>);
+pub struct FutureResult(
+    Shared<BoxedFutureResult>,
+    // A completer's state, whose value the collector sees before anything has polled it
+    Option<crate::primitives::futures::Held>,
+);
 
 impl FutureResult {
     pub fn new(fut: BoxedFutureResult) -> Self {
-        FutureResult(fut.shared())
+        FutureResult(fut.shared(), None)
+    }
+
+    pub(crate) fn held(fut: BoxedFutureResult, held: crate::primitives::futures::Held) -> Self {
+        FutureResult(fut.shared(), Some(held))
     }
 
     pub fn into_shared(self) -> Shared<BoxedFutureResult> {
         self.0
+    }
+
+    /// The value it finished with, or its completer holds, for the collector
+    pub(crate) fn values_for_collector(&self) -> impl Iterator<Item = SteelVal> {
+        let finished = match self.0.peek() {
+            Some(Ok(value)) => Some(value.clone()),
+            _ => None,
+        };
+        let held = self
+            .1
+            .as_ref()
+            .and_then(crate::primitives::futures::held_value);
+        finished.into_iter().chain(held)
     }
 }
 
@@ -1799,7 +1820,9 @@ impl SteelVal {
     // TODO: Re-evaluate this - should this be buffered?
     pub fn new_dyn_writer_port(port: impl Write + Send + Sync + 'static) -> SteelVal {
         SteelVal::PortV(SteelPort {
-            port: Gc::new_lock(SteelPortRepr::DynWriter(Arc::new(Mutex::new(port)))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
+                Mutex::new(port),
+            ))),
         })
     }
 

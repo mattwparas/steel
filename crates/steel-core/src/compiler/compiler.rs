@@ -1248,6 +1248,20 @@ impl Compiler {
         self.module_manager.modules()
     }
 
+    /// Where `(require "spec")` in `requirer` finds the module, without loading it.
+    pub(crate) fn resolve_require(
+        &self,
+        requirer: &std::path::Path,
+        spec: &str,
+    ) -> Result<PathBuf> {
+        self.module_manager.resolve_require(
+            requirer,
+            &self.builtin_modules,
+            &self.search_dirs,
+            spec,
+        )
+    }
+
     // A macro the program defines, itself or with its macros, hides a required module's
     // procedural one of its name
     fn hide_required_kernel_macros(&mut self, expr: &ExprKind, generated: &[InternedString]) {

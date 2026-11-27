@@ -1,4 +1,6 @@
 use std::fs::OpenOptions;
+use std::io::{BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
 
 use crate::gc::shared::ShareableMut;
 use crate::gc::Gc;
@@ -90,7 +92,14 @@ pub fn port_module() -> BuiltInModule {
         .register_native_fn_definition(READ_BYTES_DEFINITION)
         .register_native_fn_definition(READ_BYTES_INTO_DEFINITION)
         .register_native_fn_definition(WOULD_BLOCK_OBJECTP_DEFINITION)
-        .register_native_fn_definition(WOULD_BLOCK_OBJECT_DEFINITION);
+        .register_native_fn_definition(WOULD_BLOCK_OBJECT_DEFINITION)
+        .register_native_fn_definition(MAKE_CUSTOM_INPUT_PORT_DEFINITION)
+        .register_native_fn_definition(MAKE_CUSTOM_OUTPUT_PORT_DEFINITION)
+        .register_native_fn_definition(IS_CUSTOM_PORT_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_PROCEDURE_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_CLOSE_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_FEED_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_TAKE_WRITTEN_DEFINITION);
     module
 }
 
@@ -150,6 +159,13 @@ pub fn port_module_without_filesystem() -> BuiltInModule {
         .register_native_fn_definition(READ_BYTES_INTO_DEFINITION)
         .register_native_fn_definition(WOULD_BLOCK_OBJECTP_DEFINITION)
         .register_native_fn_definition(WOULD_BLOCK_OBJECT_DEFINITION)
+        .register_native_fn_definition(MAKE_CUSTOM_INPUT_PORT_DEFINITION)
+        .register_native_fn_definition(MAKE_CUSTOM_OUTPUT_PORT_DEFINITION)
+        .register_native_fn_definition(IS_CUSTOM_PORT_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_PROCEDURE_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_CLOSE_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_FEED_DEFINITION)
+        .register_native_fn_definition(CUSTOM_PORT_TAKE_WRITTEN_DEFINITION)
         .register_native_fn_definition(IS_STRING_INPUT_DEFINITION)
         .register_native_fn_definition(IS_FILE_INPUT_DEFINITION);
     module
@@ -169,14 +185,16 @@ pub fn port_module_without_filesystem() -> BuiltInModule {
 #[function(name = "stdin", args(), raises = Never)]
 pub fn open_stdin() -> SteelVal {
     SteelVal::PortV(SteelPort {
-        port: Gc::new_lock(SteelPortRepr::StdInput(Peekable::new(std::io::stdin()))),
+        port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
+            std::io::stdin(),
+        ))),
     })
 }
 
 #[function(name = "stdout", args(), raises = Never)]
 pub fn open_stdout() -> SteelVal {
     SteelVal::PortV(SteelPort {
-        port: Gc::new_lock(SteelPortRepr::StdOutput(std::io::stdout())),
+        port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(std::io::stdout())),
     })
 }
 
@@ -673,7 +691,7 @@ pub fn get_output_bytevector(port: &SteelPort) -> Result<SteelVal> {
     Ok(SteelVal::ByteVector(SteelByteVector::new(bytes)))
 }
 
-#[function(name = "flush-output-port", returns = Void)]
+#[function(name = "#%flush-output-port", returns = Void)]
 pub fn flush_output_port(port: &SteelPort) -> Result<SteelVal> {
     port.flush().map(|_| SteelVal::Void)
 }
@@ -804,7 +822,7 @@ pub fn default_error_port() -> SteelVal {
 /// Close a port. If the port is a file, the file will be closed.
 ///
 /// (close-port port?) -> void
-#[function(name = "close-port", returns = Void)]
+#[function(name = "#%close-port", returns = Void)]
 pub fn close_port(port: &SteelPort) -> SteelVal {
     port.close_port();
     SteelVal::Void
@@ -813,7 +831,7 @@ pub fn close_port(port: &SteelPort) -> SteelVal {
 /// Close an output port. If the port is a file, the file will be closed.
 ///
 /// (close-output-port output-port?) -> void
-#[function(name = "close-output-port", returns = Void)]
+#[function(name = "#%close-output-port", returns = Void)]
 pub fn close_output_port(port: &SteelPort) -> Result<SteelVal> {
     port.close_output_port().map(|_| SteelVal::Void)
 }
@@ -821,7 +839,7 @@ pub fn close_output_port(port: &SteelPort) -> Result<SteelVal> {
 /// Close an input port. If the port is a file, the file will be closed.
 ///
 /// (close-input-port input-port?) -> void
-#[function(name = "close-input-port", returns = Void)]
+#[function(name = "#%close-input-port", returns = Void)]
 pub fn close_input_port(port: &SteelPort) -> Result<SteelVal> {
     port.close_input_port().map(|_| SteelVal::Void)
 }
@@ -1116,9 +1134,9 @@ mod would_block_tests {
 
     fn port_over(reader: Box<dyn Read + Send + Sync>) -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::DynReader(Peekable::with_deadline(
-                BufReader::new(reader),
-            ))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(
+                Peekable::with_deadline(BufReader::new(reader)),
+            )),
         }
     }
 
@@ -1141,7 +1159,9 @@ mod would_block_tests {
 
     fn tcp_port(server: TcpStream) -> SteelPort {
         SteelPort {
-            port: Gc::new_lock(SteelPortRepr::TcpStream(Peekable::with_deadline(server))),
+            port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
+                Peekable::with_deadline(server),
+            )),
         }
     }
 
@@ -1258,4 +1278,143 @@ mod would_block_tests {
             SteelVal::ByteVector(SteelByteVector::new(b"ab".to_vec()))
         );
     }
+}
+
+// --- Ports made from Steel procedures (`make-input-port`, `make-output-port` in ports.scm) ---
+
+fn custom_of<'a>(port: &'a SteelPort, who: &str) -> Result<&'a crate::values::port::CustomPort> {
+    match &port.port.custom {
+        Some(custom) => Ok(custom),
+        None => {
+            stop!(TypeMismatch => "{}: expected a port made by make-input-port or make-output-port, found: {}", who, port)
+        }
+    }
+}
+
+/// An input port reading what `#%custom-port-feed!` gives it; reads with nothing fed return
+/// the would-block object, for the Steel side to call `read-in`.
+#[function(name = "#%make-custom-input-port")]
+pub fn make_custom_input_port(name: SteelVal, read_in: SteelVal, close: SteelVal) -> SteelVal {
+    use crate::values::port::{CustomPort, Fed, FedReader, PortCell};
+    let fed: Arc<Mutex<Fed>> = Default::default();
+    let reader: Box<dyn Read + Send + Sync> = Box::new(FedReader(fed.clone()));
+    let repr = SteelPortRepr::DynReader(Peekable::new(BufReader::new(reader)));
+    SteelVal::PortV(SteelPort {
+        port: PortCell::custom(
+            repr,
+            CustomPort {
+                name,
+                procedure: read_in,
+                close,
+                fed: Some(fed),
+                written: None,
+                closed: Default::default(),
+            },
+        ),
+    })
+}
+
+/// An output port whose writes collect for `#%custom-port-take-written`.
+#[function(name = "#%make-custom-output-port")]
+pub fn make_custom_output_port(name: SteelVal, write_out: SteelVal, close: SteelVal) -> SteelVal {
+    use crate::values::port::{CustomPort, PortCell, WrittenBuffer};
+    let written: Arc<Mutex<Vec<u8>>> = Default::default();
+    let writer: Arc<Mutex<dyn Write + Send + Sync>> =
+        Arc::new(Mutex::new(WrittenBuffer(written.clone())));
+    SteelVal::PortV(SteelPort {
+        port: PortCell::custom(
+            SteelPortRepr::DynWriter(writer),
+            CustomPort {
+                name,
+                procedure: write_out,
+                close,
+                fed: None,
+                written: Some(written),
+                closed: Default::default(),
+            },
+        ),
+    })
+}
+
+/// Whether `value` is a port made by `make-input-port` or `make-output-port`.
+#[function(name = "#%custom-port?", args(Any), raises = Never)]
+pub fn is_custom_port(value: &SteelVal) -> bool {
+    matches!(value, SteelVal::PortV(port) if port.port.custom.is_some())
+}
+
+/// The port's `read-in` or `write-out`.
+#[function(name = "#%custom-port-procedure")]
+pub fn custom_port_procedure(port: &SteelPort) -> Result<SteelVal> {
+    Ok(custom_of(port, "#%custom-port-procedure")?
+        .procedure
+        .clone())
+}
+
+/// For `who` (`close-port`, `close-input-port` or `close-output-port`), the first time, the
+/// port's `close` (or `#t` if it has none); `#f` after, since the port is closed already. An
+/// error, before anything is closed, if the port goes the wrong way for `who`.
+#[function(name = "#%custom-port-close!")]
+pub fn custom_port_close(port: &SteelPort, who: &SteelString) -> Result<SteelVal> {
+    let custom = custom_of(port, "#%custom-port-close!")?;
+    let input = custom.fed.is_some();
+    match (who.as_str(), input) {
+        ("close-input-port", false) => {
+            stop!(TypeMismatch => "close-input-port: expected an input port, found: {}", port)
+        }
+        ("close-output-port", true) => {
+            stop!(TypeMismatch => "close-output-port: expected an output port, found: {}", port)
+        }
+        _ => {}
+    }
+    if custom
+        .closed
+        .swap(true, core::sync::atomic::Ordering::AcqRel)
+    {
+        Ok(SteelVal::BoolV(false))
+    } else if custom.close == SteelVal::BoolV(false) {
+        Ok(SteelVal::BoolV(true))
+    } else {
+        Ok(custom.close.clone())
+    }
+}
+
+/// Gives an input port the first `amount` bytes of `bytes` to read, or with an eof object,
+/// an end of file for the next read.
+#[function(name = "#%custom-port-feed!", returns = Void)]
+pub fn custom_port_feed(
+    port: &SteelPort,
+    bytes: &SteelByteVector,
+    amount: &SteelVal,
+) -> Result<SteelVal> {
+    let custom = custom_of(port, "#%custom-port-feed!")?;
+    let Some(fed) = &custom.fed else {
+        stop!(TypeMismatch => "#%custom-port-feed!: expected an input port, found: {}", port);
+    };
+    let mut fed = fed.lock().unwrap();
+    match amount {
+        SteelVal::IntV(n) if *n >= 0 => {
+            let bytes = bytes.vec.read();
+            let Some(slice) = bytes.get(..*n as usize) else {
+                stop!(ContractViolation => "read-in: returned {}, more than the {} bytes it was given", n, bytes.len());
+            };
+            fed.bytes.extend(slice.iter().copied());
+        }
+        other if eof_objectp(other) => fed.eof = true,
+        other => {
+            stop!(TypeMismatch => "#%custom-port-feed!: expected a count or eof, found: {}", other)
+        }
+    }
+    Ok(SteelVal::Void)
+}
+
+/// Takes what's been written to an output port since the last time, as a byte vector.
+#[function(name = "#%custom-port-take-written")]
+pub fn custom_port_take_written(port: &SteelPort) -> Result<SteelVal> {
+    let custom = custom_of(port, "#%custom-port-take-written")?;
+    // An input port has written nothing
+    let Some(written) = &custom.written else {
+        return Ok(SteelVal::ByteVector(SteelByteVector::new(Vec::new())));
+    };
+    let bytes = core::mem::take(&mut *written.lock().unwrap());
+    Ok(SteelVal::ByteVector(SteelByteVector::new(bytes)))
 }

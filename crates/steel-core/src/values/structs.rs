@@ -2707,7 +2707,7 @@ impl<T: IntoSteelVal, E: IntoSteelVal> From<core::result::Result<T, E>>
 
 /// Result type that automatically maps into the equivalent Result type within Steel.
 /// For example, `Ok(10)` will map to `(Ok 10)`, and `Err(10)` will map to `(Err 10)`.
-pub struct SteelResult<T, E>(core::result::Result<T, E>);
+pub struct SteelResult<T, E>(pub core::result::Result<T, E>);
 impl<T: IntoSteelVal, E: IntoSteelVal> IntoSteelVal for SteelResult<T, E> {
     #[inline(always)]
     fn into_steelval(self) -> Result<SteelVal> {

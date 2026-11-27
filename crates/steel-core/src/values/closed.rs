@@ -250,7 +250,6 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
             | SteelVal::SymbolV(_)
             | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
             | SteelVal::MutFunc(_)
             | SteelVal::BuiltIn(_)
@@ -369,7 +368,12 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
 
     fn visit_function_pointer(&mut self, _ptr: FunctionSignature) -> Self::Output {}
 
-    fn visit_future(&mut self, _future: Gc<FutureResult>) -> Self::Output {}
+    // What it finished with, or its completer holds
+    fn visit_future(&mut self, future: Gc<FutureResult>) -> Self::Output {
+        for value in future.values_for_collector() {
+            self.push_back(value);
+        }
+    }
 
     fn visit_future_function(&mut self, _function: BoxedAsyncFunctionSignature) -> Self::Output {}
 
@@ -425,7 +429,14 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
         queue.mark_heap_vector(&vector.strong_ptr())
     }
 
-    fn visit_port(&mut self, _port: SteelPort) -> Self::Output {}
+    // A port made from Steel procedures holds them
+    fn visit_port(&mut self, port: SteelPort) -> Self::Output {
+        if let Some(custom) = &port.port.custom {
+            for value in custom.values() {
+                self.push_back(value);
+            }
+        }
+    }
 
     fn visit_reducer(&mut self, reducer: Gc<Reducer>) -> Self::Output {
         match reducer.as_ref().clone() {
@@ -1087,6 +1098,26 @@ fn reference_count(value: &SteelVal) -> Option<usize> {
     })
 }
 
+// The pointers the marker starts from for `value`. A future has none of its own: it stands for
+// what it finished with or its completer holds, which stay alive there while the marker runs.
+// A port made from Steel procedures stands for them
+#[cfg(feature = "sync")]
+pub(crate) fn marker_pointers(value: &SteelVal, out: &mut Vec<SteelValPointer>) {
+    match value {
+        SteelVal::FutureV(future) => {
+            for value in future.values_for_collector() {
+                marker_pointers(&value, out);
+            }
+        }
+        SteelVal::PortV(port) if port.port.custom.is_some() => {
+            for value in port.port.custom.as_ref().unwrap().values() {
+                marker_pointers(&value, out);
+            }
+        }
+        value => out.extend(SteelValPointer::from_value(value)),
+    }
+}
+
 /// Whether `value` is of a kind that holds nothing, which the marker skips
 /// before `Watched` gets a look at it.
 #[cfg(feature = "sync")]
@@ -1516,13 +1547,21 @@ impl BreadthFirstSearchSteelValVisitor for UnreachedWalk {
     fn visit_char(&mut self, _c: char) -> Self::Output {}
     fn visit_float(&mut self, _float: f64) -> Self::Output {}
     fn visit_function_pointer(&mut self, _ptr: FunctionSignature) -> Self::Output {}
-    fn visit_future(&mut self, _future: Gc<FutureResult>) -> Self::Output {}
+    // Left to the marker, as custom types are: what it holds isn't counted, so a value held by
+    // one is taken to be in use
+    fn visit_future(&mut self, future: Gc<FutureResult>) -> Self::Output {
+        self.opaque.push(SteelVal::FutureV(future));
+    }
     fn visit_future_function(&mut self, _function: BoxedAsyncFunctionSignature) -> Self::Output {}
     fn visit_int(&mut self, _int: isize) -> Self::Output {}
     fn visit_rational(&mut self, _: Rational32) -> Self::Output {}
     fn visit_bigrational(&mut self, _: Gc<BigRational>) -> Self::Output {}
     fn visit_mutable_function(&mut self, _function: MutFunctionSignature) -> Self::Output {}
-    fn visit_port(&mut self, _port: SteelPort) -> Self::Output {}
+    fn visit_port(&mut self, port: SteelPort) -> Self::Output {
+        if port.port.custom.is_some() {
+            self.opaque.push(SteelVal::PortV(port));
+        }
+    }
     fn visit_reference_value(&mut self, _reference: Gc<OpaqueReference<'static>>) -> Self::Output {}
     fn visit_string(&mut self, _string: SteelString) -> Self::Output {}
     fn visit_symbol(&mut self, _symbol: SteelString) -> Self::Output {}
@@ -4216,9 +4255,7 @@ impl Heap {
                     if let Some(watched) = &context.watched {
                         watched.note($value);
                     }
-                    if let Some(p) = SteelValPointer::from_value($value) {
-                        root_pointers.push(p);
-                    }
+                    marker_pointers($value, &mut root_pointers);
                 }
 
                 #[cfg(not(feature = "sync"))]
@@ -4322,10 +4359,10 @@ impl Heap {
                     if opaque.is_empty() {
                         count + walked
                     } else {
-                        let pointers = opaque
-                            .iter()
-                            .filter_map(SteelValPointer::from_value)
-                            .collect();
+                        let mut pointers = Vec::new();
+                        for value in opaque.iter() {
+                            marker_pointers(value, &mut pointers);
+                        }
                         count + walked + MARKER.mark(&[], pointers)
                     }
                 }
@@ -4422,11 +4459,13 @@ impl ParallelMarker {
     pub fn mark(&self, queue: &[SteelVal], roots: Vec<SteelValPointer>) -> MarkAndSweepStats {
         let guard = self.senders.lock().unwrap();
 
+        let mut pointers = Vec::new();
         for value in queue.iter() {
-            if let Some(p) = SteelValPointer::from_value(value) {
-                // Start with a local queue first?
-                self.queue.push(p);
-            }
+            marker_pointers(value, &mut pointers);
+        }
+        for p in pointers {
+            // Start with a local queue first?
+            self.queue.push(p);
         }
 
         for root in roots {
@@ -5162,6 +5201,18 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
 
         // TODO: Determine if all numbers should push back.
         match &value {
+            // What a future finished with, or its completer holds
+            SteelVal::FutureV(future) => {
+                for value in future.values_for_collector() {
+                    self.push_back(value);
+                }
+            }
+            // A port made from Steel procedures holds them
+            SteelVal::PortV(port) if port.port.custom.is_some() => {
+                for value in port.port.custom.as_ref().unwrap().values() {
+                    self.push_back(value);
+                }
+            }
             SteelVal::BoolV(_)
             | SteelVal::NumV(_)
             | SteelVal::IntV(_)
@@ -5172,7 +5223,6 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
             | SteelVal::SymbolV(_)
             | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
             | SteelVal::MutFunc(_)
             | SteelVal::BuiltIn(_)
@@ -5403,6 +5453,19 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
         self.stats.object_count += 1;
 
         match value {
+            // What a future finished with, or its completer holds. They stay alive there while
+            // this marks, so pointers to them stay good
+            SteelVal::FutureV(future) => {
+                for value in future.values_for_collector() {
+                    self.push_back(&value);
+                }
+            }
+            // A port made from Steel procedures holds them, without its lock taken
+            SteelVal::PortV(port) if port.port.custom.is_some() => {
+                for value in port.port.custom.as_ref().unwrap().values() {
+                    self.push_back(&value);
+                }
+            }
             SteelVal::BoolV(_)
             | SteelVal::NumV(_)
             | SteelVal::IntV(_)
@@ -5413,7 +5476,6 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
             | SteelVal::SymbolV(_)
             | SteelVal::KeywordV(_)
             | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
             | SteelVal::BoxedFunction(_)
             | SteelVal::MutFunc(_)
             | SteelVal::BuiltIn(_)

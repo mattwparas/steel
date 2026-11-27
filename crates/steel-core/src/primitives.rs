@@ -7,6 +7,7 @@ pub mod hashsets;
 pub mod http;
 mod io;
 pub mod lists;
+pub mod futures;
 pub mod meta_ops;
 /// Implements numbers as defined in section 6.2 of the R7RS spec.
 pub mod numbers;

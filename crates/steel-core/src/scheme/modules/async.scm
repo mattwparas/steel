@@ -1,5 +1,6 @@
 (provide await
-         register-async-executor!)
+         register-async-executor!
+         spawn-future)
 
 (define (chosen-async-executor x _)
   (local-executor/block-on x))
@@ -21,3 +22,13 @@
                  (the-empty-cont k)))
 
       (local-executor/block-on future)))
+
+;; A future of what `thunk` returns, run on a native thread of its own. It fails with the
+;; error `thunk` raises.
+(define (spawn-future thunk)
+  (define completer (make-completer))
+  (spawn-native-thread
+   (lambda ()
+     (with-handler (lambda (err) (complete-with-error! completer err))
+                   (complete! completer (thunk)))))
+  (completer-future completer))

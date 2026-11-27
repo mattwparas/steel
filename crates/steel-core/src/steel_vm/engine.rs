@@ -209,6 +209,30 @@ impl ModuleContainer {
     }
 }
 
+// What `Engine::readable_globals` and `globals-since` list: the names after `after_offset`, less
+// the internal ones and repeats
+pub(crate) fn readable_globals(
+    names: &[InternedString],
+    after_offset: usize,
+) -> Vec<InternedString> {
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .skip(after_offset)
+        .filter(|x| {
+            let resolved = x.resolve();
+            !resolved.starts_with("#")
+                && !resolved.starts_with("%")
+                && !resolved.starts_with("mangler#%")
+                && !resolved.starts_with(MANGLER_PREFIX)
+                && !resolved.starts_with("__module")
+                && !resolved.ends_with("__doc__")
+        })
+        .filter(|x| seen.insert(**x))
+        .copied()
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct EngineStatistics {
     pub rooted_count: usize,
@@ -2554,36 +2578,13 @@ impl Engine {
         })
     }
 
-    // TODO: Remove duplicates!
+    /// The globals defined after the first `after_offset` (a length of `globals()`), without
+    /// internal names (mangled module names, `#%` and `%` names, docs) or repeats.
     pub fn readable_globals(&self, after_offset: usize) -> Vec<InternedString> {
-        let mut seen = HashSet::new();
-
-        self.virtual_machine
-            .compiler
-            .read()
-            .symbol_map
-            .values()
-            .iter()
-            .skip(after_offset)
-            .filter(|x| {
-                let resolved = x.resolve();
-                !resolved.starts_with("#")
-                    && !resolved.starts_with("%")
-                    && !resolved.starts_with("mangler#%")
-                    && !resolved.starts_with(MANGLER_PREFIX)
-                    && !resolved.starts_with("__module")
-                    && !resolved.ends_with("__doc__")
-            })
-            .filter_map(|x| {
-                if seen.contains(x) {
-                    None
-                } else {
-                    seen.insert(x);
-                    Some(x)
-                }
-            })
-            .copied()
-            .collect()
+        readable_globals(
+            self.virtual_machine.compiler.read().symbol_map.values(),
+            after_offset,
+        )
     }
 
     // Generate dynamically linked files, containing all of the necessary information
@@ -3954,7 +3955,7 @@ mod resolver_tests {
             .expect_err("foo leaked into an engine it was never registered with");
 
         assert!(
-            err.to_string().contains("module not found"),
+            err.to_string().to_lowercase().contains("module not found"),
             "expected foo to be unresolvable, got: {}",
             err
         );
@@ -4065,7 +4066,7 @@ mod resolver_tests {
             .expect_err("the resolver leaked into an engine it was never registered with");
 
         assert!(
-            err.to_string().contains("module not found"),
+            err.to_string().to_lowercase().contains("module not found"),
             "expected `foo` to be unresolvable, got: {}",
             err
         );
