@@ -7771,97 +7771,37 @@ impl FunctionTranslator<'_> {
 
     fn drop_biased_rc(&mut self, tagged_value: Value) {
         let value = self.unbox_value_to_pointer(tagged_value);
-
-        let is_thread_local = self.check_value_tl(value);
-
-        let yes_tl = self.builder.create_block();
-        let no_tl = self.builder.create_block();
-        let total_merge = self.builder.create_block();
-
-        self.builder
-            .ins()
-            .brif(is_thread_local, yes_tl, &[], no_tl, &[]);
-
-        self.builder.switch_to_block(yes_tl);
-        self.builder.seal_block(yes_tl);
-
-        {
-            let biased = self.builder.ins().load(
-                types::I32,
-                MemFlagsData::trusted(),
-                value,
-                biased_word_offset(),
-            );
-
-            let sub_one = self
-                .builder
-                .ins()
-                .iadd_imm_s(biased, -(steel_rc::biased_counter_one() as i64));
-
-            self.builder.ins().store(
-                MemFlagsData::trusted(),
-                sub_one,
-                value,
-                biased_word_offset(),
-            );
-
-            let sub_one = self
-                .builder
-                .ins()
-                .ushr_imm_u(sub_one, steel_rc::biased_counter_shift() as i64);
-
-            let yes_drop = self.builder.create_block();
-            let merge_block = self.builder.create_block();
-
-            let should_continue =
-                self.builder
-                    .ins()
-                    .icmp_imm_s(IntCC::SignedGreaterThan, sub_one, 0);
-
-            self.builder
-                .ins()
-                .brif(should_continue, merge_block, &[], yes_drop, &[]);
-
-            self.builder.switch_to_block(yes_drop);
-            self.builder.seal_block(yes_drop);
-
-            self.call_helper_void(DROP_VALUE_POST_FAST_DEC, [tagged_value]);
-
-            self.builder.ins().jump(merge_block, &[]);
-
-            self.builder.switch_to_block(merge_block);
-            self.builder.seal_block(merge_block);
-
-            self.builder.ins().jump(total_merge, &[]);
-        }
-
-        {
-            self.builder.switch_to_block(no_tl);
-            self.builder.seal_block(no_tl);
-
-            self.call_helper_void(DROP_VALUE_SLOW_DEC, [tagged_value]);
-
-            self.builder.ins().jump(total_merge, &[]);
-        }
-
-        self.builder.switch_to_block(total_merge);
-        self.builder.seal_block(total_merge);
+        self.biased_decrement(
+            value,
+            tagged_value,
+            DROP_VALUE_POST_FAST_DEC,
+            DROP_VALUE_SLOW_DEC,
+        );
     }
 
     fn drop_biased_rc_unboxed_closure(&mut self, value: Value) {
-        // First, we need to get the pointer to the box,
-        // load it, and then we'll inline the calls for decrement.
-        //
-        // That will also mean we'll need to add the thread id
-        // as an argument to the JIT. For now we're not going to do that
-        // while I figure out if we can even do this thing properly.
+        self.biased_decrement(
+            value,
+            value,
+            DROP_VALUE_POST_FAST_DEC_CLOSURE,
+            DROP_VALUE_SLOW_DEC_CLOSURE,
+        );
+    }
 
-        let is_thread_local = self.check_value_tl(value);
+    // Decrement the biased count at `pointer` inline when this thread owns it,
+    // calling `post_fast_dec` with `arg` if that was the last count. Otherwise
+    // `slow_dec` does the whole decrement.
+    fn biased_decrement(
+        &mut self,
+        pointer: Value,
+        arg: Value,
+        post_fast_dec: Helper<1, false, false, false>,
+        slow_dec: Helper<1, false, false, false>,
+    ) {
+        let is_thread_local = self.check_value_tl(pointer);
 
-        // Make two kinds of blocks:
         let yes_tl = self.builder.create_block();
         let no_tl = self.builder.create_block();
-
         let total_merge = self.builder.create_block();
 
         self.builder
@@ -7871,12 +7811,11 @@ impl FunctionTranslator<'_> {
         self.builder.switch_to_block(yes_tl);
         self.builder.seal_block(yes_tl);
 
-        // Yes block
         {
             let biased = self.builder.ins().load(
                 types::I32,
                 MemFlagsData::trusted(),
-                value,
+                pointer,
                 biased_word_offset(),
             );
 
@@ -7888,7 +7827,7 @@ impl FunctionTranslator<'_> {
             self.builder.ins().store(
                 MemFlagsData::trusted(),
                 sub_one,
-                value,
+                pointer,
                 biased_word_offset(),
             );
 
@@ -7900,14 +7839,11 @@ impl FunctionTranslator<'_> {
             let yes_drop = self.builder.create_block();
             let merge_block = self.builder.create_block();
 
-            // Then we need to check if its greater than 0:
-
             let should_continue =
                 self.builder
                     .ins()
                     .icmp_imm_s(IntCC::SignedGreaterThan, sub_one, 0);
 
-            // Merge block because we need to jump back and continue
             self.builder
                 .ins()
                 .brif(should_continue, merge_block, &[], yes_drop, &[]);
@@ -7915,8 +7851,7 @@ impl FunctionTranslator<'_> {
             self.builder.switch_to_block(yes_drop);
             self.builder.seal_block(yes_drop);
 
-            // Drop the value after we've determined that we can inline the drop function.
-            self.call_helper_void(DROP_VALUE_POST_FAST_DEC_CLOSURE, [value]);
+            self.call_helper_void(post_fast_dec, [arg]);
 
             self.builder.ins().jump(merge_block, &[]);
 
@@ -7926,12 +7861,11 @@ impl FunctionTranslator<'_> {
             self.builder.ins().jump(total_merge, &[]);
         }
 
-        // Slow drop with decrement included
         {
             self.builder.switch_to_block(no_tl);
             self.builder.seal_block(no_tl);
 
-            self.call_helper_void(DROP_VALUE_SLOW_DEC_CLOSURE, [value]);
+            self.call_helper_void(slow_dec, [arg]);
 
             self.builder.ins().jump(total_merge, &[]);
         }
@@ -10573,7 +10507,6 @@ impl FunctionTranslator<'_> {
 
     fn spill_stack_coalesced(&mut self) {
         self.materialize_borrowed();
-        let mut buffered_reads = Vec::new();
 
         // Types are read before the reads, since moving a mutable register out
         // marks its slot `Void`. Spilling does not change what the value is, so
@@ -10581,20 +10514,13 @@ impl FunctionTranslator<'_> {
         // their type.
         let mut register_types = HashMap::new();
         for value in &self.shadow_stack {
-            match value {
-                MaybeStackValue::MutRegister(p) => {
-                    register_types.insert(*p, self.register_type(*p));
-                    buffered_reads.push((*p, true));
-                }
-                MaybeStackValue::Register(p) => {
-                    register_types.insert(*p, self.register_type(*p));
-                    buffered_reads.push((*p, false));
-                }
-                _ => {}
+            if let MaybeStackValue::MutRegister(p) | MaybeStackValue::Register(p) = value {
+                register_types.insert(*p, self.register_type(*p));
             }
         }
 
-        let coalesced_reads = self.read_multiple_from_stack(buffered_reads);
+        let stack = self.shadow_stack.clone();
+        let coalesced_reads = self.read_registers(&stack, true);
 
         let mut values_to_spill = Vec::new();
 
@@ -10674,23 +10600,10 @@ impl FunctionTranslator<'_> {
 
         let mut values_to_spill = Vec::new();
 
-        let mut buffered_reads = Vec::new();
+        let stack = self.shadow_stack.clone();
+        let coalesced_reads = self.read_registers(&stack, true);
 
-        for value in &self.shadow_stack {
-            match value {
-                MaybeStackValue::MutRegister(p) => {
-                    buffered_reads.push((*p, true));
-                }
-                MaybeStackValue::Register(p) => {
-                    buffered_reads.push((*p, false));
-                }
-                _ => {}
-            }
-        }
-
-        let coalesced_reads = self.read_multiple_from_stack(buffered_reads);
-
-        for value in self.shadow_stack.clone() {
+        for value in stack {
             match value {
                 MaybeStackValue::Borrowed(_) => {
                     unreachable!("borrowed values are materialized before spilling")
@@ -11197,25 +11110,27 @@ impl FunctionTranslator<'_> {
     }
 
     fn split_off(&mut self, payload: usize) -> Vec<(Value, InferredType)> {
+        self.split_off_moving(payload, true)
+    }
+
+    // Every argument is a mutable register being moved into a self tail call,
+    // so the slots are left in place and the values cloned instead.
+    fn split_off_all_mut_register(&mut self, payload: usize) -> Vec<(Value, InferredType)> {
+        self.split_off_moving(payload, false)
+    }
+
+    // With `move_mut_registers`, mutable registers are moved out of their
+    // slots and the results record their known tags.
+    fn split_off_moving(
+        &mut self,
+        payload: usize,
+        move_mut_registers: bool,
+    ) -> Vec<(Value, InferredType)> {
         let mut args = self
             .shadow_stack
             .split_off(self.shadow_stack.len() - payload);
 
-        let mut buffered_reads = Vec::new();
-
-        for value in &args {
-            match value {
-                MaybeStackValue::MutRegister(p) => {
-                    buffered_reads.push((*p, true));
-                }
-                MaybeStackValue::Register(p) => {
-                    buffered_reads.push((*p, false));
-                }
-                _ => {}
-            }
-        }
-
-        let coalesced_reads = self.read_multiple_from_stack(buffered_reads);
+        let coalesced_reads = self.read_registers(&args, move_mut_registers);
 
         args = args
             .into_iter()
@@ -11226,19 +11141,7 @@ impl FunctionTranslator<'_> {
                     spilled: false,
                 }),
                 MaybeStackValue::Value(stack_value) => MaybeStackValue::Value(stack_value),
-                MaybeStackValue::MutRegister(p) => {
-                    let value = coalesced_reads.get(&p).copied().unwrap();
-
-                    self.properties.cached_lookups.registers.remove(&p);
-
-                    self.properties.cached_lookups.cursors.remove(&p);
-                    MaybeStackValue::Value(StackValue {
-                        value,
-                        inferred_type: InferredType::Any,
-                        spilled: false,
-                    })
-                }
-                MaybeStackValue::Register(p) => {
+                MaybeStackValue::MutRegister(p) | MaybeStackValue::Register(p) => {
                     let value = coalesced_reads.get(&p).copied().unwrap();
 
                     self.properties.cached_lookups.registers.remove(&p);
@@ -11288,100 +11191,13 @@ impl FunctionTranslator<'_> {
             .map(|x| {
                 let v = x.as_steelval(self);
                 let t = x.inferred_type.boxed();
-                if let Some(tag) = t.exact_tag() {
-                    self.known_tags.insert(v, tag);
+                if move_mut_registers {
+                    if let Some(tag) = t.exact_tag() {
+                        self.known_tags.insert(v, tag);
+                    }
                 }
                 (v, t)
             })
-            .collect()
-    }
-
-    fn split_off_all_mut_register(&mut self, payload: usize) -> Vec<(Value, InferredType)> {
-        let mut args = self
-            .shadow_stack
-            .split_off(self.shadow_stack.len() - payload);
-
-        let mut buffered_reads = Vec::new();
-
-        for value in &args {
-            match value {
-                MaybeStackValue::MutRegister(p) => {
-                    buffered_reads.push((*p, false));
-                }
-                MaybeStackValue::Register(p) => {
-                    buffered_reads.push((*p, false));
-                }
-                _ => {}
-            }
-        }
-
-        let coalesced_reads = self.read_multiple_from_stack_no_write_back(buffered_reads);
-
-        args = args
-            .into_iter()
-            .map(|x| match x {
-                MaybeStackValue::Borrowed(b) => MaybeStackValue::Value(StackValue {
-                    value: self.materialize(b),
-                    inferred_type: InferredType::Any,
-                    spilled: false,
-                }),
-                MaybeStackValue::Value(stack_value) => MaybeStackValue::Value(stack_value),
-                MaybeStackValue::MutRegister(p) => {
-                    let value = coalesced_reads.get(&p).copied().unwrap();
-                    self.properties.cached_lookups.registers.remove(&p);
-                    self.properties.cached_lookups.cursors.remove(&p);
-                    MaybeStackValue::Value(StackValue {
-                        value,
-                        inferred_type: InferredType::Any,
-                        spilled: false,
-                    })
-                }
-                MaybeStackValue::Register(p) => {
-                    let value = coalesced_reads.get(&p).copied().unwrap();
-                    self.properties.cached_lookups.registers.remove(&p);
-                    self.properties.cached_lookups.cursors.remove(&p);
-                    MaybeStackValue::Value(StackValue {
-                        value,
-                        inferred_type: InferredType::Any,
-                        spilled: false,
-                    })
-                }
-                MaybeStackValue::Constant(c) => {
-                    let (value, typ) = c.to_value(self);
-                    MaybeStackValue::Value(StackValue {
-                        value,
-                        inferred_type: typ,
-                        spilled: false,
-                    })
-                }
-            })
-            .collect();
-
-        // Patch the args if needed
-        for arg in &args {
-            if let MaybeStackValue::Value(v) = arg {
-                self.value_to_local_map.remove(&v.value);
-            }
-        }
-
-        let mut args = args
-            .into_iter()
-            .map(|x| {
-                if let MaybeStackValue::Value(value) = x {
-                    value
-                } else {
-                    unreachable!()
-                }
-            })
-            .collect();
-
-        // TODO:
-        // Check if this is necessary:
-        self.maybe_patch_from_stack(&mut args);
-
-        args.into_iter()
-            // Materialized above, so the type has to follow. See `boxed`.
-            .map(|x| (x.as_steelval(self), x.inferred_type.boxed()))
             .collect()
     }
 
@@ -12047,52 +11863,22 @@ impl FunctionTranslator<'_> {
         results
     }
 
-    fn read_multiple_from_stack_no_write_back(
+    // Read every register operand in `values` in one go. With `move_mut`,
+    // mutable registers are moved out of their slots, otherwise cloned.
+    fn read_registers(
         &mut self,
-        values: Vec<(usize, bool)>,
+        values: &[MaybeStackValue],
+        move_mut: bool,
     ) -> HashMap<usize, Value> {
-        if values.is_empty() {
-            return Default::default();
-        }
-
-        // The loads below are raw, and a cursor-backed slot holds only its
-        // head, so materialize the cursors first.
-        for (slot, _) in &values {
-            self.materialize_cursor(*slot);
-        }
-
-        let ctx = self.get_ctx();
-        let sp = self.get_sp(ctx);
-        let buf_ptr = self.stack_buf_ptr(ctx);
-
-        debug_assert_eq!(std::mem::size_of::<SteelVal>(), 16);
-
-        let sp_bytes = self.builder.ins().ishl_imm_u(sp, 4);
-        let frame_base = self.builder.ins().iadd(buf_ptr, sp_bytes);
-
-        let mut results = HashMap::new();
-
-        for (index, kind) in values {
-            let res = self.builder.ins().load(
-                types::I128,
-                MemFlagsData::trusted(),
-                frame_base,
-                (index * std::mem::size_of::<SteelVal>()) as i32,
-            );
-
-            if !kind {
-                self.clone_value(res);
-            } else {
-                self.properties.props.insert(
-                    ValueOrRegister::Register(index),
-                    vec![Properties::InferredType(InferredType::Void)],
-                );
-            }
-
-            results.insert(index, res);
-        }
-
-        results
+        let reads = values
+            .iter()
+            .filter_map(|value| match value {
+                MaybeStackValue::MutRegister(p) => Some((*p, move_mut)),
+                MaybeStackValue::Register(p) => Some((*p, false)),
+                _ => None,
+            })
+            .collect();
+        self.read_multiple_from_stack(reads)
     }
 
     // Cache this. In the event we read something twice, we're going
@@ -12518,11 +12304,7 @@ impl FunctionTranslator<'_> {
 
         let thread_pointer = self.get_thread_pointer(ctx);
 
-        let buf_ptr = self.load_field(
-            Type::int(64).unwrap(),
-            thread_pointer,
-            (offset_of!(SteelThread, stack) + steel_vec::Vec::<SteelVal>::buf_offset()),
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         debug_assert_eq!(std::mem::size_of::<SteelVal>(), 16);
 
@@ -12564,17 +12346,7 @@ impl FunctionTranslator<'_> {
         let sp = self.get_sp(ctx);
         let thread_pointer = self.get_thread_pointer(ctx);
 
-        // Stack offset:
-        let stack_offset = offset_of!(SteelThread, stack);
-
-        let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-        let buf_ptr = self.builder.ins().load(
-            Type::int(64).unwrap(),
-            MemFlagsData::trusted(),
-            thread_pointer,
-            (stack_offset + ptr_offset) as i32,
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         let size: i64 = std::mem::size_of::<SteelVal>() as _;
         let local_offset = self.builder.ins().iadd_imm_s(sp, index as i64);
@@ -12618,38 +12390,8 @@ impl FunctionTranslator<'_> {
                 continue;
             }
 
-            // A fixnum has nothing to drop.
-            if should_drop && !self.register_is_immediate(index) {
-                match self.properties.get(&ValueOrRegister::Register(index)) {
-                    // TODO: Can do even better, read less things
-                    Some(
-                        Properties::NonEmptyListOrPair
-                        | Properties::ProperNonEmptyList
-                        | Properties::ProperList,
-                    ) => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
-
-                        self.drop_biased_rc(local_value);
-                    }
-
-                    Some(Properties::InferredType(InferredType::Void)) => {}
-
-                    _ => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
-
-                        self.drop_tagged_value(local_value);
-                    }
-                }
+            if should_drop {
+                self.drop_frame_slot(frame_base, index);
             }
 
             self.builder.ins().store(
@@ -12674,45 +12416,41 @@ impl FunctionTranslator<'_> {
             return;
         }
 
-        let mut index = index;
         let sp_bytes = self.builder.ins().ishl_imm_u(sp, 4);
         let frame_base = self.builder.ins().iadd(buf_ptr, sp_bytes);
 
-        for _ in 0..amt {
-            if !self.register_is_immediate(index) {
-                match self.properties.get(&ValueOrRegister::Register(index)) {
-                    // TODO: Can do even better, read less thing
-                    Some(
-                        Properties::NonEmptyListOrPair
-                        | Properties::ProperNonEmptyList
-                        | Properties::ProperList,
-                    ) => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
+        for index in index..index + amt {
+            self.drop_frame_slot(frame_base, index);
+        }
+    }
 
-                        self.drop_biased_rc(local_value);
-                    }
+    // Release the value in frame slot `index`, by what is known about it
+    fn drop_frame_slot(&mut self, frame_base: Value, index: usize) {
+        // A fixnum has nothing to drop.
+        if self.register_is_immediate(index) {
+            return;
+        }
 
-                    Some(Properties::InferredType(InferredType::Void)) => {}
+        let offset = index * std::mem::size_of::<SteelVal>();
+        match self.properties.get(&ValueOrRegister::Register(index)) {
+            // TODO: Can do even better, read less things
+            Some(
+                Properties::NonEmptyListOrPair
+                | Properties::ProperNonEmptyList
+                | Properties::ProperList,
+            ) => {
+                let local_value = self.load_field(types::I128, frame_base, offset);
 
-                    _ => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
-
-                        self.drop_tagged_value(local_value);
-                    }
-                }
+                self.drop_biased_rc(local_value);
             }
 
-            index += 1;
+            Some(Properties::InferredType(InferredType::Void)) => {}
+
+            _ => {
+                let local_value = self.load_field(types::I128, frame_base, offset);
+
+                self.drop_tagged_value(local_value);
+            }
         }
     }
 
@@ -12724,73 +12462,9 @@ impl FunctionTranslator<'_> {
         let ctx = self.get_ctx();
         let sp = self.get_sp(ctx);
         let thread_pointer = self.get_thread_pointer(ctx);
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
-        // Stack offset:
-        let stack_offset = offset_of!(SteelThread, stack);
-
-        let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-        let buf_ptr = self.builder.ins().load(
-            Type::int(64).unwrap(),
-            MemFlagsData::trusted(),
-            thread_pointer,
-            (stack_offset + ptr_offset) as i32,
-        );
-
-        let mut index = index;
-        let sp_bytes = self.builder.ins().ishl_imm_u(sp, 4);
-        let frame_base = self.builder.ins().iadd(buf_ptr, sp_bytes);
-
-        for value in values {
-            // Carried as a cursor, so the slot already holds the value's head.
-            if self.carry_skip.contains(&index) {
-                index += 1;
-                continue;
-            }
-
-            // A fixnum has nothing to drop.
-            if should_drop && !self.register_is_immediate(index) {
-                match self.properties.get(&ValueOrRegister::Register(index)) {
-                    // TODO: Can do even better, read less things
-                    Some(
-                        Properties::NonEmptyListOrPair
-                        | Properties::ProperNonEmptyList
-                        | Properties::ProperList,
-                    ) => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
-
-                        self.drop_biased_rc(local_value);
-                    }
-
-                    Some(Properties::InferredType(InferredType::Void)) => {}
-
-                    _ => {
-                        let local_value = self.builder.ins().load(
-                            types::I128,
-                            MemFlagsData::trusted(),
-                            frame_base,
-                            (index * std::mem::size_of::<SteelVal>()) as i32,
-                        );
-
-                        self.drop_tagged_value(local_value);
-                    }
-                }
-            }
-
-            self.builder.ins().store(
-                MemFlagsData::trusted(),
-                *value,
-                frame_base,
-                (index * std::mem::size_of::<SteelVal>()) as i32,
-            );
-
-            index += 1;
-        }
+        self.write_to_vm_stack_starting_at_lifted(index, values, should_drop, sp, buf_ptr);
     }
 
     /// Whether a closure only known at run time can take `arity` arguments
@@ -13108,16 +12782,7 @@ impl FunctionTranslator<'_> {
                     let sp = ctx.get_sp(vm_ctx);
                     let thread_pointer = ctx.get_thread_pointer(vm_ctx);
 
-                    let stack_offset = offset_of!(SteelThread, stack);
-
-                    let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-                    let buf_ptr = ctx.builder.ins().load(
-                        Type::int(64).unwrap(),
-                        MemFlagsData::trusted(),
-                        thread_pointer,
-                        (stack_offset + ptr_offset) as i32,
-                    );
+                    let buf_ptr = ctx.load_stack_buf_ptr(thread_pointer);
 
                     // Write the first set:
                     ctx.write_to_vm_stack_starting_at_lifted(
@@ -13147,16 +12812,7 @@ impl FunctionTranslator<'_> {
             let sp = self.get_sp(vm_ctx);
             let thread_pointer = self.get_thread_pointer(vm_ctx);
 
-            let stack_offset = offset_of!(SteelThread, stack);
-
-            let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-            let buf_ptr = self.builder.ins().load(
-                Type::int(64).unwrap(),
-                MemFlagsData::trusted(),
-                thread_pointer,
-                (stack_offset + ptr_offset) as i32,
-            );
+            let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
             // Write the first set:
             self.write_to_vm_stack_starting_at_lifted(0, &args, true, sp, buf_ptr);
@@ -13193,15 +12849,7 @@ impl FunctionTranslator<'_> {
     /// Release every stack slot in `[from, to)`. Both are runtime values.
     fn drop_vm_stack_range(&mut self, vm_ctx: Value, from: Value, to: Value) {
         let thread_pointer = self.get_thread_pointer(vm_ctx);
-        let stack_offset = offset_of!(SteelThread, stack);
-        let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-        let buf_ptr = self.builder.ins().load(
-            Type::int(64).unwrap(),
-            MemFlagsData::trusted(),
-            thread_pointer,
-            (stack_offset + ptr_offset) as i32,
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         let loop_header = self.builder.create_block();
         let loop_body = self.builder.create_block();
@@ -13265,14 +12913,7 @@ impl FunctionTranslator<'_> {
             (stack_offset + len_offset) as i32,
         );
 
-        let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-        let buf_ptr = self.builder.ins().load(
-            Type::int(64).unwrap(),
-            MemFlagsData::trusted(),
-            thread_pointer,
-            (stack_offset + ptr_offset) as i32,
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         let count = count
             .map(|count| self.i64_const(count as i64))
@@ -13339,6 +12980,15 @@ impl FunctionTranslator<'_> {
     /// Invalidated by `invalidate_buf_ptr` at the jit's own growth points, by
     /// every call (rust can grow the stack out from under us), and on a control
     /// flow join where the two sides disagree (see `PropertyMap::meet`).
+    // The vm stack's buffer, loaded fresh (see `stack_buf_ptr` for the cached one)
+    fn load_stack_buf_ptr(&mut self, thread_pointer: Value) -> Value {
+        self.load_field(
+            Type::int(64).unwrap(),
+            thread_pointer,
+            offset_of!(SteelThread, stack) + steel_vec::Vec::<SteelVal>::buf_offset(),
+        )
+    }
+
     fn stack_buf_ptr(&mut self, vm_ctx: Value) -> Value {
         if let Some(buf_pointer) = self.properties.cached_lookups.stack_buf_pointer {
             log::debug!(target: "bufptr", "HIT");
@@ -13347,12 +12997,7 @@ impl FunctionTranslator<'_> {
         log::debug!(target: "bufptr", "MISS");
 
         let thread_pointer = self.get_thread_pointer(vm_ctx);
-
-        let buf_ptr = self.load_field(
-            Type::int(64).unwrap(),
-            thread_pointer,
-            (offset_of!(SteelThread, stack) + steel_vec::Vec::<SteelVal>::buf_offset()),
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         if stack_buf_cache_enabled() {
             self.properties.cached_lookups.stack_buf_pointer = Some(buf_ptr);
@@ -13480,14 +13125,7 @@ impl FunctionTranslator<'_> {
             (stack_offset + len_offset) as i32,
         );
 
-        let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-        let buf_ptr = self.builder.ins().load(
-            Type::int(64).unwrap(),
-            MemFlagsData::trusted(),
-            thread_pointer,
-            (stack_offset + ptr_offset) as i32,
-        );
+        let buf_ptr = self.load_stack_buf_ptr(thread_pointer);
 
         let size: i64 = std::mem::size_of::<SteelVal>() as _;
         let offset = self.builder.ins().imul_imm_s(new_length, size);
@@ -14188,14 +13826,7 @@ impl FunctionTranslator<'_> {
             |ctx| ctx.call_helper_void(SLOW_GROW_STACK, []),
             |ctx| {
                 // Write the value:
-                let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-                let buf_ptr = ctx.builder.ins().load(
-                    Type::int(64).unwrap(),
-                    MemFlagsData::trusted(),
-                    thread_pointer,
-                    (stack_offset + ptr_offset) as i32,
-                );
+                let buf_ptr = ctx.load_stack_buf_ptr(thread_pointer);
 
                 let size: i64 = std::mem::size_of::<SteelVal>() as _;
                 let offset = ctx.builder.ins().imul_imm_s(stack_length, size);
@@ -14275,14 +13906,7 @@ impl FunctionTranslator<'_> {
             },
             |ctx| {
                 // Write the value(s):
-                let ptr_offset = steel_vec::Vec::<SteelVal>::buf_offset();
-
-                let buf_ptr = ctx.builder.ins().load(
-                    Type::int(64).unwrap(),
-                    MemFlagsData::trusted(),
-                    thread_pointer,
-                    (stack_offset + ptr_offset) as i32,
-                );
+                let buf_ptr = ctx.load_stack_buf_ptr(thread_pointer);
 
                 let offset = ctx.builder.ins().ishl_imm_u(stack_length, 4);
                 let slot_ptr = ctx.builder.ins().iadd(buf_ptr, offset);

@@ -130,20 +130,26 @@
       (when (> (bytes-length bytes) 0)
         (#%custom-write-out port bytes 0 (bytes-length bytes))))))
 
+;; `(name arg ...)` or `(name arg ... port)`: writes with `(raw arg ... port)`, to the current
+;; output port without one, then hands a port made by `make-output-port` what was written
+(define-syntax port-writer
+  (syntax-rules ()
+    [(_ raw arg ...)
+     (case-lambda
+       [(arg ...)
+        (let ([port (current-output-port)])
+          (raw arg ... port)
+          (#%custom-drain! port))]
+       [(arg ... port)
+        (raw arg ... port)
+        (#%custom-drain! port)])]))
+
 (define (simple-display x)
   (let ([port (current-output-port)])
     (#%raw-display x port)
     (#%custom-drain! port)))
 
-(define write-string
-  (case-lambda
-    [(arg)
-     (let ([port (current-output-port)])
-       (#%raw-write-string arg port)
-       (#%custom-drain! port))]
-    [(arg port)
-     (#%raw-write-string arg port)
-     (#%custom-drain! port)]))
+(define write-string (port-writer #%raw-write-string arg))
 
 (define newline
   (case-lambda
@@ -161,25 +167,9 @@
   (simple-display x)
   (newline))
 
-(define write-char
-  (case-lambda
-    [(char)
-     (let ([port (current-output-port)])
-       (#%raw-write-char char port)
-       (#%custom-drain! port))]
-    [(char port)
-     (#%raw-write-char char port)
-     (#%custom-drain! port)]))
+(define write-char (port-writer #%raw-write-char char))
 
-(define write
-  (case-lambda
-    [(arg)
-     (let ([port (current-output-port)])
-       (#%raw-write arg port)
-       (#%custom-drain! port))]
-    [(arg port)
-     (#%raw-write arg port)
-     (#%custom-drain! port)]))
+(define write (port-writer #%raw-write arg))
 
 ;;;;;;;;;;;;;;;;;;;;; Dynamic Wind ;;;;;;;;;;;;;;;;;;;;;;;
 

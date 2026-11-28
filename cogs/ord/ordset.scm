@@ -62,56 +62,47 @@
       m
       (insert-all (ordmap-insert m (car items) #t) (cdr items))))
 
+;; Defines `(name set ... arg ...)` as `(wrap (map-fn map ... arg ...))`,
+;; where each `map` is the map of a `set`.
+(define-syntax define-on-maps
+  (syntax-rules ()
+    [(_ name (set ...) (arg ...) wrap map-fn)
+     (define (name set ... arg ...)
+       (wrap (map-fn (ordset-map set) ... arg ...)))]))
+
 ;; Builds a set of the arguments, ordered by `default-compare`.
 ;;
 ;; (ordset 3 1 2 1) => #<ordset 1 2 3>
 (define (ordset . items)
-  (%ordset (insert-all (ordmap) items)))
+  (list->ordset items))
 
 ;; Like `ordset`, with members ordered by `compare`.
 (define (ordset-by compare . items)
-  (%ordset (insert-all (ordmap-by compare) items)))
+  (list->ordset items #:compare compare))
 
 (define (list->ordset items #:compare [compare default-compare])
   (%ordset (insert-all (ordmap-by compare) items)))
 
-(define (ordset-compare s)
-  (ordmap-compare (ordset-map s)))
-
-(define (ordset-empty? s)
-  (ordmap-empty? (ordset-map s)))
-
-(define (ordset-length s)
-  (ordmap-length (ordset-map s)))
-
-(define (ordset-contains? s x)
-  (ordmap-contains? (ordset-map s) x))
+(define-on-maps ordset-compare (s) () begin ordmap-compare)
+(define-on-maps ordset-empty? (s) () begin ordmap-empty?)
+(define-on-maps ordset-length (s) () begin ordmap-length)
+(define-on-maps ordset-contains? (s) (x) begin ordmap-contains?)
 
 (define (entry-key entry)
   (and entry (car entry)))
 
 ;; The member that compares equal to `x`, or #f. Unlike `ordset-contains?`
 ;; this cannot tell a missing member from a member that is #f.
-(define (ordset-get s x)
-  (entry-key (ordmap-entry (ordset-map s) x)))
+(define-on-maps ordset-get (s) (x) entry-key ordmap-entry)
 
-;; The smallest member, or #f for an empty set.
-(define (ordset-min s)
-  (entry-key (ordmap-min (ordset-map s))))
+;; The smallest and the largest member, or #f for an empty set.
+(define-on-maps ordset-min (s) () entry-key ordmap-min)
+(define-on-maps ordset-max (s) () entry-key ordmap-max)
 
-;; The largest member, or #f for an empty set.
-(define (ordset-max s)
-  (entry-key (ordmap-max (ordset-map s))))
-
-;; `x` when it is a member, and otherwise the closest smaller member. #f when
-;; every member is larger.
-(define (ordset-prev s x)
-  (entry-key (ordmap-prev (ordset-map s) x)))
-
-;; `x` when it is a member, and otherwise the closest larger member. #f when
-;; every member is smaller.
-(define (ordset-next s x)
-  (entry-key (ordmap-next (ordset-map s) x)))
+;; `x` when it is a member, and otherwise the closest smaller (or larger)
+;; member. #f when there is none.
+(define-on-maps ordset-prev (s) (x) entry-key ordmap-prev)
+(define-on-maps ordset-next (s) (x) entry-key ordmap-next)
 
 ;; A set that also has `x` in it.
 (define (ordset-insert s x)
@@ -124,16 +115,16 @@
         s
         (%ordset m))))
 
-;; Returns two values: the smallest member, and the set without it. The
-;; member is #f for an empty set.
-(define (ordset-without-min s)
-  (let-values ([(entry m) (ordmap-without-min (ordset-map s))])
-    (values (entry-key entry) (%ordset m))))
+(define (member-and-set entry m)
+  (values (entry-key entry) (%ordset m)))
 
-;; Returns two values: the largest member, and the set without it.
+;; Returns two values: the smallest (or largest) member, and the set without
+;; it. The member is #f for an empty set.
+(define (ordset-without-min s)
+  (call-with-values (lambda () (ordmap-without-min (ordset-map s))) member-and-set))
+
 (define (ordset-without-max s)
-  (let-values ([(entry m) (ordmap-without-max (ordset-map s))])
-    (values (entry-key entry) (%ordset m))))
+  (call-with-values (lambda () (ordmap-without-max (ordset-map s))) member-and-set))
 
 ;; Calls `(f member acc)` on every member in ascending order, and returns the
 ;; last result.
@@ -149,8 +140,7 @@
   (ordmap-for-each (ordset-map s) (lambda (k v) (f k))))
 
 ;; The members as a list, in ascending order.
-(define (ordset->list s)
-  (ordmap-keys (ordset-map s)))
+(define-on-maps ordset->list (s) () begin ordmap-keys)
 
 ;; The members that fall in a range, as a list in ascending order. The bounds
 ;; are the same keywords as `ordmap-range`: `#:from` and `#:to` are inclusive,
@@ -167,30 +157,15 @@
 ;; These take the ordering of the first set, and assume the second set is
 ;; ordered the same way.
 
-;; The members of either set.
-(define (ordset-union a b)
-  (%ordset (ordmap-union (ordset-map a) (ordset-map b))))
+;; The members of either set, of exactly one, of `a` and not `b`, and of both.
+(define-on-maps ordset-union (a b) () %ordset ordmap-union)
+(define-on-maps ordset-symmetric-difference (a b) () %ordset ordmap-symmetric-difference)
+(define-on-maps ordset-relative-complement (a b) () %ordset ordmap-relative-complement)
+(define-on-maps ordset-intersection (a b) () %ordset ordmap-intersection)
 
 ;; The union of a list of sets.
 (define (ordset-unions sets)
-  (if (null? sets)
-      (ordset)
-      (let loop ([acc (car sets)] [sets (cdr sets)])
-        (if (null? sets)
-            acc
-            (loop (ordset-union acc (car sets)) (cdr sets))))))
-
-;; The members of exactly one of the two sets.
-(define (ordset-symmetric-difference a b)
-  (%ordset (ordmap-symmetric-difference (ordset-map a) (ordset-map b))))
-
-;; The members of `a` that are not in `b`.
-(define (ordset-relative-complement a b)
-  (%ordset (ordmap-relative-complement (ordset-map a) (ordset-map b))))
-
-;; The members of both sets.
-(define (ordset-intersection a b)
-  (%ordset (ordmap-intersection (ordset-map a) (ordset-map b))))
+  (%ordset (ordmap-unions (map ordset-map sets))))
 
 ;; Returns two sets: the members below `x`, and the members above it. `x`
 ;; itself is in neither.
@@ -204,13 +179,9 @@
   (let-values ([(left entry right) (ordmap-split-lookup (ordset-map s) x)])
     (values (%ordset left) (if entry #t #f) (%ordset right))))
 
-;; The `n` smallest members.
-(define (ordset-take s n)
-  (%ordset (ordmap-take (ordset-map s) n)))
-
-;; Everything but the `n` smallest members.
-(define (ordset-skip s n)
-  (%ordset (ordmap-skip (ordset-map s) n)))
+;; The `n` smallest members, and everything but them.
+(define-on-maps ordset-take (s) (n) %ordset ordmap-take)
+(define-on-maps ordset-skip (s) (n) %ordset ordmap-skip)
 
 ;;; Comparing sets
 
@@ -223,18 +194,13 @@
 
 ;; Whether two sets have the same members. Two equal sets can be shaped
 ;; differently inside, so `equal?` is not the right test.
-(define (ordset=? a b)
-  (ordmap=? (ordset-map a) (ordset-map b)))
+(define-on-maps ordset=? (a b) () begin ordmap=?)
 
-;; Whether every member of `a` is also in `b`.
-(define (ordset-subset? a b)
-  (ordmap-submap? (ordset-map a) (ordset-map b)))
-
-;; Like `ordset-subset?`, and `b` also has members that `a` does not.
-(define (ordset-proper-subset? a b)
-  (ordmap-proper-submap? (ordset-map a) (ordset-map b)))
+;; Whether every member of `a` is also in `b`, and whether `b` also has
+;; members that `a` does not.
+(define-on-maps ordset-subset? (a b) () begin ordmap-submap?)
+(define-on-maps ordset-proper-subset? (a b) () begin ordmap-proper-submap?)
 
 ;; Checks the invariants of the tree, raising an error when one does not
 ;; hold. For tests.
-(define (ordset-check-sane s)
-  (ordmap-check-sane (ordset-map s)))
+(define-on-maps ordset-check-sane (s) () begin ordmap-check-sane)

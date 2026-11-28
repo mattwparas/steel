@@ -187,10 +187,7 @@
 ;; Builds a map from a list of `(key . value)` pairs. When a key appears more
 ;; than once, the last value wins.
 (define (list->ordmap entries #:compare [compare default-compare])
-  (let loop ([m (empty-map compare)] [entries entries])
-    (if (null? entries)
-        m
-        (loop (ordmap-insert m (caar entries) (cdar entries)) (cdr entries)))))
+  (foldl (lambda (e m) (ordmap-insert m (car e) (cdr e))) (empty-map compare) entries))
 
 ;; Builds a map in O(n) from `count` entries that are already sorted by key
 ;; and have no duplicates.
@@ -237,21 +234,21 @@
 ;; The entry with the smallest key, as a `(key . value)` pair, or #f for an
 ;; empty map.
 (define (ordmap-min m)
-  (node-min (ordmap-root m)))
+  (node-edge (ordmap-root m) -1))
 
 ;; The entry with the largest key, or #f for an empty map.
 (define (ordmap-max m)
-  (node-max (ordmap-root m)))
+  (node-edge (ordmap-root m) 1))
 
 ;; The entry for `key` when there is one, and otherwise the entry with the
 ;; closest smaller key. #f when every key in the map is larger.
 (define (ordmap-prev m key)
-  (node-prev (ordmap-root m) (ordmap-compare m) key))
+  (node-closest (ordmap-root m) (ordmap-compare m) key -1))
 
 ;; The entry for `key` when there is one, and otherwise the entry with the
 ;; closest larger key. #f when every key in the map is smaller.
 (define (ordmap-next m key)
-  (node-next (ordmap-root m) (ordmap-compare m) key))
+  (node-closest (ordmap-root m) (ordmap-compare m) key 1))
 
 ;;; Updates
 
@@ -266,23 +263,23 @@
                 (+ 1 (ordmap-size m)))
             root)))
 
-;; A map without `key`. Returns `m` itself when the key is not in it.
-(define (ordmap-remove m key)
-  (let* ([removed (box #f)]
-         [root (node-remove (ordmap-root m) (ordmap-compare m) key removed)])
+;; `m` without `key`, with the removed entry put in the box `removed`.
+(define (remove-into m key removed)
+  (let ([root (node-remove (ordmap-root m) (ordmap-compare m) key removed)])
     (if (unbox removed)
         (%ordmap (ordmap-compare m) (- (ordmap-size m) 1) (root-from-remove root))
         m)))
+
+;; A map without `key`. Returns `m` itself when the key is not in it.
+(define (ordmap-remove m key)
+  (remove-into m key (box #f)))
 
 ;; Removes `key` and returns two values: the removed `(key . value)` pair and
 ;; the map without it. The pair is #f when the key is not in the map.
 (define (ordmap-extract m key)
   (let* ([removed (box #f)]
-         [root (node-remove (ordmap-root m) (ordmap-compare m) key removed)])
-    (if (unbox removed)
-        (values (unbox removed)
-                (%ordmap (ordmap-compare m) (- (ordmap-size m) 1) (root-from-remove root)))
-        (values #f m))))
+         [rest (remove-into m key removed)])
+    (values (unbox removed) rest)))
 
 ;; Sets `key` to `value` when the key is new, and to `(f old-value value)`
 ;; when it is already in the map.
@@ -311,39 +308,38 @@
       [(eq? old missing) m]
       [else (ordmap-remove m key)])))
 
+(define (without entry m)
+  (if entry
+      (values entry (ordmap-remove m (car entry)))
+      (values #f m)))
+
 ;; Returns two values: the entry with the smallest key, and the map without
 ;; it. The entry is #f for an empty map.
 (define (ordmap-without-min m)
-  (let ([entry (ordmap-min m)])
-    (if entry
-        (values entry (ordmap-remove m (car entry)))
-        (values #f m))))
+  (without (ordmap-min m) m))
 
 ;; Returns two values: the entry with the largest key, and the map without it.
 (define (ordmap-without-max m)
-  (let ([entry (ordmap-max m)])
-    (if entry
-        (values entry (ordmap-remove m (car entry)))
-        (values #f m))))
+  (without (ordmap-max m) m))
 
 ;;; Iteration
 
 ;; Calls `(f key value acc)` on every entry in ascending key order, and
 ;; returns the last result.
 (define (ordmap-fold m f init)
-  (node-fold (ordmap-root m) f init))
+  (node-fold (ordmap-root m) f init 1))
 
 ;; Like `ordmap-fold`, in descending key order.
 (define (ordmap-fold-right m f init)
-  (node-fold-right (ordmap-root m) f init))
+  (node-fold (ordmap-root m) f init -1))
 
 ;; Calls `(f key value)` on every entry in ascending key order.
 (define (ordmap-for-each m f)
-  (node-fold (ordmap-root m)
-             (lambda (k v acc)
-               (f k v)
-               acc)
-             #f)
+  (ordmap-fold m
+               (lambda (k v acc)
+                 (f k v)
+                 acc)
+               #f)
   void)
 
 ;; The entries as a list of `(key . value)` pairs in ascending key order.
@@ -368,24 +364,27 @@
                       #:above [above unbounded]
                       #:to [to unbounded]
                       #:below [below unbounded])
-  (define-values (low low-kind)
-    (cond
-      [(not (eq? from unbounded)) (values from 'included)]
-      [(not (eq? above unbounded)) (values above 'excluded)]
-      [else (values #f 'unbounded)]))
-  (define-values (high high-kind)
-    (cond
-      [(not (eq? to unbounded)) (values to 'included)]
-      [(not (eq? below unbounded)) (values below 'excluded)]
-      [else (values #f 'unbounded)]))
-  (reverse (node-fold-range (ordmap-root m)
-                            (ordmap-compare m)
-                            low
-                            low-kind
-                            high
-                            high-kind
-                            (lambda (k v acc) (cons (cons k v) acc))
-                            '())))
+  (define-values (low low-kind) (bound from above))
+  (define-values (high high-kind) (bound to below))
+  (reverse (range-entries m low low-kind high high-kind)))
+
+;; A bound and its kind, from the inclusive and the exclusive keyword.
+(define (bound included excluded)
+  (cond
+    [(not (eq? included unbounded)) (values included 'included)]
+    [(not (eq? excluded unbounded)) (values excluded 'excluded)]
+    [else (values #f 'unbounded)]))
+
+;; The entries in a range, in descending key order.
+(define (range-entries m low low-kind high high-kind)
+  (node-fold-range (ordmap-root m)
+                   (ordmap-compare m)
+                   low
+                   low-kind
+                   high
+                   high-kind
+                   (lambda (k v acc) (cons (cons k v) acc))
+                   '()))
 
 ;;; Combining maps
 ;;
@@ -396,48 +395,30 @@
 ;; three callbacks keep. Each callback returns the value to keep, or `missing`
 ;; to drop the key: `(left key value)` for a key only in `a`, `(right key
 ;; value)` for a key only in `b`, and `(both key a-value b-value)`.
+;; Compares the keys under two cursors, either of which can be at the end
+;; (#f). A cursor at the end sorts after everything.
+(define (compare-cursors compare ca cb)
+  (cond
+    [(not cb) -1]
+    [(not ca) 1]
+    [else (compare (cursor-key ca) (cursor-key cb))]))
+
 (define (merge-maps a b left right both)
   (define compare (ordmap-compare a))
-  (define (keep key value acc count next)
-    (if (eq? value missing)
-        (next acc count)
-        (next (cons (cons key value) acc) (+ count 1))))
   (let loop ([ca (cursor-first (ordmap-root a))] [cb (cursor-first (ordmap-root b))] [acc '()] [count 0])
-    (cond
-      [(and (not ca) (not cb)) (reversed->ordmap compare acc count)]
-      [(not cb)
-       (keep (cursor-key ca)
-             (left (cursor-key ca) (cursor-value ca))
-             acc
-             count
-             (lambda (acc count) (loop (cursor-next ca) cb acc count)))]
-      [(not ca)
-       (keep (cursor-key cb)
-             (right (cursor-key cb) (cursor-value cb))
-             acc
-             count
-             (lambda (acc count) (loop ca (cursor-next cb) acc count)))]
-      [else
-       (let ([c (compare (cursor-key ca) (cursor-key cb))])
-         (cond
-           [(< c 0)
-            (keep (cursor-key ca)
-                  (left (cursor-key ca) (cursor-value ca))
-                  acc
-                  count
-                  (lambda (acc count) (loop (cursor-next ca) cb acc count)))]
-           [(> c 0)
-            (keep (cursor-key cb)
-                  (right (cursor-key cb) (cursor-value cb))
-                  acc
-                  count
-                  (lambda (acc count) (loop ca (cursor-next cb) acc count)))]
-           [else
-            (keep (cursor-key ca)
-                  (both (cursor-key ca) (cursor-value ca) (cursor-value cb))
-                  acc
-                  count
-                  (lambda (acc count) (loop (cursor-next ca) (cursor-next cb) acc count)))]))])))
+    (if (not (or ca cb))
+        (reversed->ordmap compare acc count)
+        (let* ([c (compare-cursors compare ca cb)]
+               [key (if (> c 0) (cursor-key cb) (cursor-key ca))]
+               [value (cond
+                        [(< c 0) (left key (cursor-value ca))]
+                        [(> c 0) (right key (cursor-value cb))]
+                        [else (both key (cursor-value ca) (cursor-value cb))])]
+               [kept? (not (eq? value missing))])
+          (loop (if (> c 0) ca (cursor-next ca))
+                (if (< c 0) cb (cursor-next cb))
+                (if kept? (cons (cons key value) acc) acc)
+                (if kept? (+ count 1) count))))))
 
 (define (keep-value key value)
   value)
@@ -472,10 +453,7 @@
 (define (ordmap-unions maps)
   (if (null? maps)
       (ordmap)
-      (let loop ([acc (car maps)] [maps (cdr maps)])
-        (if (null? maps)
-            acc
-            (loop (ordmap-union acc (car maps)) (cdr maps))))))
+      (foldl (lambda (m acc) (ordmap-union acc m)) (car maps) (cdr maps))))
 
 ;; The entries whose keys are in exactly one of the two maps.
 (define (ordmap-symmetric-difference a b)
@@ -514,19 +492,8 @@
 ;;; Splitting
 
 (define (range->ordmap m low low-kind high high-kind)
-  (define count 0)
-  (define entries
-    (node-fold-range (ordmap-root m)
-                     (ordmap-compare m)
-                     low
-                     low-kind
-                     high
-                     high-kind
-                     (lambda (k v acc)
-                       (set! count (+ count 1))
-                       (cons (cons k v) acc))
-                     '()))
-  (reversed->ordmap (ordmap-compare m) entries count))
+  (let ([entries (range-entries m low low-kind high high-kind)])
+    (reversed->ordmap (ordmap-compare m) entries (length entries))))
 
 ;; Returns two maps: the entries with keys below `key`, and those with keys
 ;; above it. An entry for `key` itself is in neither.
@@ -578,25 +545,19 @@
 (define (ordmap-diff a b #:value-equal? [value-equal? equal?])
   (define compare (ordmap-compare a))
   (let loop ([ca (cursor-first (ordmap-root a))] [cb (cursor-first (ordmap-root b))] [acc '()])
-    (cond
-      [(and (not ca) (not cb)) (reverse acc)]
-      [(not cb) (loop (cursor-next ca) cb (cons (list 'remove (cursor-key ca) (cursor-value ca)) acc))]
-      [(not ca) (loop ca (cursor-next cb) (cons (list 'add (cursor-key cb) (cursor-value cb)) acc))]
-      [else
-       (let ([c (compare (cursor-key ca) (cursor-key cb))])
-         (cond
-           [(< c 0)
-            (loop (cursor-next ca) cb (cons (list 'remove (cursor-key ca) (cursor-value ca)) acc))]
-           [(> c 0)
-            (loop ca (cursor-next cb) (cons (list 'add (cursor-key cb) (cursor-value cb)) acc))]
-           [else
-            (let-values ([(next-a next-b) (cursors-advance-skipping-shared ca cb)])
-              (loop next-a
-                    next-b
-                    (if (value-equal? (cursor-value ca) (cursor-value cb))
-                        acc
-                        (cons (list 'update (cursor-key ca) (cursor-value ca) (cursor-value cb))
-                              acc))))]))])))
+    (if (not (or ca cb))
+        (reverse acc)
+        (let ([c (compare-cursors compare ca cb)])
+          (cond
+            [(< c 0) (loop (cursor-next ca) cb (cons (list 'remove (cursor-key ca) (cursor-value ca)) acc))]
+            [(> c 0) (loop ca (cursor-next cb) (cons (list 'add (cursor-key cb) (cursor-value cb)) acc))]
+            [else
+             (let-values ([(next-a next-b) (cursors-advance-skipping-shared ca cb)])
+               (loop next-a
+                     next-b
+                     (if (value-equal? (cursor-value ca) (cursor-value cb))
+                         acc
+                         (cons (list 'update (cursor-key ca) (cursor-value ca) (cursor-value cb)) acc))))])))))
 
 ;; Whether two maps hold the same keys with the same values. Two equal maps
 ;; can be shaped differently inside, so `equal?` is not the right test.

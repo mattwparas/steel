@@ -110,11 +110,9 @@ pub fn tcp_input_port(stream: &SteelVal) -> Result<SteelVal> {
 #[function(name = "tcp-stream-reader")]
 pub fn tcp_output_port(stream: &SteelVal) -> Result<SteelVal> {
     let reader = TcpStream::as_ref(stream)?.try_clone().unwrap();
-    Ok(SteelVal::PortV(SteelPort {
-        port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
-            Peekable::with_deadline(reader),
-        )),
-    }))
+    Ok(SteelVal::PortV(SteelPort::new(SteelPortRepr::TcpStream(
+        Peekable::with_deadline(reader),
+    ))))
 }
 
 /// Get the reader half of this tcp stream as a buffered reader port.
@@ -126,11 +124,9 @@ pub fn tcp_output_port(stream: &SteelVal) -> Result<SteelVal> {
 #[function(name = "tcp-stream-buffered-reader")]
 pub fn tcp_buffered_output_port(stream: &SteelVal) -> Result<SteelVal> {
     let reader = TcpStream::as_ref(stream)?.try_clone().unwrap();
-    Ok(SteelVal::PortV(SteelPort {
-        port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(
-            Peekable::with_deadline(BufReader::new(Box::new(reader))),
-        )),
-    }))
+    Ok(SteelVal::PortV(SteelPort::new(SteelPortRepr::DynReader(
+        Peekable::with_deadline(BufReader::new(Box::new(reader))),
+    ))))
 }
 
 /// Creates a new `TcpListener?` which will be bound to the specified

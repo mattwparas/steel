@@ -55,7 +55,6 @@ use std::{
     rc::Rc,
     result,
     sync::{Arc, Mutex},
-    task::Context,
 };
 use thin_vec::ThinVec;
 
@@ -149,16 +148,15 @@ impl FutureResult {
     }
 
     /// The value it finished with, or its completer holds, for the collector
-    pub(crate) fn values_for_collector(&self) -> impl Iterator<Item = SteelVal> {
-        let finished = match self.0.peek() {
-            Some(Ok(value)) => Some(value.clone()),
-            _ => None,
-        };
-        let held = self
-            .1
+    pub(crate) fn values_for_collector(&self) -> Option<SteelVal> {
+        // A completer's future finishes with what its completer holds
+        self.1
             .as_ref()
-            .and_then(crate::primitives::futures::held_value);
-        finished.into_iter().chain(held)
+            .and_then(crate::primitives::futures::held_value)
+            .or_else(|| match self.0.peek() {
+                Some(Ok(value)) => Some(value.clone()),
+                _ => None,
+            })
     }
 }
 
@@ -166,23 +164,7 @@ impl FutureResult {
 // This should enable us to use embedded async functions
 // Will require using call/cc w/ a thread queue in steel, however it should be possible
 pub(crate) fn poll_future(mut fut: Shared<BoxedFutureResult>) -> Option<Result<SteelVal>> {
-    // If the future has already been awaited (by somebody) get that value instead
-    if let Some(output) = fut.peek() {
-        return Some(output.clone());
-    }
-
-    // Otherwise, go ahead and poll the value to see if its ready
-    // The context is going to exist exclusively in Steel, hidden behind an `await`
-    let waker = noop_waker_ref();
-    let context = &mut Context::from_waker(waker);
-
-    // Polling requires a pinned future - TODO make sure this is correct
-    let mut_fut = Pin::new(&mut fut);
-
-    match Future::poll(mut_fut, context) {
-        core::task::Poll::Ready(r) => Some(r),
-        core::task::Poll::Pending => None,
-    }
+    crate::primitives::futures::poll_with(&mut fut, noop_waker_ref())
 }
 
 /// Attempt to cast this custom type down to the underlying type
@@ -1819,11 +1801,9 @@ impl fmt::Display for SteelComplex {
 impl SteelVal {
     // TODO: Re-evaluate this - should this be buffered?
     pub fn new_dyn_writer_port(port: impl Write + Send + Sync + 'static) -> SteelVal {
-        SteelVal::PortV(SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
-                Mutex::new(port),
-            ))),
-        })
+        SteelVal::PortV(SteelPort::new(SteelPortRepr::DynWriter(Arc::new(
+            Mutex::new(port),
+        ))))
     }
 
     pub fn anonymous_boxed_function(

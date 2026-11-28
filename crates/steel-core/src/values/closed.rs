@@ -370,7 +370,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
 
     // What it finished with, or its completer holds
     fn visit_future(&mut self, future: Gc<FutureResult>) -> Self::Output {
-        for value in future.values_for_collector() {
+        if let Some(value) = future.values_for_collector() {
             self.push_back(value);
         }
     }
@@ -1098,23 +1098,33 @@ fn reference_count(value: &SteelVal) -> Option<usize> {
     })
 }
 
-// The pointers the marker starts from for `value`. A future has none of its own: it stands for
-// what it finished with or its completer holds, which stay alive there while the marker runs.
-// A port made from Steel procedures stands for them
-#[cfg(feature = "sync")]
-pub(crate) fn marker_pointers(value: &SteelVal, out: &mut Vec<SteelValPointer>) {
+// Calls `f` with what `value` holds that its kind doesn't show: what a future finished with
+// or its completer holds, and the procedures of a port made from Steel ones (read without the
+// port's lock). False for any other value.
+fn for_each_held(value: &SteelVal, mut f: impl FnMut(SteelVal)) -> bool {
     match value {
         SteelVal::FutureV(future) => {
-            for value in future.values_for_collector() {
-                marker_pointers(&value, out);
-            }
+            future.values_for_collector().into_iter().for_each(&mut f);
+            true
         }
-        SteelVal::PortV(port) if port.port.custom.is_some() => {
-            for value in port.port.custom.as_ref().unwrap().values() {
-                marker_pointers(&value, out);
+        SteelVal::PortV(port) => match &port.port.custom {
+            Some(custom) => {
+                custom.values().into_iter().for_each(f);
+                true
             }
-        }
-        value => out.extend(SteelValPointer::from_value(value)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// The pointers the marker starts from for `value`. A future or a port made from Steel
+// procedures has none of its own: it stands for what it holds, which stays alive there while
+// the marker runs
+#[cfg(feature = "sync")]
+pub(crate) fn marker_pointers(value: &SteelVal, out: &mut Vec<SteelValPointer>) {
+    if !for_each_held(value, |held| marker_pointers(&held, out)) {
+        out.extend(SteelValPointer::from_value(value));
     }
 }
 
@@ -5199,20 +5209,12 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn push_back(&mut self, value: SteelVal) {
         self.stats.object_count += 1;
 
+        if for_each_held(&value, |held| self.push_back(held)) {
+            return;
+        }
+
         // TODO: Determine if all numbers should push back.
         match &value {
-            // What a future finished with, or its completer holds
-            SteelVal::FutureV(future) => {
-                for value in future.values_for_collector() {
-                    self.push_back(value);
-                }
-            }
-            // A port made from Steel procedures holds them
-            SteelVal::PortV(port) if port.port.custom.is_some() => {
-                for value in port.port.custom.as_ref().unwrap().values() {
-                    self.push_back(value);
-                }
-            }
             SteelVal::BoolV(_)
             | SteelVal::NumV(_)
             | SteelVal::IntV(_)
@@ -5452,20 +5454,12 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     fn push_back(&mut self, value: &SteelVal) {
         self.stats.object_count += 1;
 
+        // What it holds stays alive there while this marks, so pointers to it stay good
+        if for_each_held(value, |held| self.push_back(&held)) {
+            return;
+        }
+
         match value {
-            // What a future finished with, or its completer holds. They stay alive there while
-            // this marks, so pointers to them stay good
-            SteelVal::FutureV(future) => {
-                for value in future.values_for_collector() {
-                    self.push_back(&value);
-                }
-            }
-            // A port made from Steel procedures holds them, without its lock taken
-            SteelVal::PortV(port) if port.port.custom.is_some() => {
-                for value in port.port.custom.as_ref().unwrap().values() {
-                    self.push_back(&value);
-                }
-            }
             SteelVal::BoolV(_)
             | SteelVal::NumV(_)
             | SteelVal::IntV(_)

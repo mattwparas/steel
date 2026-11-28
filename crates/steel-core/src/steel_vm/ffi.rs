@@ -1658,13 +1658,9 @@ impl IntoSteelVal for FFIValue {
 
             Self::ByteVector(b) => Ok(SteelVal::ByteVector(SteelByteVector::new(b.into()))),
 
-            Self::DynWriter(d) => Ok(SteelVal::PortV(SteelPort {
-                port: crate::values::port::PortCell::new(d.into_port()),
-            })),
+            Self::DynWriter(d) => Ok(SteelVal::PortV(SteelPort::new(d.into_port()))),
 
-            Self::DynReader(d) => Ok(SteelVal::PortV(SteelPort {
-                port: crate::values::port::PortCell::new(d.into_port()),
-            })),
+            Self::DynReader(d) => Ok(SteelVal::PortV(SteelPort::new(d.into_port()))),
         }
     }
 }

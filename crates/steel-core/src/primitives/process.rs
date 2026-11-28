@@ -1,7 +1,5 @@
 use steel_derive::function;
 
-use crate::gc::shared::ShareableMut;
-use crate::gc::Gc;
 use crate::rvals::{AsRefMutSteelVal, AsRefSteelVal, FromSteelVal, IntoSteelVal, SteelString};
 use crate::values::lists::List;
 use crate::values::port::{Peekable, SteelPort, SteelPortRepr};
@@ -551,11 +549,9 @@ impl ChildProcess {
 
     pub fn stdout(&mut self) -> Option<SteelVal> {
         let stdout = self.child.as_mut().and_then(|x| x.stdout.take()).map(|x| {
-            SteelVal::PortV(SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::ChildStdOutput(
-                    Peekable::new(BufReader::new(x)),
-                )),
-            })
+            SteelVal::PortV(SteelPort::new(SteelPortRepr::ChildStdOutput(
+                Peekable::new(BufReader::new(x)),
+            )))
         });
 
         stdout
@@ -563,11 +559,9 @@ impl ChildProcess {
 
     pub fn stderr(&mut self) -> Option<SteelVal> {
         let stdout = self.child.as_mut().and_then(|x| x.stderr.take()).map(|x| {
-            SteelVal::PortV(SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::ChildStdError(
-                    Peekable::new(BufReader::new(x)),
-                )),
-            })
+            SteelVal::PortV(SteelPort::new(SteelPortRepr::ChildStdError(Peekable::new(
+                BufReader::new(x),
+            ))))
         });
 
         stdout
@@ -575,11 +569,9 @@ impl ChildProcess {
 
     pub fn stdin(&mut self) -> Option<SteelVal> {
         let stdout = self.child.as_mut().and_then(|x| x.stdin.take()).map(|x| {
-            SteelVal::PortV(SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::ChildStdInput(
-                    BufWriter::new(x),
-                )),
-            })
+            SteelVal::PortV(SteelPort::new(SteelPortRepr::ChildStdInput(
+                BufWriter::new(x),
+            )))
         });
 
         stdout

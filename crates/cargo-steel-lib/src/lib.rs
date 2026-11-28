@@ -62,28 +62,21 @@ fn package_depends_on_steel(package: &Value) -> bool {
 }
 
 // The files of a compiler-artifact message for a cdylib target
-fn cdylib_files(line: &str) -> Vec<PathBuf> {
-    let Ok(message) = serde_json::from_str::<Value>(line) else {
-        return Vec::new();
-    };
-    if message["reason"].as_str() != Some("compiler-artifact") {
-        return Vec::new();
+fn cdylib_files(line: &str) -> Option<Vec<PathBuf>> {
+    let message = serde_json::from_str::<Value>(line).ok()?;
+    let cdylib = message["target"]["kind"]
+        .as_array()?
+        .contains(&Value::from("cdylib"));
+    if message["reason"] != "compiler-artifact" || !cdylib {
+        return None;
     }
-    let is_cdylib = message["target"]["kind"]
-        .as_array()
-        .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("cdylib")));
-    if !is_cdylib {
-        return Vec::new();
-    }
-    message["filenames"]
-        .as_array()
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|f| f.as_str().map(PathBuf::from))
-                .collect()
-        })
-        .unwrap_or_default()
+    let files = message["filenames"].as_array()?;
+    Some(
+        files
+            .iter()
+            .filter_map(|f| f.as_str().map(PathBuf::from))
+            .collect(),
+    )
 }
 
 /*
@@ -195,7 +188,7 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
     let reader = std::io::BufReader::new(command.stdout.take().unwrap());
 
     for line in reader.lines().map_while(Result::ok) {
-        for file in cdylib_files(&line) {
+        for file in cdylib_files(&line).unwrap_or_default() {
             if file.extension() == Some(std::env::consts::DLL_EXTENSION.as_ref()) {
                 println!("Found a cdylib!");
                 let prefix = if cfg!(target_os = "windows") {
@@ -238,4 +231,26 @@ pub fn run(args: Vec<String>, env_vars: Vec<(String, String)>) -> Result<bool, B
     }
 
     Ok(exit_status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdylib_files_from_cargo_messages() {
+        let artifact = |reason: &str, kind: &str| {
+            format!(
+                r#"{{"reason":"{reason}","target":{{"kind":["{kind}"]}},"filenames":["a.so","b.rlib"]}}"#
+            )
+        };
+        assert_eq!(
+            cdylib_files(&artifact("compiler-artifact", "cdylib")),
+            Some(vec![PathBuf::from("a.so"), PathBuf::from("b.rlib")])
+        );
+        assert_eq!(cdylib_files(&artifact("compiler-artifact", "lib")), None);
+        assert_eq!(cdylib_files(&artifact("build-finished", "cdylib")), None);
+        assert_eq!(cdylib_files("not json"), None);
+        assert_eq!(cdylib_files(r#"{"reason":"compiler-artifact"}"#), None);
+    }
 }

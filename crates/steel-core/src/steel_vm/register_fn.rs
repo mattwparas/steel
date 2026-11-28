@@ -50,19 +50,20 @@ pub trait RegisterFn<FN, ARGS, RET> {
     fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
         self
     }
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self;
+    /// Registers `func` as `name`, with the value of the global `ctx` passed as its first
+    /// argument.
+    fn register_fn_with_ctx(&mut self, ctx: &'static str, name: &'static str, func: FN) -> &mut Self
+    where
+        Self: RegisterValue + Sized,
+    {
+        <Self as RegisterFn<FN, ARGS, RET>>::register_fn(self, name, func);
+        self.supply_context_arg(ctx, name);
+        self
+    }
 }
 
 pub trait RegisterFnBorrowed<FN, ARGS, RET> {
     fn register_fn_borrowed(&mut self, name: &'static str, func: FN) -> &mut Self;
-    // fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
-    //     self
-    // }
 }
 
 pub trait SendSyncStatic: Send + Sync + 'static {}
@@ -94,537 +95,250 @@ impl<'a> core::ops::Deref for RestArgs<'a> {
 }
 
 impl<
+        T: RegisterValue,
         FUT: Future<Output = RET> + SendSyncStatic,
         RET: IntoSteelVal + 'static,
         FN: Fn() -> FUT + SendSyncStatic,
-    > RegisterFn<FN, AsyncWrapper<()>, RET> for Engine
+    > RegisterFn<FN, AsyncWrapper<()>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<FutureResult> {
-            if !args.is_empty() {
-                return Err(arity_error_zero(&name, args.len()));
-            }
+            check_arity(&name, 0, args)?;
 
             let res = func();
 
             Ok(FutureResult::new(Box::pin(res.map(|x| x.into_steelval()))))
         };
 
-        self.register_value(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
+        self.register_value_inner(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
     }
 }
 
-// impl RegisterFn<fn(&[SteelVal]) -> Result<SteelVal>, NativeWrapper, Result<SteelVal>> for Engine {
-//     fn register_fn(
-//         &mut self,
-//         name: &'static str,
-//         func: fn(&[SteelVal]) -> Result<SteelVal>,
-//     ) -> &mut Self {
-//         self.register_value(name, SteelVal::FuncV(func))
-//     }
-// }
-
-// impl RegisterFn<fn(&[SteelVal]) -> Result<SteelVal>, NativeWrapper, Result<SteelVal>>
-//     for BuiltInModule
-// {
-//     fn register_fn(
-//         &mut self,
-//         name: &'static str,
-//         func: fn(&[SteelVal]) -> Result<SteelVal>,
-//     ) -> &mut Self {
-//         // Just automatically add it to the function pointer table to help out with searching
-//         self.add_to_fn_ptr_table(
-//             func,
-//             FunctionSignatureMetadata::new(name, Arity::Exact(1234)),
-//         );
-//         self.register_value(name, SteelVal::FuncV(func))
-//     }
-// }
-
-impl<RET: IntoSteelVal, FN: Fn() -> RET + SendSyncStatic> RegisterFn<FN, Wrapper<()>, RET>
-    for Engine
+impl<T: RegisterValue, RET: IntoSteelVal, FN: Fn() -> RET + SendSyncStatic>
+    RegisterFn<FN, Wrapper<()>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if !args.is_empty() {
-                return Err(arity_error_zero(&name, args.len()));
-            }
+            check_arity(&name, 0, args)?;
 
             let res = func();
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        // self.register_value(name, SteelVal::FuncV(f))
-
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(0)).with_signature(
-                    host_signature(const { &[] }, <RET as IntoSteelVal>::RETURN_TYPE),
-                ),
-            )),
+            boxed_fn(
+                name,
+                0,
+                f,
+                const { &[] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
-impl<RET: IntoSteelVal, SELF: AsRefSteelVal, FN: Fn(&SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper1<SELF>, RET> for Engine
+impl<
+        T: RegisterValue,
+        RET: IntoSteelVal,
+        SELF: AsRefMutSteelVal,
+        FN: Fn(&mut SELF) -> RET + SendSyncStatic,
+    > RegisterFn<FN, MarkerWrapper2<SELF>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&input);
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[<SELF as AsRefSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<RET: IntoSteelVal, SELF: AsRefMutSteelVal, FN: Fn(&mut SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper2<SELF>, RET> for Engine
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
             let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[<SELF as AsRefMutSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                1,
+                f,
+                const { &[<SELF as AsRefMutSteelVal>::ARG_TYPE] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelValFromRef,
         FN: Fn(&mut SELF) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper5<SELF>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper5<SELF>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                1,
+                f,
+                const { &[ArgType::ANY] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelValFromRef,
         FRAME: AsRefMutSteelVal,
         FN: Fn(&mut SELF, &mut FRAME) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, FRAME)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper6<(SELF, FRAME)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
             let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), &mut area);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, <FRAME as AsRefMutSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const { &[ArgType::ANY, <FRAME as AsRefMutSteelVal>::ARG_TYPE] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
-        RET: IntoSteelVal,
-        SELF: AsRefMutSteelValFromRef,
-        FRAME: AsRefMutSteelVal,
-        FN: Fn(&mut SELF, &mut FRAME) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, FRAME)>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-            let mut area = <FRAME>::as_mut_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input.as_mut(), &mut area);
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, <FRAME as AsRefMutSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 // Handle the component interface in helix. This will be the following:
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelVal,
         AREA: FromSteelVal,
         FRAME: AsRefMutSteelValFromRef,
         CTX: AsRefMutSteelValFromRef,
         FN: Fn(&mut SELF, AREA, &mut FRAME, &mut CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, AREA, FRAME, CTX)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper6<(SELF, AREA, FRAME, CTX)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 4 {
-                return Err(arity_error(&name, 4, args.len()));
-            }
+            check_arity(&name, 4, args)?;
 
             let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
             let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
-            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|e| prefix_error(e, &name))?;
+            let mut frame =
+                <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx =
+                <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, area, &mut frame.as_mut(), &mut ctx.as_mut());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(4)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefMutSteelVal>::ARG_TYPE,
-                                <AREA as FromSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                4,
+                f,
+                const {
+                    &[
+                        <SELF as AsRefMutSteelVal>::ARG_TYPE,
+                        <AREA as FromSteelVal>::ARG_TYPE,
+                        ArgType::ANY,
+                        ArgType::ANY,
+                    ]
+                },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 impl<
-        RET: IntoSteelVal,
-        SELF: AsRefMutSteelVal,
-        AREA: FromSteelVal,
-        FRAME: AsRefMutSteelValFromRef,
-        CTX: AsRefMutSteelValFromRef,
-        FN: Fn(&mut SELF, AREA, &mut FRAME, &mut CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, AREA, FRAME, CTX)>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 4 {
-                return Err(arity_error(&name, 4, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
-            let mut frame = <FRAME>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[3]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input, area, &mut frame.as_mut(), &mut ctx.as_mut());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(4)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefMutSteelVal>::ARG_TYPE,
-                                <AREA as FromSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelVal,
         AREA: AsRefSteelVal,
         CTX: AsRefMutSteelValFromRef,
         FN: Fn(&mut SELF, &AREA, &mut CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, AREA, CTX)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper7<(SELF, AREA, CTX)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
+            check_arity(&name, 3, args)?;
 
             let mut nursery = <AREA as AsRefSteelVal>::Nursery::default();
 
             let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
             let mut area = <AREA>::as_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
+            let mut ctx =
+                <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input, &area, &mut ctx.as_mut());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefMutSteelVal>::ARG_TYPE,
-                                <AREA as AsRefSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                3,
+                f,
+                const {
+                    &[
+                        <SELF as AsRefMutSteelVal>::ARG_TYPE,
+                        <AREA as AsRefSteelVal>::ARG_TYPE,
+                        ArgType::ANY,
+                    ]
+                },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefSteelVal,
         AREA: FromSteelVal,
         CTX: AsRefSteelValFromRef,
         FN: Fn(&SELF, AREA, &CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, AREA, CTX)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper8<(SELF, AREA, CTX)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
+            check_arity(&name, 3, args)?;
 
             let mut nursery = <SELF as AsRefSteelVal>::Nursery::default();
 
@@ -634,63 +348,47 @@ impl<
 
             let res = func(&input, area, ctx.as_ro());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefSteelVal>::ARG_TYPE,
-                                <AREA as FromSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                3,
+                f,
+                const {
+                    &[
+                        <SELF as AsRefSteelVal>::ARG_TYPE,
+                        <AREA as FromSteelVal>::ARG_TYPE,
+                        ArgType::ANY,
+                    ]
+                },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 // TODO: @Matt - come back and fix this because its atrocious
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelValFromRef,
         INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
         F: FromSteelVal,
         FN: Fn(&mut SELF, &[INNER], F) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, F, INNER)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper6<(SELF, F, INNER)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
+            check_arity(&name, 3, args)?;
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let temp_res =
+                INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
@@ -698,22 +396,18 @@ impl<
                 F::from_steelval(&args[2])?,
             );
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY, <F as FromSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                3,
+                f,
+                const { &[ArgType::ANY, ArgType::ANY, <F as FromSteelVal>::ARG_TYPE] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
     }
 
@@ -727,14 +421,16 @@ impl<
                 return Err(arity_error(&name, 3, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let temp_res =
+                INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(
                 &mut input.as_mut(),
                 temp_res.as_slice_repr(),
-                F::from_steelval(&args[2])?,
+                F::from_steelval(&args[2]).map_err(|e| prefix_error(e, &name))?,
             );
 
             let res = res.into_steelval();
@@ -743,7 +439,7 @@ impl<
             res
         };
 
-        self.register_value(
+        self.register_value_inner(
             &cloned_name.to_string(),
             SteelVal::BoxedFunction(Gc::new(
                 BoxedDynFunction::new_owned(Arc::new(f), Some(cloned_name.into()), Some(3))
@@ -754,142 +450,40 @@ impl<
             )),
         )
     }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
 }
 
 impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefMutSteelValFromRef,
         INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
         FN: Fn(&mut SELF, &[INNER]) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, INNER)>, RET> for Engine
+    > RegisterFn<FN, MarkerWrapper7<(SELF, INNER)>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let temp_res =
+                INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let cloned_name = name.clone();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            &cloned_name.to_string(),
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new_owned(Arc::new(f), Some(cloned_name.into()), Some(2))
-                    .with_signature(host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    )),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
-        RET: IntoSteelVal,
-        SELF: AsRefMutSteelValFromRef,
-        INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
-        FN: Fn(&mut SELF, &[INNER]) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, INNER)>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const { &[ArgType::ANY, ArgType::ANY] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
     }
 
@@ -901,9 +495,11 @@ impl<
                 return Err(arity_error(&name, 2, args.len()));
             }
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let temp_res =
+                INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(&mut input.as_mut(), temp_res.as_slice_repr());
 
@@ -913,7 +509,7 @@ impl<
             res
         };
 
-        self.register_value(
+        self.register_value_inner(
             &cloned_name.to_string(),
             SteelVal::BoxedFunction(Gc::new(
                 BoxedDynFunction::new_owned(Arc::new(f), Some(cloned_name.into()), Some(2))
@@ -924,45 +520,27 @@ impl<
             )),
         )
     }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
 }
 
 impl<
-        // RET: IntoSteelVal,
         'a,
+        T: RegisterValue,
         SELF: AsRefMutSteelValFromRef + 'a,
         SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
         RET: AsRefMutSteelValFromRef + 'a,
         STATICRET: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
-        // INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
-        // F: FromSteelVal,
         FN: (Fn(&'a mut SELF) -> &'a mut RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET> for Engine
+    > RegisterFn<FN, MarkerWrapper7<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        // todo!()
-
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1004,60 +582,35 @@ impl<
                 SteelVal::Reference(Gc::new(extended.into_opaque_reference::<'static>()));
 
             Ok(return_value)
-
-            // let weak_ptr = Rc::downgrade(&wrapped);
-
-            // todo!()
-
-            // res.into_steelval()
         };
 
-        // todo!()
-
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1))
-                    .with_signature(host_signature(const { &[ArgType::ANY] }, ValueType::Any)),
-            )),
+            boxed_fn(name, 1, f, const { &[ArgType::ANY] }, ValueType::Any),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper7<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(
-            self, name, func,
-        );
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 // TODO: Generalize this to multiple things, use more and more and more macros
 impl<
-        // RET: IntoSteelVal,
         'a,
+        T: RegisterValue,
         SELF: AsRefMutSteelValFromRef + 'a,
         SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
         RET: AsRefSteelValFromRef + 'a,
         STATICRET: AsRefSteelValFromRef + 'static + MaybeSendSyncStatic,
         FN: (Fn(&'a mut SELF) -> &'a RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET> for Engine
+    > RegisterFn<FN, MarkerWrapper8<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
 
@@ -1087,8 +640,6 @@ impl<
                 .get_borrow_count_if_borrowed_object::<SELFSTAT>()
                 .unwrap();
 
-            // borrow_flag.set(borrow_flag.get() + 1);
-
             increment_borrow_flag(&borrow_flag);
 
             let borrowed = ReadOnlyBorrowedObject::new(weak_ptr, borrow_flag);
@@ -1105,50 +656,33 @@ impl<
             Ok(return_value)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1))
-                    .with_signature(host_signature(const { &[ArgType::ANY] }, ValueType::Any)),
-            )),
+            boxed_fn(name, 1, f, const { &[ArgType::ANY] }, ValueType::Any),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper8<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(
-            self, name, func,
-        );
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 impl<
-        // RET: IntoSteelVal,
         'a,
+        T: RegisterValue,
         SELF: AsRefMutSteelValFromRef + 'a,
         SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
         RET: AsRefSteelValFromRef + 'a,
         STATICRET: AsRefSteelValFromRef + 'static + MaybeSendSyncStatic,
         ARG: FromSteelVal,
         FN: (Fn(&'a mut SELF, ARG) -> &'a RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, ARG, RET, STATICRET, SELFSTAT)>, STATICRET> for Engine
+    > RegisterFn<FN, MarkerWrapper8<(SELF, ARG, RET, STATICRET, SELFSTAT)>, STATICRET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
             // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
             let arg = ARG::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_mut().deref_mut() as *mut _;
@@ -1195,28 +729,16 @@ impl<
             Ok(return_value)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, <ARG as FromSteelVal>::ARG_TYPE] },
-                        ValueType::Any,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const { &[ArgType::ANY, <ARG as FromSteelVal>::ARG_TYPE] },
+                ValueType::Any,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper8<(SELF, ARG, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(self, name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
@@ -1235,12 +757,11 @@ impl<
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
             // If this value is
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_ro() as *const _;
 
@@ -1304,20 +825,15 @@ impl<
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
             let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
 
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
             // If this value is
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let pointer = input.as_ro() as *const _;
 
             let res = func(unsafe { &(*pointer) });
-
-            // let lifted = unsafe { core::mem::transmute::<RET, RETSTAT>(res) };
-
-            // lifted.into_steelval()
 
             let erased = res;
 
@@ -1362,857 +878,96 @@ impl<
 }
 
 impl<
-        RET: IntoSteelVal,
-        SELF: AsRefMutSteelVal,
-        AREA: AsRefSteelVal,
-        CTX: AsRefMutSteelValFromRef,
-        FN: Fn(&mut SELF, &AREA, &mut CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, AREA, CTX)>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
-
-            let mut nursery = <AREA as AsRefSteelVal>::Nursery::default();
-
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-            let mut area = <AREA>::as_ref(&args[1]).map_err(|e| prefix_error(e, &name))?;
-            let mut ctx = <CTX>::as_mut_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input, &area, &mut ctx.as_mut());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefMutSteelVal>::ARG_TYPE,
-                                <AREA as AsRefSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
         SELF: AsRefSteelVal,
-        AREA: FromSteelVal,
-        CTX: AsRefSteelValFromRef,
-        FN: Fn(&SELF, AREA, &CTX) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, AREA, CTX)>, RET> for BuiltInModule
+        FN: Fn(&SELF) -> RET + SendSyncStatic,
+    > RegisterFn<FN, MarkerWrapper1<SELF>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
-            let mut nursery = <SELF as AsRefSteelVal>::Nursery::default();
+            let mut nursery = <SELF::Nursery>::default();
 
-            let mut input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-            let mut area = <AREA>::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
-            let mut ctx = <CTX>::as_ref_from_ref(&args[2]).map_err(|e| prefix_error(e, &name))?;
+            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let res = func(&input, area, ctx.as_ro());
+            let res = func(&input);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <SELF as AsRefSteelVal>::ARG_TYPE,
-                                <AREA as FromSteelVal>::ARG_TYPE,
-                                ArgType::ANY,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                1,
+                f,
+                const { &[<SELF as AsRefSteelVal>::ARG_TYPE] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
     }
 
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-// TODO: @Matt - come back and fix this because its atrocious
-impl<
-        RET: IntoSteelVal,
-        SELF: AsRefMutSteelValFromRef,
-        INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
-        F: FromSteelVal,
-        FN: Fn(&mut SELF, &[INNER], F) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper6<(SELF, F, INNER)>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(
-                &mut input.as_mut(),
-                temp_res.as_slice_repr(),
-                F::from_steelval(&args[2])?,
-            );
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(3)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY, <F as FromSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
+    // As `register_fn`, with a name made at run time
     fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let cloned_name = name.clone();
+        let name = Arc::new(name);
+        let cloned_name = Arc::clone(&name);
 
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 3 {
-                return Err(arity_error(&name, 3, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut nursery = <SELF::Nursery>::default();
 
-            let temp_res = INNER::as_ref_from_unsized(&args[1]).map_err(|e| prefix_error(e, &name))?;
+            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
-            let res = func(
-                &mut input.as_mut(),
-                temp_res.as_slice_repr(),
-                F::from_steelval(&args[2]).map_err(|e| prefix_error(e, &name))?,
-            );
+            let res = func(&input);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             &cloned_name.to_string(),
             SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new_owned(Arc::new(f), Some(cloned_name.into()), Some(3))
+                BoxedDynFunction::new_owned(Arc::new(f), Some(cloned_name), Some(1))
                     .with_signature(host_signature(
-                        const { &[ArgType::ANY, ArgType::ANY, <F as FromSteelVal>::ARG_TYPE] },
+                        const { &[<SELF as AsRefSteelVal>::ARG_TYPE] },
                         <RET as IntoSteelVal>::RETURN_TYPE,
                     )),
             )),
         )
     }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
 }
 
 impl<
-        // RET: IntoSteelVal,
-        'a,
-        SELF: AsRefMutSteelValFromRef + 'a,
-        SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
-        RET: AsRefMutSteelValFromRef + 'a,
-        STATICRET: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
-        // INNER: FromSteelVal + Clone + AsRefSteelValFromUnsized<INNER>,
-        // F: FromSteelVal,
-        FN: (Fn(&'a mut SELF) -> &'a mut RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper7<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>
-    for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        // todo!()
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
-
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let pointer = input.as_mut().deref_mut() as *mut _;
-
-            let res = func(unsafe { &mut (*pointer) });
-
-            let erased = res as *mut _;
-
-            // Take the result - but we need to tie this lifetime to the existing lifetime of the parent one.
-            // So here we should have a weak reference to the existing lifetime?
-            let wrapped = StandardShared::new(MutContainer::new(erased));
-            let weak_ptr = StandardShared::downgrade(&wrapped);
-
-            let temporary_borrowed_object =
-                crate::gc::unsafe_erased_pointers::TemporaryObject { ptr: wrapped };
-
-            let temp_borrow = unsafe {
-                core::mem::transmute::<TemporaryObject<RET>, TemporaryObject<STATICRET>>(
-                    temporary_borrowed_object,
-                )
-            };
-
-            // Allocate the rooted object here
-            OpaqueReferenceNursery::allocate(temp_borrow.into_opaque_reference());
-
-            let borrow_flag = args[0]
-                .get_borrow_flag_if_borrowed_object::<SELFSTAT>()
-                .unwrap();
-
-            borrow_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-
-            let borrowed = BorrowedObject::new(weak_ptr).with_parent_flag(borrow_flag);
-
-            let extended = unsafe {
-                core::mem::transmute::<BorrowedObject<RET>, BorrowedObject<STATICRET>>(borrowed)
-            };
-
-            let return_value =
-                SteelVal::Reference(Gc::new(extended.into_opaque_reference::<'static>()));
-
-            Ok(return_value)
-
-            // let weak_ptr = Rc::downgrade(&wrapped);
-
-            // todo!()
-
-            // res.into_steelval()
-        };
-
-        // todo!()
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1))
-                    .with_signature(host_signature(const { &[ArgType::ANY] }, ValueType::Any)),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper7<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(
-            self, name, func,
-        );
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-// TODO: Generalize this to multiple things, use more and more and more macros
-impl<
-        // RET: IntoSteelVal,
-        'a,
-        SELF: AsRefMutSteelValFromRef + 'a,
-        SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
-        RET: AsRefSteelValFromRef + 'a,
-        STATICRET: AsRefSteelValFromRef + 'static + MaybeSendSyncStatic,
-        FN: (Fn(&'a mut SELF) -> &'a RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>
-    for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
-
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let pointer = input.as_mut().deref_mut() as *mut _;
-
-            let res = func(unsafe { &mut (*pointer) });
-
-            let erased = res as *const _;
-
-            // Take the result - but we need to tie this lifetime to the existing lifetime of the parent one.
-            // So here we should have a weak reference to the existing lifetime?
-            let wrapped = StandardShared::new(MutContainer::new(erased));
-            let weak_ptr = StandardShared::downgrade(&wrapped);
-
-            let temporary_borrowed_object =
-                crate::gc::unsafe_erased_pointers::ReadOnlyTemporaryObject { ptr: wrapped };
-
-            let temp_borrow = unsafe {
-                core::mem::transmute::<
-                    ReadOnlyTemporaryObject<RET>,
-                    ReadOnlyTemporaryObject<STATICRET>,
-                >(temporary_borrowed_object)
-            };
-
-            // Allocate the rooted object here
-            OpaqueReferenceNursery::allocate(temp_borrow.into_opaque_reference());
-
-            let borrow_flag = args[0]
-                .get_borrow_count_if_borrowed_object::<SELFSTAT>()
-                .unwrap();
-
-            increment_borrow_flag(&borrow_flag);
-
-            // TODO: Mark the parent as borrowed -> Can't be access again until
-            // the child value is out of scope. We shouldn't have a problem with RO values
-            // from this point, since everything can be read
-            let borrowed = ReadOnlyBorrowedObject::new(weak_ptr, borrow_flag);
-
-            let extended = unsafe {
-                core::mem::transmute::<ReadOnlyBorrowedObject<RET>, ReadOnlyBorrowedObject<STATICRET>>(
-                    borrowed,
-                )
-            };
-
-            let return_value =
-                SteelVal::Reference(Gc::new(extended.into_opaque_reference::<'static>()));
-
-            Ok(return_value)
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1))
-                    .with_signature(host_signature(const { &[ArgType::ANY] }, ValueType::Any)),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper8<(SELF, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(
-            self, name, func,
-        );
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
-        // RET: IntoSteelVal,
-        'a,
-        SELF: AsRefMutSteelValFromRef + 'a,
-        SELFSTAT: AsRefMutSteelValFromRef + 'static + MaybeSendSyncStatic,
-        RET: AsRefSteelValFromRef + 'a,
-        STATICRET: AsRefSteelValFromRef + 'static + MaybeSendSyncStatic,
-        ARG: FromSteelVal,
-        FN: (Fn(&'a mut SELF, ARG) -> &'a RET) + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper8<(SELF, ARG, RET, STATICRET, SELFSTAT)>, STATICRET>
-    for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            let args = unsafe { core::mem::transmute::<&[SteelVal], &'static [SteelVal]>(args) };
-
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
-
-            // If this value is
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-            let arg = ARG::from_steelval(&args[1]).map_err(|e| prefix_error(e, &name))?;
-
-            let pointer = input.as_mut().deref_mut() as *mut _;
-
-            let res = func(unsafe { &mut (*pointer) }, arg);
-
-            let erased = res as *const _;
-
-            // Take the result - but we need to tie this lifetime to the existing lifetime of the parent one.
-            // So here we should have a weak reference to the existing lifetime?
-            let wrapped = StandardShared::new(MutContainer::new(erased));
-            let weak_ptr = StandardShared::downgrade(&wrapped);
-
-            let temporary_borrowed_object =
-                crate::gc::unsafe_erased_pointers::ReadOnlyTemporaryObject { ptr: wrapped };
-
-            let temp_borrow = unsafe {
-                core::mem::transmute::<
-                    ReadOnlyTemporaryObject<RET>,
-                    ReadOnlyTemporaryObject<STATICRET>,
-                >(temporary_borrowed_object)
-            };
-
-            // Allocate the rooted object here
-            OpaqueReferenceNursery::allocate(temp_borrow.into_opaque_reference());
-
-            let borrow_flag = args[0]
-                .get_borrow_count_if_borrowed_object::<SELFSTAT>()
-                .unwrap();
-
-            increment_borrow_flag(&borrow_flag);
-
-            let borrowed = ReadOnlyBorrowedObject::new(weak_ptr, borrow_flag);
-
-            let extended = unsafe {
-                core::mem::transmute::<ReadOnlyBorrowedObject<RET>, ReadOnlyBorrowedObject<STATICRET>>(
-                    borrowed,
-                )
-            };
-
-            let return_value =
-                SteelVal::Reference(Gc::new(extended.into_opaque_reference::<'static>()));
-
-            Ok(return_value)
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, <ARG as FromSteelVal>::ARG_TYPE] },
-                        ValueType::Any,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        RegisterFn::<FN, MarkerWrapper8<(SELF, ARG, RET, STATICRET, SELFSTAT)>, STATICRET>::register_fn(self, name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-// impl<
-//         RET: IntoSteelVal,
-//         SELF: AsRefMutSteelValFromRef,
-//         INNER: FromSteelVal,
-//         F: FromSteelVal,
-//         FN: Fn(&mut SELF, INNER, F) -> RET + 'static,
-//     > RegisterFn<FN, MarkerWrapper7<(SELF, F, INNER)>, RET> for BuiltInModule
-// {
-//     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-//         // use std::Borrow();
-
-//         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-//             if args.len() != 3 {
-//                 stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 0, args.len()));
-//             }
-
-//             let mut input = <SELF>::as_mut_ref_from_ref(&args[0])?;
-
-//             let temp_res = INNER::from_steelval(&args[1])?;
-
-//             let res = func(&mut input, temp_res, F::from_steelval(&args[2])?);
-
-//             res.into_steelval()
-//         };
-
-//         self.register_value(
-//             name,
-//             SteelVal::BoxedFunction(Rc::new(BoxedDynFunction::new(
-//                 Box::new(f),
-//                 Some(name),
-//                 Some(1),
-//             ))),
-//         )
-//     }
-
-//     // TODO: Make this use not a static string since we _could_ have dynamic names
-//     fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
-//         // use std::Borrow();
-
-//         let cloned_name = name.clone();
-
-//         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-//             if args.len() != 3 {
-//                 stop!(ArityMismatch => format!("{} expected {} argument, got {}", name, 0, args.len()));
-//             }
-
-//             let mut input = <SELF>::as_mut_ref_from_ref(&args[0])?;
-
-//             let temp_res = INNER::from_steelval(&args[1])?;
-
-//             let res = func(&mut input, temp_res, F::from_steelval(&args[2])?);
-
-//             res.into_steelval()
-//         };
-
-//         self.register_value(
-//             &cloned_name.clone(),
-//             SteelVal::BoxedFunction(Rc::new(BoxedDynFunction::new_owned(
-//                 Box::new(f),
-//                 Some(Rc::new(cloned_name)),
-//                 Some(1),
-//             ))),
-//         )
-//     }
-// }
-
-impl<
-        FUT: Future<Output = RET> + SendSyncStatic,
-        RET: IntoSteelVal + 'static + MaybeSendSyncStatic,
-        FN: Fn() -> FUT + SendSyncStatic,
-    > RegisterFn<FN, AsyncWrapper<()>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<FutureResult> {
-            if !args.is_empty() {
-                return Err(arity_error_zero(&name, args.len()));
-            }
-
-            let res = func();
-
-            Ok(FutureResult::new(Box::pin(res.map(|x| x.into_steelval()))))
-        };
-
-        self.register_value(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<RET: IntoSteelVal, FN: Fn() -> RET + SendSyncStatic> RegisterFn<FN, Wrapper<()>, RET>
-    for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if !args.is_empty() {
-                return Err(arity_error_zero(&name, args.len()));
-            }
-
-            let res = func();
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(0)).with_signature(
-                    host_signature(const { &[] }, <RET as IntoSteelVal>::RETURN_TYPE),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<RET: IntoSteelVal, SELF: AsRefSteelVal, FN: Fn(&SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper1<SELF>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let mut nursery = <SELF::Nursery>::default();
-
-            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&input);
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[<SELF as AsRefSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_owned_fn(&mut self, name: String, func: FN) -> &mut Self {
-        let name = Rc::new(name);
-        let cloned_name = Rc::clone(&name);
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let mut nursery = <SELF::Nursery>::default();
-
-            let input = <SELF>::as_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&input);
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        todo!("Resolve using RC's here")
-
-        // self.register_value(
-        //     &Rc::clone(&cloned_name),
-        //     SteelVal::BoxedFunction(Rc::new(BoxedDynFunction::new_owned(
-        //         Arc::new(f),
-        //         Some(cloned_name),
-        //         Some(1),
-        //     ))),
-        // )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<RET: IntoSteelVal, SELF: AsRefMutSteelVal, FN: Fn(&mut SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper2<SELF>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input);
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[<SELF as AsRefMutSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<
+        T: RegisterValue,
         RET: IntoSteelVal,
-        SELF: AsRefMutSteelValFromRef,
-        FN: Fn(&mut SELF) -> RET + SendSyncStatic,
-    > RegisterFn<FN, MarkerWrapper5<SELF>, RET> for BuiltInModule
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(&mut input.as_mut());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
-}
-
-impl<RET: IntoSteelVal, SELF: AsRefSteelValFromRef, FN: Fn(&SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper8<SELF>, RET> for BuiltInModule
+        SELF: AsRefSteelValFromRef,
+        FN: Fn(&SELF) -> RET + SendSyncStatic,
+    > RegisterFn<FN, MarkerWrapper8<SELF>, RET> for T
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
+            check_arity(&name, 1, args)?;
 
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
+            let mut input =
+                <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
             let res = func(input.as_ro());
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
-        self.register_value(
+        self.register_value_inner(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                1,
+                f,
+                const { &[ArgType::ANY] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
@@ -2225,92 +980,28 @@ impl<
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
             let mut input = <SELF>::as_ref_from_ref(&args[0])?;
             let arg = <ARG>::from_steelval(&args[1]).map_err(|err| prefix_error(err, &name))?;
 
             let res = func(input.as_ro(), arg);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
         self.register_value(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY, <ARG as FromSteelVal>::ARG_TYPE] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const { &[ArgType::ANY, <ARG as FromSteelVal>::ARG_TYPE] },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
     }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
-    }
 }
-
-impl<RET: IntoSteelVal, SELF: AsRefSteelValFromRef, FN: Fn(&SELF) -> RET + SendSyncStatic>
-    RegisterFn<FN, MarkerWrapper8<SELF>, RET> for Engine
-{
-    fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-        // use std::Borrow();
-
-        let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 1 {
-                return Err(arity_error(&name, 1, args.len()));
-            }
-
-            let mut input = <SELF>::as_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
-
-            let res = func(input.as_ro());
-
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
-        };
-
-        self.register_value(
-            name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(1)).with_signature(
-                    host_signature(
-                        const { &[ArgType::ANY] },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
-        )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self
-    }
-}
-
-// pub struct Marker {}
 
 pub struct MarkerWrapper1<ARGS>(PhantomData<ARGS>);
 pub struct MarkerWrapper2<ARGS>(PhantomData<ARGS>);
@@ -2335,9 +1026,7 @@ impl<
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
             let mut nursery = <A::Nursery>::default();
 
@@ -2349,39 +1038,24 @@ impl<
 
             let res = func(&one, &two);
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
         self.register_value(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <A as AsRefSteelVal>::ARG_TYPE,
-                                <B as AsRefSteelVal>::ARG_TYPE,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const {
+                    &[
+                        <A as AsRefSteelVal>::ARG_TYPE,
+                        <B as AsRefSteelVal>::ARG_TYPE,
+                    ]
+                },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
@@ -2394,9 +1068,7 @@ impl<
 {
     fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
         let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-            if args.len() != 2 {
-                return Err(arity_error(&name, 2, args.len()));
-            }
+            check_arity(&name, 2, args)?;
 
             let mut nursery = <B::Nursery>::default();
 
@@ -2407,45 +1079,54 @@ impl<
                 &input,
             );
 
-            let res = res.into_steelval();
-            #[cfg(debug_assertions)]
-            crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-            res
+            returned::<RET>(res, &name)
         };
 
         self.register_value(
             name,
-            SteelVal::BoxedFunction(Gc::new(
-                BoxedDynFunction::new(Arc::new(f), Some(name), Some(2)).with_signature(
-                    host_signature(
-                        const {
-                            &[
-                                <A as FromSteelVal>::ARG_TYPE,
-                                <B as AsRefSteelVal>::ARG_TYPE,
-                            ]
-                        },
-                        <RET as IntoSteelVal>::RETURN_TYPE,
-                    ),
-                ),
-            )),
+            boxed_fn(
+                name,
+                2,
+                f,
+                const {
+                    &[
+                        <A as FromSteelVal>::ARG_TYPE,
+                        <B as AsRefSteelVal>::ARG_TYPE,
+                    ]
+                },
+                <RET as IntoSteelVal>::RETURN_TYPE,
+            ),
         )
-    }
-
-    fn register_fn_with_ctx(
-        &mut self,
-        ctx: &'static str,
-        name: &'static str,
-        func: FN,
-    ) -> &mut Self {
-        self.register_fn(name, func);
-        self.supply_context_arg(ctx, name);
-        self
     }
 }
 
 /// Signature of a function registered with `register_fn`. The argument types are
 /// what each conversion guarantees and the return type is what the result converts
 /// to. Both the conversions and the function can fail, so it may raise.
+// A host function as a value: `f`, named `name`, taking `arity` arguments of the types in `args`
+#[inline(always)]
+fn boxed_fn(
+    name: &'static str,
+    arity: u32,
+    f: impl Fn(&[SteelVal]) -> Result<SteelVal> + SendSyncStatic,
+    args: &'static [ArgType],
+    returns: ValueType,
+) -> SteelVal {
+    SteelVal::BoxedFunction(Gc::new(
+        BoxedDynFunction::new(Arc::new(f), Some(name), Some(arity))
+            .with_signature(host_signature(args, returns)),
+    ))
+}
+
+// What a host function hands back, checked against its declared return type in debug builds
+#[inline(always)]
+fn returned<RET: IntoSteelVal>(res: RET, name: &str) -> Result<SteelVal> {
+    let res = res.into_steelval();
+    #[cfg(debug_assertions)]
+    crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, name);
+    res
+}
+
 pub(crate) const fn host_signature(
     fixed: &'static [ArgType],
     return_type: ValueType,
@@ -2460,15 +1141,14 @@ pub(crate) const fn host_signature(
 macro_rules! impl_register_fn {
     ($arg_count:expr => $($param:ident: $idx:expr),*) => {
         impl<
+            T: RegisterValue,
             $($param: FromSteelVal,)*
             FN: Fn($($param),*) -> RET + SendSyncStatic,
             RET: IntoSteelVal
-        > RegisterFn<FN, Wrapper<($($param,)*)>, RET> for Engine {
+        > RegisterFn<FN, Wrapper<($($param,)*)>, RET> for T {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
+                    check_arity(&name, $arg_count, args)?;
 
                     let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
@@ -2493,68 +1173,7 @@ macro_rules! impl_register_fn {
                     res
                 };
 
-                self.register_value(
-                    name,
-                    SteelVal::BoxedFunction(Gc::new(BoxedDynFunction::new_typed(
-                        Arc::new(f),
-                        Some(name),
-                        Some($arg_count),
-                        host_signature(
-                            const { &[$(<$param as FromSteelVal>::ARG_TYPE),*] },
-                            <RET as IntoSteelVal>::RETURN_TYPE,
-                        ),
-                    ))),
-                )
-            }
-
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
-
-        }
-
-        impl<
-            $($param: FromSteelVal,)*
-            FN: Fn($($param),*) -> RET + SendSyncStatic,
-            RET: IntoSteelVal
-        > RegisterFn<FN, Wrapper<($($param,)*)>, RET> for BuiltInModule {
-            fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-                let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
-
-                    let res = func($(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
-
-                    // Check the declared argument types in debug builds.
-                    #[cfg(debug_assertions)]
-                    {
-                        $(debug_assert!(
-                            <$param as FromSteelVal>::ARG_TYPE.matches(&args[$idx]),
-                            "`{}`: argument {} converted, but is not its declared {:?}",
-                            name, $idx, <$param as FromSteelVal>::ARG_TYPE
-                        );)*
-                    }
-                    let res = res.into_steelval();
-                    #[cfg(debug_assertions)]
-                    if let Ok(value) = &res {
-                        debug_assert!(
-                            <RET as IntoSteelVal>::RETURN_TYPE.matches(value),
-                            "`{}` returned {}, which is not its declared {:?}",
-                            name, value, <RET as IntoSteelVal>::RETURN_TYPE
-                        );
-                    }
-                    res
-                };
-
-                self.register_value(
+                self.register_value_inner(
                     name,
                     SteelVal::BoxedFunction(Gc::new(BoxedDynFunction::new_typed(
                         Arc::new(f),
@@ -2569,85 +1188,34 @@ macro_rules! impl_register_fn {
             }
 
 
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
         }
+
 
 
         // Async functions
 
         impl<
+            T: RegisterValue,
             FUT: Future<Output = RET> + SendSyncStatic,
             $($param: FromSteelVal,)*
             FN: Fn($($param),*) -> FUT + SendSyncStatic,
             RET: IntoSteelVal
-        > RegisterFn<FN, AsyncWrapper<($($param,)*)>, RET> for Engine {
+        > RegisterFn<FN, AsyncWrapper<($($param,)*)>, RET> for T {
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<FutureResult> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
+                    check_arity(&name, $arg_count, args)?;
 
                     let res = func($(<$param>::from_steelval(&args[$idx])?,)*);
 
                     Ok(FutureResult::new(Box::pin(res.map(|x| x.into_steelval()))))
                 };
 
-                self.register_value(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
+                self.register_value_inner(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
             }
 
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
 
         }
 
-        impl<
-            FUT: Future<Output = RET> + SendSyncStatic,
-            $($param: FromSteelVal,)*
-            FN: Fn($($param),*) -> FUT + SendSyncStatic,
-            RET: IntoSteelVal
-        > RegisterFn<FN, AsyncWrapper<($($param,)*)>, RET> for BuiltInModule {
-            fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
-                let f = move |args: &[SteelVal]| -> Result<FutureResult> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
-
-                    let res = func($(<$param>::from_steelval(&args[$idx])?,)*);
-
-                    Ok(FutureResult::new(Box::pin(res.map(|x| x.into_steelval()))))
-                };
-
-                self.register_value(name, SteelVal::FutureFunc(Shared::new(Box::new(f))))
-            }
-
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
-        }
     };
 }
 
@@ -2661,23 +1229,11 @@ macro_rules! impl_register_fn_self {
             RET: IntoSteelVal
         > RegisterFn<FN, MarkerWrapper3<(SELF, $($param,)*)>, RET> for T {
 
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
 
 
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
+                    check_arity(&name, $arg_count, args)?;
 
                     let mut nursery = <SELF::Nursery>::default();
 
@@ -2685,21 +1241,12 @@ macro_rules! impl_register_fn_self {
 
                     let res = func(&input, $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
-                    let res = res.into_steelval();
-                    #[cfg(debug_assertions)]
-                    crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-                    res
+                    returned::<RET>(res, &name)
                 };
 
                 self.register_value_inner(
                     name,
-                    SteelVal::BoxedFunction(Gc::new(
-                        BoxedDynFunction::new(Arc::new(f), Some(name), Some($arg_count))
-                            .with_signature(host_signature(
-                                const { &[<SELF as AsRefSteelVal>::ARG_TYPE, $(<$param as FromSteelVal>::ARG_TYPE),*] },
-                                <RET as IntoSteelVal>::RETURN_TYPE,
-                            )),
-                    )),
+                    boxed_fn(name, $arg_count, f, const { &[<SELF as AsRefSteelVal>::ARG_TYPE, $(<$param as FromSteelVal>::ARG_TYPE),*] }, <RET as IntoSteelVal>::RETURN_TYPE),
                 )
             }
         }
@@ -2712,42 +1259,21 @@ macro_rules! impl_register_fn_self {
             RET: IntoSteelVal
         > RegisterFn<FN, MarkerWrapper4<(SELF, $($param,)*)>, RET> for T {
 
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
 
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
+                    check_arity(&name, $arg_count, args)?;
 
                     let mut input = <SELF>::as_mut_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
                     let res = func(&mut input, $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
-                    let res = res.into_steelval();
-                    #[cfg(debug_assertions)]
-                    crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-                    res
+                    returned::<RET>(res, &name)
                 };
 
                 self.register_value_inner(
                     name,
-                    SteelVal::BoxedFunction(Gc::new(
-                        BoxedDynFunction::new(Arc::new(f), Some(name), Some($arg_count))
-                            .with_signature(host_signature(
-                                const { &[<SELF as AsRefMutSteelVal>::ARG_TYPE, $(<$param as FromSteelVal>::ARG_TYPE),*] },
-                                <RET as IntoSteelVal>::RETURN_TYPE,
-                            )),
-                    )),
+                    boxed_fn(name, $arg_count, f, const { &[<SELF as AsRefMutSteelVal>::ARG_TYPE, $(<$param as FromSteelVal>::ARG_TYPE),*] }, <RET as IntoSteelVal>::RETURN_TYPE),
                 )
             }
         }
@@ -2760,43 +1286,22 @@ macro_rules! impl_register_fn_self {
             RET: IntoSteelVal
         > RegisterFn<FN, MarkerWrapper5<(SELF, $($param,)*)>, RET> for T {
 
-            fn register_fn_with_ctx(
-                &mut self,
-                ctx: &'static str,
-                name: &'static str,
-                func: FN,
-            ) -> &mut Self {
-                self.register_fn(name, func);
-                self.supply_context_arg(ctx, name);
-                self
-            }
 
 
             fn register_fn(&mut self, name: &'static str, func: FN) -> &mut Self {
                 let f = move |args: &[SteelVal]| -> Result<SteelVal> {
-                    if args.len() != $arg_count {
-                        return Err(arity_error(&name, $arg_count, args.len()));
-                    }
+                    check_arity(&name, $arg_count, args)?;
 
                     let mut input = <SELF>::as_mut_ref_from_ref(&args[0]).map_err(|e| prefix_error(e, &name))?;
 
                     let res = func(&mut input.as_mut(), $(<$param>::from_steelval(&args[$idx]).map_err(|err| prefix_error(err, &name))?,)*);
 
-                    let res = res.into_steelval();
-                    #[cfg(debug_assertions)]
-                    crate::value_type::check_return(&res, <RET as IntoSteelVal>::RETURN_TYPE, &name);
-                    res
+                    returned::<RET>(res, &name)
                 };
 
                 self.register_value_inner(
                     name,
-                    SteelVal::BoxedFunction(Gc::new(
-                        BoxedDynFunction::new(Arc::new(f), Some(name), Some($arg_count))
-                            .with_signature(host_signature(
-                                const { &[ArgType::ANY, $(<$param as FromSteelVal>::ARG_TYPE),*] },
-                                <RET as IntoSteelVal>::RETURN_TYPE,
-                            )),
-                    )),
+                    boxed_fn(name, $arg_count, f, const { &[ArgType::ANY, $(<$param as FromSteelVal>::ARG_TYPE),*] }, <RET as IntoSteelVal>::RETURN_TYPE),
                 )
             }
 
@@ -2868,6 +1373,18 @@ impl_register_fn_self!(14 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, 
 impl_register_fn_self!(15 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11, M: 12, N: 13, O: 14);
 impl_register_fn_self!(16 => B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11, M: 12, N: 13, O: 14, P: 15);
 
+// An error unless there are `expected` arguments
+#[inline(always)]
+fn check_arity(name: &str, expected: usize, args: &[SteelVal]) -> Result<()> {
+    if args.len() == expected {
+        Ok(())
+    } else if expected == 0 {
+        Err(arity_error_zero(name, args.len()))
+    } else {
+        Err(arity_error(name, expected, args.len()))
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn arity_error(name: &str, expected: usize, got: usize) -> crate::rerrs::SteelErr {
@@ -2892,4 +1409,59 @@ fn prefix_error(mut err: crate::rerrs::SteelErr, name: &str) -> crate::rerrs::St
     err.prepend_message(":");
     err.prepend_message(name);
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A type taken by reference, so `|_: &Probe|` registers through `MarkerWrapper8`
+    struct Probe;
+    impl crate::gc::unsafe_erased_pointers::CustomReference for Probe {}
+
+    #[test]
+    fn owned_names_register_a_reference_argument_function() {
+        #[derive(Clone)]
+        struct Counter(isize);
+        impl crate::rvals::Custom for Counter {}
+
+        let mut module = BuiltInModule::new("owned/names");
+        module.register_owned_fn(String::from("module-count"), |c: &Counter| c.0);
+        let mut engine = Engine::new();
+        engine.register_module(module);
+        engine.register_owned_fn(format!("engine-{}", "count"), |c: &Counter| c.0 + 1);
+        engine.register_fn("make-counter", Counter);
+        let values = engine
+            .compile_and_run_raw_program(
+                "(require-builtin owned/names) (list (module-count (make-counter 4)) (engine-count (make-counter 4)) (module-count 1))",
+            )
+            .map(|v| v.last().unwrap().to_string());
+        // A wrong argument is an error naming the function
+        assert!(
+            values
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("module-count")),
+            "{values:?}"
+        );
+        let values = engine
+            .compile_and_run_raw_program(
+                "(list (module-count (make-counter 4)) (engine-count (make-counter 4)))",
+            )
+            .unwrap();
+        assert_eq!(values.last().unwrap().to_string(), "(4 5)");
+    }
+
+    #[test]
+    fn engine_supplies_the_context_to_a_reference_argument() {
+        let mut engine = Engine::new();
+        engine.register_value("probe-context", SteelVal::IntV(1));
+        engine.register_fn_with_ctx("probe-context", "probe", |_: &Probe| 1);
+        // With the context supplied `(probe)` passes it on, which isn't a `Probe`. Without it
+        // `probe` still wants its argument
+        let err = engine
+            .compile_and_run_raw_program("(probe)")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("expected 1 argument"), "{err}");
+    }
 }

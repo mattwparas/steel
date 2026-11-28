@@ -2,8 +2,6 @@ use std::fs::OpenOptions;
 use std::io::{BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
-use crate::gc::shared::ShareableMut;
-use crate::gc::Gc;
 use crate::primitives::lists::plist_get_impl;
 use crate::rvals::{
     FromSteelVal, IntoSteelVal, RestArgsIter, Result, SteelByteVector, SteelString, SteelVal,
@@ -38,12 +36,29 @@ steel_parser::process_state! {
 pub fn port_module() -> BuiltInModule {
     let mut module = BuiltInModule::new("steel/ports");
     module
+        .register_native_fn_definition(OPEN_INPUT_FILE_DEFINITION)
+        .register_native_fn_definition(OPEN_OUTPUT_FILE_DEFINITION)
+        .register_native_fn_definition(OPEN_INPUT_OUTPUT_FILE_DEFINITION);
+    register_common(&mut module);
+    module
+}
+
+pub fn port_module_without_filesystem() -> BuiltInModule {
+    let mut module = BuiltInModule::new("steel/ports");
+    module
+        .register_native_fn_definition(OPEN_INPUT_FILE_SANDBOXED_DEFINITION)
+        .register_native_fn_definition(OPEN_OUTPUT_FILE_SANDBOXED_DEFINITION)
+        .register_native_fn_definition(OPEN_INPUT_OUTPUT_FILE_SANDBOXED_DEFINITION);
+    register_common(&mut module);
+    module
+}
+
+// Everything but opening files, which differs between the two
+fn register_common(module: &mut BuiltInModule) {
+    module
         .register_native_fn_definition(DISPLAY_DEFINITION)
         .register_native_fn_definition(OPEN_STDIN_DEFINITION)
         .register_native_fn_definition(OPEN_STDOUT_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_FILE_DEFINITION)
-        .register_native_fn_definition(OPEN_OUTPUT_FILE_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_OUTPUT_FILE_DEFINITION)
         .register_native_fn_definition(OPEN_OUTPUT_STRING_DEFINITION)
         .register_native_fn_definition(OPEN_OUTPUT_BYTEVECTOR_DEFINITION)
         .register_native_fn_definition(WRITE_LINE_DEFINITION)
@@ -100,75 +115,6 @@ pub fn port_module() -> BuiltInModule {
         .register_native_fn_definition(CUSTOM_PORT_CLOSE_DEFINITION)
         .register_native_fn_definition(CUSTOM_PORT_FEED_DEFINITION)
         .register_native_fn_definition(CUSTOM_PORT_TAKE_WRITTEN_DEFINITION);
-    module
-}
-
-pub fn port_module_without_filesystem() -> BuiltInModule {
-    let mut module = BuiltInModule::new("steel/ports");
-    module
-        .register_native_fn_definition(DISPLAY_DEFINITION)
-        .register_native_fn_definition(OPEN_STDIN_DEFINITION)
-        .register_native_fn_definition(OPEN_STDOUT_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_FILE_SANDBOXED_DEFINITION)
-        .register_native_fn_definition(OPEN_OUTPUT_FILE_SANDBOXED_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_OUTPUT_FILE_SANDBOXED_DEFINITION)
-        .register_native_fn_definition(OPEN_OUTPUT_STRING_DEFINITION)
-        .register_native_fn_definition(OPEN_OUTPUT_BYTEVECTOR_DEFINITION)
-        .register_native_fn_definition(WRITE_LINE_DEFINITION)
-        .register_native_fn_definition(WRITE_STRING_DEFINITION)
-        .register_native_fn_definition(WRITE_DEFINITION)
-        .register_native_fn_definition(WRITE_CHAR_DEFINITION)
-        .register_native_fn_definition(FLUSH_OUTPUT_PORT_DEFINITION)
-        .register_native_fn_definition(PORT_POSITION_DEFINITION)
-        .register_native_fn_definition(SET_PORT_POSITION_DEFINITION)
-        .register_native_fn_definition(PORT_TRUNCATE_DEFINITION)
-        .register_native_fn_definition(PORT_SYNC_DEFINITION)
-        .register_native_fn_definition(SEEK_DEFINITION)
-        .register_native_fn_definition(PORT_HAS_POSITION_DEFINITION)
-        .register_native_fn_definition(PORT_HAS_SET_POSITION_DEFINITION)
-        .register_value("SEEK_SET", SteelVal::IntV(0))
-        .register_value("SEEK_CUR", SteelVal::IntV(1))
-        .register_value("SEEK_END", SteelVal::IntV(2))
-        .register_native_fn_definition(READ_PORT_TO_STRING_DEFINITION)
-        .register_native_fn_definition(READ_PORT_TO_STRING_READY_DEFINITION)
-        .register_native_fn_definition(READ_PORT_TO_BYTES_DEFINITION)
-        .register_native_fn_definition(READ_PORT_TO_BYTES_READY_DEFINITION)
-        .register_native_fn_definition(READ_LINE_DEFINITION)
-        .register_native_fn_definition(READ_LINE_READY_DEFINITION)
-        .register_native_fn_definition(READ_LINE_FROM_PORT_DEFINITION)
-        .register_native_fn_definition(GET_OUTPUT_STRING_DEFINITION)
-        .register_native_fn_definition(GET_OUTPUT_BYTEVECTOR_DEFINITION)
-        .register_native_fn_definition(IS_INPUT_DEFINITION)
-        .register_native_fn_definition(IS_OUTPUT_DEFINITION)
-        .register_native_fn_definition(DEFAULT_INPUT_PORT_DEFINITION)
-        .register_native_fn_definition(DEFAULT_OUTPUT_PORT_DEFINITION)
-        .register_native_fn_definition(CLOSE_OUTPUT_PORT_DEFINITION)
-        .register_native_fn_definition(CLOSE_INPUT_PORT_DEFINITION)
-        .register_native_fn_definition(CLOSE_PORT_DEFINITION)
-        .register_native_fn_definition(DEFAULT_ERROR_PORT_DEFINITION)
-        .register_native_fn_definition(EOF_OBJECT_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_STRING_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_BYTEVECTOR_DEFINITION)
-        .register_native_fn_definition(READ_BYTE_DEFINITION)
-        .register_native_fn_definition(READ_CHAR_DEFINITION)
-        .register_native_fn_definition(PEEK_CHAR_DEFINITION)
-        .register_native_fn_definition(WRITE_BYTE_DEFINITION)
-        .register_native_fn_definition(WRITE_BYTES_DEFINITION)
-        .register_native_fn_definition(PEEK_BYTE_DEFINITION)
-        .register_native_fn_definition(READ_BYTES_DEFINITION)
-        .register_native_fn_definition(READ_BYTES_INTO_DEFINITION)
-        .register_native_fn_definition(WOULD_BLOCK_OBJECTP_DEFINITION)
-        .register_native_fn_definition(WOULD_BLOCK_OBJECT_DEFINITION)
-        .register_native_fn_definition(MAKE_CUSTOM_INPUT_PORT_DEFINITION)
-        .register_native_fn_definition(MAKE_CUSTOM_OUTPUT_PORT_DEFINITION)
-        .register_native_fn_definition(IS_CUSTOM_PORT_DEFINITION)
-        .register_native_fn_definition(CUSTOM_PORT_PROCEDURE_DEFINITION)
-        .register_native_fn_definition(CUSTOM_PORT_CLOSE_DEFINITION)
-        .register_native_fn_definition(CUSTOM_PORT_FEED_DEFINITION)
-        .register_native_fn_definition(CUSTOM_PORT_TAKE_WRITTEN_DEFINITION)
-        .register_native_fn_definition(IS_STRING_INPUT_DEFINITION)
-        .register_native_fn_definition(IS_FILE_INPUT_DEFINITION);
-    module
 }
 
 // TODO: implement textual-port? and binary-port?
@@ -184,18 +130,14 @@ pub fn port_module_without_filesystem() -> BuiltInModule {
 /// ```
 #[function(name = "stdin", args(), raises = Never)]
 pub fn open_stdin() -> SteelVal {
-    SteelVal::PortV(SteelPort {
-        port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
-            std::io::stdin(),
-        ))),
-    })
+    SteelVal::PortV(SteelPort::new(SteelPortRepr::StdInput(Peekable::new(
+        std::io::stdin(),
+    ))))
 }
 
 #[function(name = "stdout", args(), raises = Never)]
 pub fn open_stdout() -> SteelVal {
-    SteelVal::PortV(SteelPort {
-        port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(std::io::stdout())),
-    })
+    SteelVal::PortV(SteelPort::new(SteelPortRepr::StdOutput(std::io::stdout())))
 }
 
 /// Takes a filename `path` referring to an existing file and returns an input port. Raises an error
@@ -1109,7 +1051,6 @@ pub fn eof() -> SteelVal {
 #[cfg(test)]
 mod would_block_tests {
     use super::*;
-    use crate::gc::Gc;
     use crate::rvals::SteelByteVector;
     use std::io;
     use std::io::{BufReader, Read, Write};
@@ -1133,11 +1074,9 @@ mod would_block_tests {
     }
 
     fn port_over(reader: Box<dyn Read + Send + Sync>) -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(
-                Peekable::with_deadline(BufReader::new(reader)),
-            )),
-        }
+        SteelPort::new(SteelPortRepr::DynReader(Peekable::with_deadline(
+            BufReader::new(reader),
+        )))
     }
 
     fn blocked_port() -> SteelPort {
@@ -1158,11 +1097,7 @@ mod would_block_tests {
     }
 
     fn tcp_port(server: TcpStream) -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
-                Peekable::with_deadline(server),
-            )),
-        }
+        SteelPort::new(SteelPortRepr::TcpStream(Peekable::with_deadline(server)))
     }
 
     fn blocked_tcp_port() -> (SteelPort, TcpStream) {

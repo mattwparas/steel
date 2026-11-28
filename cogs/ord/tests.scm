@@ -27,12 +27,6 @@
   (set! rng-state (modulo (+ (* rng-state 1103515245) 12345) 2147483648))
   (modulo (quotient rng-state 65536) n))
 
-(define (range-list from to)
-  (let loop ([i (- to 1)] [acc '()])
-    (if (< i from)
-        acc
-        (loop (- i 1) (cons i acc)))))
-
 ;; What `display` prints for a value.
 (define (shown x)
   (let ([port (open-output-string)])
@@ -51,33 +45,27 @@
   (filter (lambda (entry) (not (= k (car entry)))) model))
 
 (define (model-ref model k)
-  (let ([entry (assoc k model)])
-    (if entry
-        (cdr entry)
-        #f)))
+  (cond
+    [(assoc k model) => cdr]
+    [else #f]))
 
 (define (model-has? model k)
   (if (assoc k model) #t #f))
 
 (define (last-or-false lst)
-  (if (null? lst)
-      #f
-      (car (reverse lst))))
+  (and (pair? lst) (last lst)))
 
 (define (first-or-false lst)
-  (if (null? lst)
-      #f
-      (car lst)))
+  (and (pair? lst) (car lst)))
 
 ;; What `ordmap-diff` should return, worked out from two sorted association
 ;; lists.
 (define (model-diff a b)
   (cond
     [(and (null? a) (null? b)) '()]
-    [(null? b) (cons (list 'remove (caar a) (cdar a)) (model-diff (cdr a) b))]
-    [(null? a) (cons (list 'add (caar b) (cdar b)) (model-diff a (cdr b)))]
-    [(< (caar a) (caar b)) (cons (list 'remove (caar a) (cdar a)) (model-diff (cdr a) b))]
-    [(> (caar a) (caar b)) (cons (list 'add (caar b) (cdar b)) (model-diff a (cdr b)))]
+    [(or (null? b) (and (pair? a) (< (caar a) (caar b))))
+     (cons (list 'remove (caar a) (cdar a)) (model-diff (cdr a) b))]
+    [(or (null? a) (> (caar a) (caar b))) (cons (list 'add (caar b) (cdar b)) (model-diff a (cdr b)))]
     [(equal? (cdar a) (cdar b)) (model-diff (cdr a) (cdr b))]
     [else (cons (list 'update (caar a) (cdar a) (cdar b)) (model-diff (cdr a) (cdr b)))]))
 
@@ -99,14 +87,21 @@
 
 ;; Checks several things in order and returns the first that is not 'ok.
 (define (first-failure . results)
-  (let loop ([results results])
-    (cond
-      [(null? results) 'ok]
-      [(eq? (car results) 'ok) (loop (cdr results))]
-      [else (car results)])))
+  (all-ok results (lambda (result) result)))
+
+;; The values `e` returns, as a list, with maps and sets shown as lists.
+(define-syntax vals
+  (syntax-rules ()
+    [(_ e) (call-with-values (lambda () e) (lambda results (map plain results)))]))
+
+(define (plain x)
+  (cond
+    [(ordmap? x) (ordmap->list x)]
+    [(ordset? x) (ordset->list x)]
+    [else x]))
 
 (define (numbered n)
-  (list->ordmap (map (lambda (i) (cons (* i 10) 0)) (range-list 0 n))))
+  (list->ordmap (map (lambda (i) (cons (* i 10) 0)) (range 0 n))))
 
 ;;; Examples from the Rust docs and unit tests
 
@@ -143,7 +138,7 @@
 (check-equal? "remove" (ordmap->list (ordmap-remove small 3)) '((1 . a) (5 . e)))
 (check-equal? "removing a missing key returns the same map" (eq? small (ordmap-remove small 4)) #t)
 (check-equal? "extract"
-              (call-with-values (lambda () (ordmap-extract small 3)) (lambda (entry m) (list entry (ordmap->list m))))
+              (vals (ordmap-extract small 3))
               '((3 . c) ((1 . a) (5 . e))))
 (check-equal? "extract of a missing key"
               (call-with-values (lambda () (ordmap-extract small 4)) (lambda (entry m) (list entry (eq? m small))))
@@ -161,15 +156,9 @@
 (check-equal? "alter leaves a missing key missing"
               (eq? small (ordmap-alter small 2 (lambda (old) (None))))
               #t)
-(check-equal? "without-min"
-              (call-with-values (lambda () (ordmap-without-min small)) (lambda (entry m) (list entry (ordmap-keys m))))
-              '((1 . a) (3 5)))
-(check-equal? "without-max"
-              (call-with-values (lambda () (ordmap-without-max small)) (lambda (entry m) (list entry (ordmap-keys m))))
-              '((5 . e) (1 3)))
-(check-equal? "without-min of an empty map"
-              (call-with-values (lambda () (ordmap-without-min (ordmap))) (lambda (entry m) (list entry (ordmap-length m))))
-              '(#f 0))
+(check-equal? "without-min" (vals (ordmap-without-min small)) '((1 . a) ((3 . c) (5 . e))))
+(check-equal? "without-max" (vals (ordmap-without-max small)) '((5 . e) ((1 . a) (3 . c))))
+(check-equal? "without-min of an empty map" (vals (ordmap-without-min (ordmap))) '(#f ()))
 
 (check-equal? "keys and values" (list (ordmap-keys small) (ordmap-values small)) '((1 3 5) (a c e)))
 (check-equal? "fold runs in ascending order" (ordmap-fold small (lambda (k v acc) (cons k acc)) '()) '(5 3 1))
@@ -221,17 +210,9 @@
               (ordmap->list (ordmap-intersection-with-key (ordmap 1 1 2 2) (ordmap 2 10 3 3) list))
               '((2 2 2 10)))
 
-(check-equal? "split"
-              (call-with-values (lambda () (ordmap-split counting 3)) (lambda (l r) (list (ordmap-keys l) (ordmap-keys r))))
-              '((1 2) (4 5)))
-(check-equal? "split on a missing key"
-              (call-with-values (lambda () (ordmap-split (ordmap 1 1 3 3) 2))
-                                (lambda (l r) (list (ordmap-keys l) (ordmap-keys r))))
-              '((1) (3)))
-(check-equal? "split-lookup"
-              (call-with-values (lambda () (ordmap-split-lookup counting 3))
-                                (lambda (l entry r) (list (ordmap-keys l) entry (ordmap-keys r))))
-              '((1 2) (3 . 4) (4 5)))
+(check-equal? "split" (vals (ordmap-split counting 3)) '(((1 . 2) (2 . 3)) ((4 . 5) (5 . 6))))
+(check-equal? "split on a missing key" (vals (ordmap-split (ordmap 1 1 3 3) 2)) '(((1 . 1)) ((3 . 3))))
+(check-equal? "split-lookup" (vals (ordmap-split-lookup counting 3)) '(((1 . 2) (2 . 3)) (3 . 4) ((4 . 5) (5 . 6))))
 (check-equal? "take" (ordmap-keys (ordmap-take counting 2)) '(1 2))
 (check-equal? "take more than there is" (ordmap-keys (ordmap-take counting 99)) '(1 2 3 4 5))
 (check-equal? "skip" (ordmap-keys (ordmap-skip counting 2)) '(3 4 5))
@@ -246,8 +227,8 @@
 (check-equal? "proper submap" (ordmap-proper-submap? (ordmap 1 'a) left) #t)
 
 (check-equal? "maps built in different orders are equal"
-              (ordmap=? (list->ordmap (map (lambda (i) (cons i i)) (range-list 0 200)))
-                        (list->ordmap (map (lambda (i) (cons i i)) (reverse (range-list 0 200)))))
+              (ordmap=? (list->ordmap (map (lambda (i) (cons i i)) (range 0 200)))
+                        (list->ordmap (map (lambda (i) (cons i i)) (reverse (range 0 200)))))
               #t)
 (check-equal? "maps with different values are not equal" (ordmap=? (ordmap 1 'a) (ordmap 1 'b)) #f)
 (check-equal? "maps with different keys are not equal" (ordmap=? (ordmap 1 'a) (ordmap 2 'a)) #f)
@@ -304,25 +285,17 @@
 (define (diff-shared-structure n)
   (define a (numbered n))
   (define a-list (ordmap->list a))
-  (define keys (ordmap-keys a))
-  (first-failure
-   (all-ok keys
-           (lambda (k)
-             (let ([b (ordmap-insert a k 1)])
-               (first-failure (expect (list 'update k) (model-diff a-list (ordmap->list b)) (ordmap-diff a b))
-                              (expect (list 'update-equal k) #f (ordmap=? a b))))))
-   (all-ok keys
-           (lambda (k)
-             (let ([b (ordmap-remove a k)])
-               (first-failure (expect (list 'remove k) (model-diff a-list (ordmap->list b)) (ordmap-diff a b))
-                              (expect (list 'remove-equal k) #f (ordmap=? a b))))))
-   (all-ok keys
-           (lambda (k)
-             (let ([b (ordmap-insert (ordmap-remove a k) (+ k 5) 7)])
-               (first-failure (expect (list 'remove-insert k) (model-diff a-list (ordmap->list b)) (ordmap-diff a b))
-                              (expect (list 'remove-insert-reversed k)
-                                      (model-diff (ordmap->list b) a-list)
-                                      (ordmap-diff b a))))))))
+  (define (edits-agree what edit)
+    (all-ok (ordmap-keys a)
+            (lambda (k)
+              (let* ([b (edit k)]
+                     [b-list (ordmap->list b)])
+                (first-failure (expect (list what k) (model-diff a-list b-list) (ordmap-diff a b))
+                               (expect (list what 'reversed k) (model-diff b-list a-list) (ordmap-diff b a))
+                               (expect (list what 'equal k) #f (ordmap=? a b)))))))
+  (first-failure (edits-agree 'update (lambda (k) (ordmap-insert a k 1)))
+                 (edits-agree 'remove (lambda (k) (ordmap-remove a k)))
+                 (edits-agree 'remove-insert (lambda (k) (ordmap-insert (ordmap-remove a k) (+ k 5) 7)))))
 
 (check-equal? "diff with shared structure, 17 entries" (diff-shared-structure 17) 'ok)
 (check-equal? "diff with shared structure, 40 entries" (diff-shared-structure 40) 'ok)
@@ -360,7 +333,7 @@
 
 ;; Compares every query against the model for one map.
 (define (queries-agree m model key-space)
-  (define keys (range-list -1 (+ key-space 1)))
+  (define keys (cons -1 (range 0 (+ key-space 1))))
   (first-failure
    (all-ok keys (lambda (k) (expect (list 'try-get k) (model-ref model k) (ordmap-try-get m k))))
    (all-ok keys (lambda (k) (expect (list 'contains? k) (model-has? model k) (ordmap-contains? m k))))
@@ -389,17 +362,14 @@
                       (ordmap-range m #:above k #:to (+ k 7))))))
    (all-ok keys
            (lambda (k)
-             (call-with-values (lambda () (ordmap-split-lookup m k))
-                               (lambda (l entry r)
-                                 (ordmap-check-sane l)
-                                 (ordmap-check-sane r)
-                                 (first-failure
-                                  (expect (list 'split-left k) (filter (lambda (e) (< (car e) k)) model) (ordmap->list l))
-                                  (expect (list 'split-entry k) (if (assoc k model) (assoc k model) #f) entry)
-                                  (expect (list 'split-right k)
-                                          (filter (lambda (e) (> (car e) k)) model)
-                                          (ordmap->list r)))))))
-   (all-ok (range-list 0 (+ 2 (length model)))
+             (let-values ([(l entry r) (ordmap-split-lookup m k)])
+               (ordmap-check-sane l)
+               (ordmap-check-sane r)
+               (first-failure
+                (expect (list 'split-left k) (filter (lambda (e) (< (car e) k)) model) (ordmap->list l))
+                (expect (list 'split-entry k) (assoc k model) entry)
+                (expect (list 'split-right k) (filter (lambda (e) (> (car e) k)) model) (ordmap->list r))))))
+   (all-ok (range 0 (+ 2 (length model)))
            (lambda (n)
              (let ([taken (ordmap-take m n)]
                    [skipped (ordmap-skip m n)])
@@ -486,7 +456,7 @@
 ;; some subtrees and not others.
 (define (diff-after-edits seed size edits)
   (seed! seed)
-  (define a (list->ordmap (map (lambda (i) (cons (* i 3) i)) (range-list 0 size))))
+  (define a (list->ordmap (map (lambda (i) (cons (* i 3) i)) (range 0 size))))
   (let loop ([i 0] [b a])
     (if (< i edits)
         (let ([k (rand (* size 3))])
@@ -498,21 +468,21 @@
                        (expect 'diff-flipped (model-diff (ordmap->list b) (ordmap->list a)) (ordmap-diff b a))
                        (expect 'equal (equal? (ordmap->list a) (ordmap->list b)) (ordmap=? a b))))))
 
-(check-equal? "diff after a few edits to a copy" (all-ok (range-list 0 40) (lambda (seed) (diff-after-edits seed 300 3))) 'ok)
-(check-equal? "diff after many edits to a copy" (all-ok (range-list 0 10) (lambda (seed) (diff-after-edits seed 600 80))) 'ok)
+(check-equal? "diff after a few edits to a copy" (all-ok (range 0 40) (lambda (seed) (diff-after-edits seed 300 3))) 'ok)
+(check-equal? "diff after many edits to a copy" (all-ok (range 0 10) (lambda (seed) (diff-after-edits seed 600 80))) 'ok)
 
 ;;; Larger trees
 
 ;; Grows a tree to three levels and shrinks it back to nothing, checking the
 ;; invariants along the way.
 (define (grow-and-shrink count step)
-  (define keys (map (lambda (i) (modulo (* i step) count)) (range-list 0 count)))
+  (define keys (map (lambda (i) (modulo (* i step) count)) (range 0 count)))
   (define full
     (foldl (lambda (k m) (ordmap-insert m k (* 2 k))) (ordmap) keys))
   (first-failure
    (expect 'length count (ordmap-length full))
    (expect 'sane #t (ordmap-check-sane full))
-   (expect 'keys (range-list 0 count) (ordmap-keys full))
+   (expect 'keys (range 0 count) (ordmap-keys full))
    (all-ok keys (lambda (k) (expect (list 'ref k) (* 2 k) (ordmap-ref full k))))
    (let loop ([m full] [keys keys] [i 0])
      (cond
@@ -543,12 +513,8 @@
 (check-equal? "set insert of a member" (ordset-length (ordset-insert s 5)) 5)
 (check-equal? "set remove" (ordset->list (ordset-remove s 5)) '(1 3 7 9))
 (check-equal? "set remove of a non-member returns the same set" (eq? s (ordset-remove s 4)) #t)
-(check-equal? "set without-min"
-              (call-with-values (lambda () (ordset-without-min s)) (lambda (x rest) (list x (ordset->list rest))))
-              '(1 (3 5 7 9)))
-(check-equal? "set without-max"
-              (call-with-values (lambda () (ordset-without-max s)) (lambda (x rest) (list x (ordset->list rest))))
-              '(9 (1 3 5 7)))
+(check-equal? "set without-min" (vals (ordset-without-min s)) '(1 (3 5 7 9)))
+(check-equal? "set without-max" (vals (ordset-without-max s)) '(9 (1 3 5 7)))
 (check-equal? "set fold" (ordset-fold s + 0) 25)
 (check-equal? "set fold-right" (ordset-fold-right s cons '()) '(1 3 5 7 9))
 (check-equal? "set range" (ordset-range s #:from 3 #:below 9) '(3 5 7))
@@ -559,17 +525,9 @@
 (check-equal? "set intersection" (ordset->list (ordset-intersection s (ordset 3 4 5))) '(3 5))
 (check-equal? "set relative-complement" (ordset->list (ordset-relative-complement s (ordset 3 4 5))) '(1 7 9))
 (check-equal? "set symmetric-difference" (ordset->list (ordset-symmetric-difference s (ordset 3 4 5))) '(1 4 7 9))
-(check-equal? "set split"
-              (call-with-values (lambda () (ordset-split s 5)) (lambda (l r) (list (ordset->list l) (ordset->list r))))
-              '((1 3) (7 9)))
-(check-equal? "set split-member"
-              (call-with-values (lambda () (ordset-split-member s 5))
-                                (lambda (l member? r) (list (ordset->list l) member? (ordset->list r))))
-              '((1 3) #t (7 9)))
-(check-equal? "set split-member on a non-member"
-              (call-with-values (lambda () (ordset-split-member s 4))
-                                (lambda (l member? r) (list (ordset->list l) member? (ordset->list r))))
-              '((1 3) #f (5 7 9)))
+(check-equal? "set split" (vals (ordset-split s 5)) '((1 3) (7 9)))
+(check-equal? "set split-member" (vals (ordset-split-member s 5)) '((1 3) #t (7 9)))
+(check-equal? "set split-member on a non-member" (vals (ordset-split-member s 4)) '((1 3) #f (5 7 9)))
 (check-equal? "set take and skip" (list (ordset->list (ordset-take s 2)) (ordset->list (ordset-skip s 2))) '((1 3) (5 7 9)))
 (check-equal? "set diff" (ordset-diff s (ordset 1 3 4)) '((add 4) (remove 5) (remove 7) (remove 9)))
 (check-equal? "set equality" (list (ordset=? s (ordset 9 7 5 3 1)) (ordset=? s (ordset 1 3))) '(#t #f))
@@ -579,7 +537,7 @@
 (check-equal? "list->ordset" (ordset->list (list->ordset '("b" "a" "b"))) '("a" "b"))
 (check-equal? "set printing" (shown (ordset 2 1)) "#<ordset 1 2>")
 (check-equal? "a large set stays sane"
-              (let ([big (list->ordset (map (lambda (i) (modulo (* i 7919) 3000)) (range-list 0 3000)))])
+              (let ([big (list->ordset (map (lambda (i) (modulo (* i 7919) 3000)) (range 0 3000)))])
                 (list (ordset-check-sane big) (ordset-length big) (ordset-min big) (ordset-max big)))
               '(#t 3000 0 2999))
 

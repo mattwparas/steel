@@ -5266,6 +5266,10 @@ enum KernelUse {
     },
 }
 
+fn malformed_require_builtin<T>(l: &List) -> Result<T> {
+    stop!(ArityMismatch => "require-builtin malformed - follows the pattern (require-builtin \"<module>\") or (require-builtin \"<module>\" as <prefix>"; l.location)
+}
+
 // What `(require-builtin name)` becomes when there's no Rust module by that name:
 // `(require "name")`, or `(require (prefix-in prefix "name"))`, so a Steel module or file
 // can stand in for it
@@ -5706,112 +5710,45 @@ impl<'a> KernelExpander<'a> {
         }
 
         if s == *REQUIRE_BUILTIN && form {
-            match &l.args[1..] {
+            // `(require-builtin name)` or `(require-builtin name as prefix)`, the name a string
+            // or an identifier
+            let (name, span, prefix) = match &l.args[1..] {
                 [ExprKind::Atom(Atom {
                     syn:
                         SyntaxObject {
-                            ty: Datum::StringLiteral(s),
+                            ty: Datum::StringLiteral(name) | Datum::Identifier(name),
                             span,
                             ..
                         },
-                })] => {
-                    // TODO: if it can't be found, the module needs to be marked as `MaybeDylib`
-                    // and use the binds that are listed in the dylib require spec, something like:
-                    // (require-builtin steel/obviouslydylib/sqlite (only-in ... ... ...)) <-
-                    // Then, we can _attempt_ to load the dylib at runtime. If we can't we move on, and
-                    // otherwise we can error if the identifiers are not lining up.
-                    if let Some(module) = self.builtin_modules.get(s.resolve()) {
-                        return Ok(Some(KernelUse::Done(module.to_syntax(None))));
-                    } else {
-                        return Ok(Some(KernelUse::Done(require_instead(s, None, *span))));
-                    }
-                }
-
-                [ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(s),
-                            span,
-                            ..
-                        },
-                })] => {
-                    if let Some(module) = self.builtin_modules.get(s.resolve()) {
-                        return Ok(Some(KernelUse::Done(module.to_syntax(None))));
-                    } else {
-                        return Ok(Some(KernelUse::Done(require_instead(s, None, *span))));
-                    }
-                }
-
-                [ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::StringLiteral(s),
-                            span,
-                            ..
-                        },
-                }), ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(az),
-                            ..
-                        },
-                }), ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(prefix),
-                            ..
-                        },
-                })] if *az == *AS_KEYWORD => {
-                    if let Some(module) = self.builtin_modules.get(s.resolve()) {
-                        return Ok(Some(KernelUse::Done(
-                            module.to_syntax(Some(prefix.resolve())),
-                        )));
-                    } else {
-                        return Ok(Some(KernelUse::Done(require_instead(
-                            s,
-                            Some(*prefix),
-                            *span,
-                        ))));
-                    }
-                }
-
-                [ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(s),
-                            span,
-                            ..
-                        },
-                }), ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(az),
-                            ..
-                        },
-                }), ExprKind::Atom(Atom {
-                    syn:
-                        SyntaxObject {
-                            ty: Datum::Identifier(prefix),
-                            ..
-                        },
-                })] if *az == *AS_KEYWORD => {
-                    if let Some(module) = self.builtin_modules.get(s.resolve()) {
-                        return Ok(Some(KernelUse::Done(
-                            module.to_syntax(Some(prefix.resolve())),
-                        )));
-                    } else {
-                        return Ok(Some(KernelUse::Done(require_instead(
-                            s,
-                            Some(*prefix),
-                            *span,
-                        ))));
-                    }
-                }
-
-                _ => {
-                    stop!(ArityMismatch => "require-builtin malformed - follows the pattern (require-builtin \"<module>\") or (require-builtin \"<module>\" as <prefix>"; l.location)
-                }
-            }
+                }), rest @ ..] => match rest {
+                    [] => (name, span, None),
+                    [ExprKind::Atom(Atom {
+                        syn:
+                            SyntaxObject {
+                                ty: Datum::Identifier(az),
+                                ..
+                            },
+                    }), ExprKind::Atom(Atom {
+                        syn:
+                            SyntaxObject {
+                                ty: Datum::Identifier(prefix),
+                                ..
+                            },
+                    })] if *az == *AS_KEYWORD => (name, span, Some(*prefix)),
+                    _ => malformed_require_builtin(l)?,
+                },
+                _ => malformed_require_builtin(l)?,
+            };
+            // TODO: if it can't be found, the module needs to be marked as `MaybeDylib`
+            // and use the binds that are listed in the dylib require spec, something like:
+            // (require-builtin steel/obviouslydylib/sqlite (only-in ... ... ...)) <-
+            // Then, we can _attempt_ to load the dylib at runtime. If we can't we move on, and
+            // otherwise we can error if the identifiers are not lining up.
+            let expanded = match self.builtin_modules.get(name.resolve()) {
+                Some(module) => module.to_syntax(prefix.as_ref().map(|p| p.resolve())),
+                None => require_instead(name, prefix, *span),
+            };
+            return Ok(Some(KernelUse::Done(expanded)));
         }
 
         Ok(None)

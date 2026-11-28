@@ -4118,11 +4118,9 @@ mod read_datum_tests {
     }
 
     fn port_over(source: impl Read + Send + Sync + 'static) -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::DynReader(Peekable::new(
-                BufReader::new(Box::new(source) as Box<dyn Read + Send + Sync>),
-            ))),
-        }
+        SteelPort::new(SteelPortRepr::DynReader(Peekable::new(BufReader::new(
+            Box::new(source) as Box<dyn Read + Send + Sync>,
+        ))))
     }
 
     fn stream(chunks: &[&'static str], then_block: bool) -> SteelPort {
@@ -4413,11 +4411,7 @@ mod read_datum_tests {
 
         server.set_nonblocking(true).unwrap();
 
-        let port = SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::TcpStream(
-                Peekable::with_deadline(server),
-            )),
-        };
+        let port = SteelPort::new(SteelPortRepr::TcpStream(Peekable::with_deadline(server)));
 
         client.write_all(b"(a b").unwrap();
 

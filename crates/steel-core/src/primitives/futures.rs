@@ -29,7 +29,10 @@ fn future_of<'a>(value: &'a SteelVal, who: &str) -> Result<&'a Gc<FutureResult>>
 }
 
 // Polls `fut` once with `waker`, or gives the value it already finished with
-fn poll_with(fut: &mut Shared<BoxedFutureResult>, waker: &Waker) -> Option<Result<SteelVal>> {
+pub(crate) fn poll_with(
+    fut: &mut Shared<BoxedFutureResult>,
+    waker: &Waker,
+) -> Option<Result<SteelVal>> {
     if let Some(output) = fut.peek() {
         return Some(output.clone());
     }
@@ -211,8 +214,6 @@ pub fn failed_future(args: &[SteelVal]) -> Result<SteelVal> {
 pub struct CompleterState {
     result: Option<Result<SteelVal>>,
     wakers: Vec<Waker>,
-    // Every handle on the completer is gone
-    abandoned: bool,
 }
 
 pub type Held = Arc<Mutex<CompleterState>>;
@@ -250,12 +251,6 @@ impl Future for CompleterFuture {
         if let Some(result) = &state.result {
             return Poll::Ready(result.clone());
         }
-        if state.abandoned {
-            return Poll::Ready(Err(SteelErr::new(
-                ErrorKind::Generic,
-                "the completer of this future was dropped before completing it".to_string(),
-            )));
-        }
         if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
             state.wakers.push(cx.waker().clone());
         }
@@ -269,17 +264,14 @@ struct CompleterHandle(Held);
 
 impl Drop for CompleterHandle {
     fn drop(&mut self) {
-        let wakers = {
-            let mut state = self.0.lock();
-            if state.result.is_some() {
-                return;
-            }
-            state.abandoned = true;
-            core::mem::take(&mut state.wakers)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
+        // Nothing if it was completed
+        finish(
+            &self.0,
+            Err(SteelErr::new(
+                ErrorKind::Generic,
+                "the completer of this future was dropped before completing it".to_string(),
+            )),
+        );
     }
 }
 
@@ -292,9 +284,7 @@ pub struct Completer {
 
 impl Custom for Completer {
     fn gc_visit_children(&self, context: &mut crate::values::closed::MarkAndSweepContext) {
-        if let Some(value) = held_value(&self.handle.0) {
-            context.push_back(value);
-        }
+        // Its future holds the value too
         context.push_back(self.future.clone());
     }
 }
@@ -402,12 +392,7 @@ pub fn completer_done(args: &[SteelVal]) -> Result<SteelVal> {
 
 // The message `future-forward!` sends: `(Ok value)` or `(Err error)`, after a tag if there is one
 fn forwarded(result: Result<SteelVal>, tag: Option<SteelVal>) -> Result<SteelVal> {
-    let result = match result {
-        Ok(value) => SteelResult::<SteelVal, SteelVal>(Ok(value)).into_steelval()?,
-        Err(error) => {
-            SteelResult::<SteelVal, SteelVal>(Err(error.into_steelval()?)).into_steelval()?
-        }
-    };
+    let result = SteelResult::from(result).into_steelval()?;
     Ok(match tag {
         Some(tag) => SteelVal::Pair(Gc::new(crate::values::lists::Pair::cons(tag, result))),
         None => result,
@@ -498,8 +483,6 @@ pub fn future_forward(args: &[SteelVal]) -> Result<SteelVal> {
             stop!(ArityMismatch => "future-forward!: expects a future, a sender and optionally a tag, found {} arguments", args.len())
         }
     };
-    // Checked now rather than when the future finishes
-    crate::steel_vm::vm::threads::check_sender(&sender, "future-forward!")?;
 
     #[cfg(feature = "sync")]
     {

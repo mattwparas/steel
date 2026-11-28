@@ -18,12 +18,9 @@
          root-from-insert
          node-remove
          root-from-remove
-         node-min
-         node-max
-         node-prev
-         node-next
+         node-edge
+         node-closest
          node-fold
-         node-fold-right
          node-fold-range
          node-from-sorted
          node-check-sane
@@ -50,6 +47,13 @@
 
 (define empty-leaf (leaf (immutable-vector) (immutable-vector)))
 
+;; Builds a leaf by evaluating `expr` twice: once with each `v` bound to the
+;; keys of its `node`, and once with each bound to the values.
+(define-syntax leaf-with
+  (syntax-rules ()
+    [(_ ([v node] ...) expr)
+     (leaf (let ([v (leaf-keys node)] ...) expr) (let ([v (leaf-vals node)] ...) expr))]))
+
 ;;; Vector helpers
 
 (define (vec-insert v i x)
@@ -61,9 +65,6 @@
 
 (define (vec-first v)
   (vector-ref v 0))
-
-(define (vec-last v)
-  (vector-ref v (- (vector-length v) 1)))
 
 ;; Binary search over a sorted vector of keys. Returns the index of `key` when
 ;; it is present, and otherwise `-(p + 1)` where `p` is where it would go.
@@ -90,28 +91,26 @@
 
 ;;; Lookup
 
-(define (node-lookup node cmp key default)
+;; The leaf that `key` belongs in.
+(define (find-leaf node cmp key)
   (if (leaf? node)
-      (let ([i (search (leaf-keys node) cmp key)])
-        (if (< i 0)
-            default
-            (vector-ref (leaf-vals node) i)))
-      (node-lookup (vector-ref (branch-children node) (child-index (branch-keys node) cmp key))
-                   cmp
-                   key
-                   default)))
+      node
+      (find-leaf (vector-ref (branch-children node) (child-index (branch-keys node) cmp key))
+                 cmp
+                 key)))
+
+(define (node-lookup node cmp key default)
+  (let* ([found (find-leaf node cmp key)]
+         [i (search (leaf-keys found) cmp key)])
+    (if (< i 0)
+        default
+        (vector-ref (leaf-vals found) i))))
 
 ;; Like `node-lookup`, but returns the stored `(key . value)` pair, or #f.
 (define (node-lookup-entry node cmp key)
-  (if (leaf? node)
-      (let ([i (search (leaf-keys node) cmp key)])
-        (if (< i 0)
-            #f
-            (leaf-entry node i)))
-      (node-lookup-entry (vector-ref (branch-children node)
-                                     (child-index (branch-keys node) cmp key))
-                         cmp
-                         key)))
+  (let* ([found (find-leaf node cmp key)]
+         [i (search (leaf-keys found) cmp key)])
+    (and (>= i 0) (leaf-entry found i))))
 
 (define (leaf-entry node i)
   (cons (vector-ref (leaf-keys node) i) (vector-ref (leaf-vals node) i)))
@@ -119,46 +118,31 @@
 (define (leaf-length node)
   (vector-length (leaf-keys node)))
 
-(define (node-min node)
-  (if (leaf? node)
-      (if (= 0 (leaf-length node))
-          #f
-          (leaf-entry node 0))
-      (node-min (vec-first (branch-children node)))))
+;; Directions are -1 for smaller keys and 1 for larger ones.
 
-(define (node-max node)
-  (if (leaf? node)
-      (if (= 0 (leaf-length node))
-          #f
-          (leaf-entry node (- (leaf-length node) 1)))
-      (node-max (vec-last (branch-children node)))))
+;; The entry with the smallest key for `dir` -1, and the largest for 1. #f
+;; for an empty tree.
+(define (node-edge node dir)
+  (let* ([items (if (leaf? node) (leaf-keys node) (branch-children node))]
+         [i (if (< dir 0) 0 (- (vector-length items) 1))])
+    (if (leaf? node)
+        (and (> (vector-length items) 0) (leaf-entry node i))
+        (node-edge (vector-ref items i) dir))))
 
-;; The entry with the largest key that is <= `key`, or #f.
-(define (node-prev node cmp key)
+;; The entry for `key`, or else the closest one in direction `dir`, or #f.
+(define (node-closest node cmp key dir)
   (if (leaf? node)
-      (let ([i (search (leaf-keys node) cmp key)])
-        (cond
-          [(>= i 0) (leaf-entry node i)]
-          [(> (insertion-point i) 0) (leaf-entry node (- (insertion-point i) 1))]
-          [else #f]))
+      (let* ([i (search (leaf-keys node) cmp key)]
+             [j (cond
+                  [(>= i 0) i]
+                  [(< dir 0) (- (insertion-point i) 1)]
+                  [else (insertion-point i)])])
+        (and (>= j 0) (< j (leaf-length node)) (leaf-entry node j)))
       (let* ([children (branch-children node)]
-             [i (child-index (branch-keys node) cmp key)])
-        (or (node-prev (vector-ref children i) cmp key)
-            (and (> i 0) (node-max (vector-ref children (- i 1))))))))
-
-;; The entry with the smallest key that is >= `key`, or #f.
-(define (node-next node cmp key)
-  (if (leaf? node)
-      (let ([i (search (leaf-keys node) cmp key)])
-        (cond
-          [(>= i 0) (leaf-entry node i)]
-          [(< (insertion-point i) (leaf-length node)) (leaf-entry node (insertion-point i))]
-          [else #f]))
-      (let* ([children (branch-children node)]
-             [i (child-index (branch-keys node) cmp key)])
-        (or (node-next (vector-ref children i) cmp key)
-            (and (< (+ i 1) (vector-length children))
-                 (node-min (vector-ref children (+ i 1))))))))
+             [i (child-index (branch-keys node) cmp key)]
+             [j (+ i dir)])
+        (or (node-closest (vector-ref children i) cmp key dir)
+            (and (>= j 0) (< j (vector-length children)) (node-edge (vector-ref children j) (- dir)))))))
 
 ;;; Insert
 
@@ -177,29 +161,21 @@
   (let* ([keys (leaf-keys node)]
          [vals (leaf-vals node)]
          [i (search keys cmp key)])
-    (cond
-      [(>= i 0)
-       (set-box! replaced (leaf-entry node i))
-       (leaf (immutable-vector-set keys i key) (immutable-vector-set vals i value))]
-      [(>= (vector-length keys) NODE-SIZE)
-       (split-leaf-insert keys vals (insertion-point i) key value)]
-      [else
-       (leaf (vec-insert keys (insertion-point i) key)
-             (vec-insert vals (insertion-point i) value))])))
+    (if (>= i 0)
+        (begin
+          (set-box! replaced (leaf-entry node i))
+          (leaf (immutable-vector-set keys i key) (immutable-vector-set vals i value)))
+        (let* ([p (insertion-point i)]
+               [grown (leaf (vec-insert keys p key) (vec-insert vals p value))])
+          ;; A full leaf splits with the new entry in the left half when it
+          ;; went there, so the half it lands in is the larger one.
+          (if (> (leaf-length grown) NODE-SIZE)
+              (split-leaf grown (if (< p MEDIAN) (+ MEDIAN 1) MEDIAN))
+              grown)))))
 
-(define (split-leaf-insert keys vals i key value)
-  (let ([left-keys (immutable-vector-take keys MEDIAN)]
-        [left-vals (immutable-vector-take vals MEDIAN)]
-        [right-keys (immutable-vector-drop keys MEDIAN)]
-        [right-vals (immutable-vector-drop vals MEDIAN)])
-    (if (< i MEDIAN)
-        (split (leaf (vec-insert left-keys i key) (vec-insert left-vals i value))
-               (vec-first right-keys)
-               (leaf right-keys right-vals))
-        (let ([right-keys (vec-insert right-keys (- i MEDIAN) key)])
-          (split (leaf left-keys left-vals)
-                 (vec-first right-keys)
-                 (leaf right-keys (vec-insert right-vals (- i MEDIAN) value)))))))
+(define (split-leaf node at)
+  (let ([right (leaf-with ([v node]) (immutable-vector-drop v at))])
+    (split (leaf-with ([v node]) (immutable-vector-take v at)) (vec-first (leaf-keys right)) right)))
 
 (define (branch-insert node cmp key value replaced)
   (let* ([keys (branch-keys node)]
@@ -247,7 +223,7 @@
             node
             (begin
               (set-box! removed (leaf-entry node i))
-              (leaf (vec-remove (leaf-keys node) i) (vec-remove (leaf-vals node) i)))))
+              (leaf-with ([v node]) (vec-remove v i)))))
       (let* ([keys (branch-keys node)]
              [children (branch-children node)]
              [i (child-index keys cmp key)]
@@ -311,8 +287,7 @@
   (let* ([left (vector-ref children i)]
          [right (vector-ref children (+ i 1))]
          [merged (if (leaf? left)
-                     (leaf (immutable-vector-append (leaf-keys left) (leaf-keys right))
-                           (immutable-vector-append (leaf-vals left) (leaf-vals right)))
+                     (leaf-with ([l left] [r right]) (immutable-vector-append l r))
                      (branch (immutable-vector-append (immutable-vector-push (branch-keys left)
                                                                              (vector-ref keys i))
                                                       (branch-keys right))
@@ -328,43 +303,35 @@
          [left-len (node-length left)]
          [right-len (node-length right)]
          [n (quotient (abs (- left-len right-len)) 2)])
-    (cond
-      [(= n 0) (branch keys children)]
-      [(leaf? left)
-       (let-values ([(new-left new-right) (if (> left-len right-len)
-                                              (leaves-move-right left right n)
-                                              (leaves-move-left left right n))])
-         (branch (immutable-vector-set keys i (vec-first (leaf-keys new-right)))
-                 (immutable-vector-set (immutable-vector-set children i new-left)
-                                       (+ i 1)
-                                       new-right)))]
-      [else
-       (let-values ([(new-left separator new-right)
-                     (if (> left-len right-len)
-                         (branches-move-right left (vector-ref keys i) right n)
-                         (branches-move-left left (vector-ref keys i) right n))])
-         (branch (immutable-vector-set keys i separator)
-                 (immutable-vector-set (immutable-vector-set children i new-left)
-                                       (+ i 1)
-                                       new-right)))])))
+    (if (= n 0)
+        (branch keys children)
+        (let-values ([(new-left separator new-right)
+                      ((cond
+                         [(leaf? left) (if (> left-len right-len) leaves-move-right leaves-move-left)]
+                         [(> left-len right-len) branches-move-right]
+                         [else branches-move-left])
+                       left
+                       (vector-ref keys i)
+                       right
+                       n)])
+          (branch (immutable-vector-set keys i separator)
+                  (immutable-vector-set (immutable-vector-set children i new-left) (+ i 1) new-right))))))
+
+;; Each move returns the new left node, separator and right node. Between
+;; leaves the separator is the first key on the right, so the old one is unused.
 
 ;; Moves the last `n` entries of `left` to the front of `right`.
-(define (leaves-move-right left right n)
-  (let ([keep (- (leaf-length left) n)])
-    (values (leaf (immutable-vector-take (leaf-keys left) keep)
-                  (immutable-vector-take (leaf-vals left) keep))
-            (leaf (immutable-vector-append (immutable-vector-drop (leaf-keys left) keep)
-                                           (leaf-keys right))
-                  (immutable-vector-append (immutable-vector-drop (leaf-vals left) keep)
-                                           (leaf-vals right))))))
+(define (leaves-move-right left separator right n)
+  (let* ([keep (- (leaf-length left) n)]
+         [new-right (leaf-with ([l left] [r right]) (immutable-vector-append (immutable-vector-drop l keep) r))])
+    (values (leaf-with ([l left]) (immutable-vector-take l keep)) (vec-first (leaf-keys new-right)) new-right)))
 
 ;; Moves the first `n` entries of `right` to the back of `left`.
-(define (leaves-move-left left right n)
-  (values (leaf (immutable-vector-append (leaf-keys left) (immutable-vector-take (leaf-keys right) n))
-                (immutable-vector-append (leaf-vals left)
-                                         (immutable-vector-take (leaf-vals right) n)))
-          (leaf (immutable-vector-drop (leaf-keys right) n)
-                (immutable-vector-drop (leaf-vals right) n))))
+(define (leaves-move-left left separator right n)
+  (let ([new-right (leaf-with ([r right]) (immutable-vector-drop r n))])
+    (values (leaf-with ([l left] [r right]) (immutable-vector-append l (immutable-vector-take r n)))
+            (vec-first (leaf-keys new-right))
+            new-right)))
 
 ;; Moves the last `n` children of `left` to the front of `right`. The
 ;; separator between the two rotates through the parent: the old one moves
@@ -396,35 +363,23 @@
 
 ;;; Folds
 
-;; Calls `(f key value acc)` on every entry in ascending key order.
-(define (node-fold node f acc)
-  (if (leaf? node)
-      (let ([keys (leaf-keys node)]
-            [vals (leaf-vals node)])
-        (let loop ([i 0] [acc acc])
-          (if (< i (vector-length keys))
-              (loop (+ i 1) (f (vector-ref keys i) (vector-ref vals i) acc))
-              acc)))
-      (let ([children (branch-children node)])
-        (let loop ([i 0] [acc acc])
-          (if (< i (vector-length children))
-              (loop (+ i 1) (node-fold (vector-ref children i) f acc))
-              acc)))))
-
-;; Calls `(f key value acc)` on every entry in descending key order.
-(define (node-fold-right node f acc)
-  (if (leaf? node)
-      (let ([keys (leaf-keys node)]
-            [vals (leaf-vals node)])
-        (let loop ([i (- (vector-length keys) 1)] [acc acc])
-          (if (>= i 0)
-              (loop (- i 1) (f (vector-ref keys i) (vector-ref vals i) acc))
-              acc)))
-      (let ([children (branch-children node)])
-        (let loop ([i (- (vector-length children) 1)] [acc acc])
-          (if (>= i 0)
-              (loop (- i 1) (node-fold-right (vector-ref children i) f acc))
-              acc)))))
+;; Calls `(f key value acc)` on every entry, in ascending key order for `dir`
+;; 1 and descending for -1.
+(define (node-fold node f acc dir)
+  (let* ([items (if (leaf? node) (leaf-keys node) (branch-children node))]
+         [n (vector-length items)]
+         [start (if (< dir 0) (- n 1) 0)]
+         [stop (if (< dir 0) -1 n)])
+    (if (leaf? node)
+        (let ([vals (leaf-vals node)])
+          (let loop ([i start] [acc acc])
+            (if (= i stop)
+                acc
+                (loop (+ i dir) (f (vector-ref items i) (vector-ref vals i) acc)))))
+        (let loop ([i start] [acc acc])
+          (if (= i stop)
+              acc
+              (loop (+ i dir) (node-fold (vector-ref items i) f acc dir)))))))
 
 ;; Whether `key` is above a lower bound. `kind` is 'unbounded, 'included or
 ;; 'excluded.
@@ -445,7 +400,7 @@
 ;; being checked for subtrees that are entirely inside them.
 (define (node-fold-range node cmp low low-kind high high-kind f acc)
   (cond
-    [(and (eq? low-kind 'unbounded) (eq? high-kind 'unbounded)) (node-fold node f acc)]
+    [(and (eq? low-kind 'unbounded) (eq? high-kind 'unbounded)) (node-fold node f acc 1)]
     [(leaf? node)
      (let ([keys (leaf-keys node)]
            [vals (leaf-vals node)])
@@ -495,58 +450,38 @@
 (define (ceiling-quotient a b)
   (quotient (+ a (- b 1)) b))
 
-;; Takes the first `n` items of a list. Returns them as an immutable vector,
-;; along with the rest of the list.
-(define (take-vector lst n)
-  (let loop ([i 0] [lst lst] [acc '()])
-    (if (< i n)
-        (loop (+ i 1) (cdr lst) (cons (car lst) acc))
-        (values (list->vector (reverse acc)) lst))))
-
 ;; Builds a tree in O(n) from `count` entries, given as a list of
 ;; `(key . value)` pairs that is already sorted by key with no duplicates.
 ;; Returns the root, or #f for no entries.
 (define (node-from-sorted entries count)
   (if (= count 0)
       #f
-      (let loop ([level (build-leaves entries count)])
+      (let loop ([level (build-level entries NODE-SIZE leaf)])
         (if (null? (cdr level))
             (cdar level)
-            (loop (build-branches level))))))
+            (loop (build-level level
+                               (+ NODE-SIZE 1)
+                               (lambda (keys children)
+                                 (branch (immutable-vector-drop keys 1) children))))))))
 
-;; Each level is built as a list of `(min-key . node)` pairs, since the
-;; separator to the left of a node is the smallest key under it.
-(define (build-leaves entries count)
-  (let loop ([sizes (even-sizes count (ceiling-quotient count NODE-SIZE))] [entries entries] [acc '()])
-    (if (null? sizes)
-        (reverse acc)
-        (let-values ([(chunk rest) (take-vector entries (car sizes))])
-          (loop (cdr sizes)
-                rest
-                (cons (cons (car (vec-first chunk))
-                            (leaf (vector-map-immutable car chunk)
-                                  (vector-map-immutable cdr chunk)))
-                      acc))))))
-
-(define (build-branches level)
-  (let* ([count (length level)]
-         [sizes (even-sizes count (ceiling-quotient count (+ NODE-SIZE 1)))])
-    (let loop ([sizes sizes] [level level] [acc '()])
+;; Groups a list of `(key . item)` pairs into nodes of at most `fan-out`
+;; items, made by `(make keys items)`. Each level is built as a list of
+;; `(min-key . node)` pairs, since the separator to the left of a node is the
+;; smallest key under it.
+(define (build-level pairs fan-out make)
+  (let ([count (length pairs)])
+    (let loop ([sizes (even-sizes count (ceiling-quotient count fan-out))] [pairs pairs] [acc '()])
       (if (null? sizes)
           (reverse acc)
-          (let-values ([(chunk rest) (take-vector level (car sizes))])
-            (loop (cdr sizes)
-                  rest
-                  (cons (cons (car (vec-first chunk))
-                              (branch (immutable-vector-drop (vector-map-immutable car chunk) 1)
-                                      (vector-map-immutable cdr chunk)))
-                        acc)))))))
-
-(define (vector-map-immutable f v)
-  (let loop ([i (- (vector-length v) 1)] [acc '()])
-    (if (>= i 0)
-        (loop (- i 1) (cons (f (vector-ref v i)) acc))
-        (list->vector acc))))
+          ;; The builtin `take` is far slower than this loop.
+          (let chunk ([n (car sizes)] [pairs pairs] [keys '()] [items '()])
+            (if (> n 0)
+                (chunk (- n 1) (cdr pairs) (cons (caar pairs) keys) (cons (cdar pairs) items))
+                (let ([keys (reverse keys)])
+                  (loop (cdr sizes)
+                        pairs
+                        (cons (cons (car keys) (make (list->vector keys) (list->vector (reverse items))))
+                              acc)))))))))
 
 ;;; Cursors
 
@@ -661,10 +596,10 @@
               (let ([child (vector-ref children i)])
                 (check (= (node-height child) (- height 1)) "children are not all at the same level")
                 (when (> i 0)
-                  (check (>= (cmp (car (node-min child)) (vector-ref keys (- i 1))) 0)
+                  (check (>= (cmp (car (node-edge child -1)) (vector-ref keys (- i 1))) 0)
                          "child holds a key below its left separator"))
                 (when (< i (vector-length keys))
-                  (check (< (cmp (car (node-max child)) (vector-ref keys i)) 0)
+                  (check (< (cmp (car (node-edge child 1)) (vector-ref keys i)) 0)
                          "child holds a key at or above its right separator"))
                 (loop (+ i 1) (+ total (node-check-sane child cmp #f))))
               total)))))

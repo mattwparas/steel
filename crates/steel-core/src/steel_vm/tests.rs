@@ -1116,13 +1116,9 @@ mod expansion_tests {
 
 #[cfg(test)]
 mod builtin_reference_tests {
+    use super::run;
     use crate::steel_vm::engine::Engine;
     use crate::SteelVal;
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
 
     #[test]
     fn program_uses_its_own_car_defined_after_the_use() {
@@ -1183,6 +1179,7 @@ mod builtin_reference_tests {
 
 #[cfg(test)]
 mod host_function_call_tests {
+    use super::run;
     use crate::steel_vm::engine::Engine;
     use crate::steel_vm::register_fn::RegisterFn;
 
@@ -1203,11 +1200,6 @@ mod host_function_call_tests {
             )
             .unwrap();
         engine
-    }
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
     }
 
     #[test]
@@ -1254,6 +1246,7 @@ mod host_function_call_tests {
 
 #[cfg(test)]
 mod typed_host_call_tests {
+    use super::run;
     use crate::steel_vm::builtin::BuiltInModule;
     use crate::steel_vm::engine::Engine;
     use crate::steel_vm::register_fn::RegisterFn;
@@ -1306,11 +1299,6 @@ mod typed_host_call_tests {
         engine
     }
 
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
-
     #[test]
     fn typed_results_and_arguments() {
         let mut engine = engine();
@@ -1343,12 +1331,8 @@ mod typed_host_call_tests {
 
 #[cfg(test)]
 mod prefixed_builtin_tests {
+    use super::run;
     use crate::steel_vm::engine::Engine;
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
 
     #[test]
     fn prefixed_prelude_name_in_a_later_compile() {
@@ -1418,6 +1402,7 @@ mod exported_macro_quote_tests {
 
 #[cfg(test)]
 mod set_after_compile_tests {
+    use super::run;
     use crate::steel_vm::engine::Engine;
 
     fn engine() -> Engine {
@@ -1426,11 +1411,6 @@ mod set_after_compile_tests {
             crate::steel_vm::vm::jit::jit_background_enabled(),
         );
         Engine::new()
-    }
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
     }
 
     const WARM: &str = "(define (warm n) (if (= n 0) 0 (begin (g 1) (warm (- n 1)))))
@@ -1518,6 +1498,29 @@ mod set_after_compile_tests {
         assert!(engine.run("(set! f (lambda (x) 0))").is_err());
         assert_eq!(run(&mut engine, "(list (f 1) (g 1))"), "(2 2)");
     }
+}
+
+// The last value `src` gives, printed
+#[cfg(test)]
+fn run(engine: &mut crate::steel_vm::engine::Engine, src: &str) -> String {
+    let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
+    values.last().unwrap().to_string()
+}
+
+// The error `src` raises, printed
+#[cfg(test)]
+fn error(engine: &mut crate::steel_vm::engine::Engine, src: &str) -> String {
+    engine
+        .compile_and_run_raw_program(src.to_string())
+        .unwrap_err()
+        .to_string()
+}
+
+// That `src` raises an error mentioning `needle`
+#[cfg(test)]
+fn assert_error(engine: &mut crate::steel_vm::engine::Engine, src: &str, needle: &str) {
+    let err = error(engine, src);
+    assert!(err.contains(needle), "{err}");
 }
 
 #[cfg(test)]
@@ -2025,12 +2028,8 @@ mod source_gc_tests {
 
 #[cfg(test)]
 mod unified_require_tests {
+    use super::run;
     use crate::steel_vm::{builtin::BuiltInModule, engine::Engine, register_fn::RegisterFn};
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
 
     fn with_host_module() -> Engine {
         let mut engine = Engine::new();
@@ -2136,12 +2135,8 @@ mod unified_require_tests {
 
 #[cfg(test)]
 mod globals_since_tests {
+    use super::run;
     use crate::steel_vm::engine::Engine;
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
 
     #[test]
     fn lists_what_an_eval_string_defined() {
@@ -2217,19 +2212,8 @@ mod globals_since_tests {
 
 #[cfg(test)]
 mod module_exports_tests {
+    use super::{assert_error, run};
     use crate::steel_vm::{builtin::BuiltInModule, engine::Engine, register_fn::RegisterFn};
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
-
-    fn error(engine: &mut Engine, src: &str) -> String {
-        engine
-            .compile_and_run_raw_program(src.to_string())
-            .unwrap_err()
-            .to_string()
-    }
 
     // The repository's cogs, as a search directory
     fn with_cogs() -> Engine {
@@ -2258,8 +2242,11 @@ mod module_exports_tests {
     fn a_module_not_loaded_is_an_error() {
         // Found, but nothing required it, and module->exports doesn't load it
         let mut engine = with_cogs();
-        let err = error(&mut engine, "(module->exports \"http/chars.scm\")");
-        assert!(err.contains("is not loaded"), "{err}");
+        assert_error(
+            &mut engine,
+            "(module->exports \"http/chars.scm\")",
+            "is not loaded",
+        );
         assert!(engine
             .compile_and_run_raw_program("(module->exports \"http/chars.scm\")".to_string())
             .is_err());
@@ -2268,8 +2255,11 @@ mod module_exports_tests {
     #[test]
     fn a_module_that_does_not_exist_is_an_error() {
         let mut engine = Engine::new();
-        let err = error(&mut engine, "(module->exports \"no/such/module.scm\")");
-        assert!(err.contains("Module not found"), "{err}");
+        assert_error(
+            &mut engine,
+            "(module->exports \"no/such/module.scm\")",
+            "Module not found",
+        );
     }
 
     #[test]
@@ -2296,27 +2286,19 @@ mod module_exports_tests {
             "w31/unused".to_string(),
             "(provide x) (define x 1)".to_string(),
         );
-        let err = error(&mut engine, "(module->exports \"w31/unused\")");
-        assert!(err.contains("is not loaded"), "{err}");
+        assert_error(
+            &mut engine,
+            "(module->exports \"w31/unused\")",
+            "is not loaded",
+        );
     }
 }
 
 #[cfg(test)]
 mod futures_tests {
+    use super::{assert_error, run};
     use crate::steel_vm::engine::Engine;
     use crate::steel_vm::register_fn::RegisterFn;
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
-
-    fn error(engine: &mut Engine, src: &str) -> String {
-        engine
-            .compile_and_run_raw_program(src.to_string())
-            .unwrap_err()
-            .to_string()
-    }
 
     #[test]
     fn future_poll_tells_pending_from_false() {
@@ -2380,26 +2362,29 @@ mod futures_tests {
             ),
             "(#true #false #true #false #true 1)"
         );
-        let err = error(
+        assert_error(
             &mut engine,
             "(define e (make-completer))
              (complete-with-error! e \"it broke\")
              (block-on (completer-future e))",
+            "it broke",
         );
-        assert!(err.contains("it broke"), "{err}");
-        let err = error(&mut engine, "(block-on (failed-future \"no luck\"))");
-        assert!(err.contains("no luck"), "{err}");
+        assert_error(
+            &mut engine,
+            "(block-on (failed-future \"no luck\"))",
+            "no luck",
+        );
     }
 
     #[test]
     fn a_dropped_completer_fails_its_future() {
         let mut engine = Engine::new();
-        let err = error(
+        assert_error(
             &mut engine,
             "(define f ((lambda () (completer-future (make-completer)))))
              (block-on f 2000 'timed-out)",
+            "dropped before completing",
         );
-        assert!(err.contains("dropped before completing"), "{err}");
     }
 
     #[test]
@@ -2428,8 +2413,11 @@ mod futures_tests {
             .replace("(failed first)", "(first failed)"),
             "((first failed) 1 #true (late . (Ok finally)) (Ok 2))"
         );
-        let err = error(&mut engine, "(future-forward! (ready-future 1) 10)");
-        assert!(err.contains("sending end of a channel"), "{err}");
+        assert_error(
+            &mut engine,
+            "(future-forward! (ready-future 1) 10)",
+            "sending end of a channel",
+        );
     }
 
     #[test]
@@ -2443,11 +2431,11 @@ mod futures_tests {
             ),
             "3"
         );
-        let err = error(
+        assert_error(
             &mut engine,
             "(block-on (spawn-future (lambda () (error \"thread failed\"))))",
+            "thread failed",
         );
-        assert!(err.contains("thread failed"), "{err}");
     }
 
     #[test]
@@ -2533,19 +2521,8 @@ mod futures_tests {
 
 #[cfg(test)]
 mod custom_port_tests {
+    use super::{assert_error, run};
     use crate::steel_vm::engine::Engine;
-
-    fn run(engine: &mut Engine, src: &str) -> String {
-        let values = engine.compile_and_run_raw_program(src.to_string()).unwrap();
-        values.last().unwrap().to_string()
-    }
-
-    fn error(engine: &mut Engine, src: &str) -> String {
-        engine
-            .compile_and_run_raw_program(src.to_string())
-            .unwrap_err()
-            .to_string()
-    }
 
     // An input port giving out `chunks` (byte vectors) one per read-in
     const CHUNKED: &str = "
@@ -2606,24 +2583,21 @@ mod custom_port_tests {
     #[test]
     fn bad_read_in_results_and_peek() {
         let mut engine = Engine::new();
-        let err = error(
+        assert_error(
             &mut engine,
             "(read-char (make-input-port 'bad (lambda (buffer) 0) #f #f))",
+            "read-in: expected the number of bytes",
         );
-        assert!(
-            err.contains("read-in: expected the number of bytes"),
-            "{err}"
-        );
-        let err = error(
+        assert_error(
             &mut engine,
             "(read-char (make-input-port 'bad (lambda (buffer) 99999) #f #f))",
+            "more than the 4096 bytes",
         );
-        assert!(err.contains("more than the 4096 bytes"), "{err}");
-        let err = error(
+        assert_error(
             &mut engine,
             "(make-input-port 'bad (lambda (buffer) 0) (lambda (b s e) 0) #f)",
+            "peek must be #f",
         );
-        assert!(err.contains("peek must be #f"), "{err}");
     }
 
     // An output port collecting what write-out gets, as a string, taking at most `most` bytes
@@ -2707,15 +2681,21 @@ mod custom_port_tests {
         let mut engine = Engine::new();
         run(&mut engine, COLLECTING);
         run(&mut engine, CHUNKED);
-        let err = error(
+        assert_error(
             &mut engine,
             "(define out (collecting-port 1000)) (close-input-port out)",
+            "expected an input port",
         );
-        assert!(err.contains("expected an input port"), "{err}");
-        let err = error(&mut engine, "(close-output-port (chunked-port '()))");
-        assert!(err.contains("expected an output port"), "{err}");
-        let err = error(&mut engine, "(flush-output-port (chunked-port '()))");
-        assert!(err.contains("expected an open output port"), "{err}");
+        assert_error(
+            &mut engine,
+            "(close-output-port (chunked-port '()))",
+            "expected an output port",
+        );
+        assert_error(
+            &mut engine,
+            "(flush-output-port (chunked-port '()))",
+            "expected an open output port",
+        );
         assert_eq!(
             run(
                 &mut engine,
@@ -2739,13 +2719,10 @@ mod custom_port_tests {
             ),
             "\"abc\""
         );
-        let err = error(
+        assert_error(
             &mut engine,
             "(write-string \"x\" (make-output-port 'bad #f (lambda (b s e n? e?) 0) #f))",
-        );
-        assert!(
-            err.contains("write-out: expected the number of bytes"),
-            "{err}"
+            "write-out: expected the number of bytes",
         );
     }
 

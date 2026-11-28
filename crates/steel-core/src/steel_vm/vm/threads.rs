@@ -962,20 +962,15 @@ pub fn channels_receiver(value: &SteelVal) -> Result<SteelVal> {
     Channels::as_ref(value).map(|x| x.receiver())
 }
 
-// An error unless `sender` is the sending end of a channel
-pub(crate) fn check_sender(sender: &SteelVal, who: &str) -> Result<()> {
-    SteelSender::as_ref(sender).map(|_| ()).map_err(|_| {
-        crate::rerrs::SteelErr::new(
-            crate::rerrs::ErrorKind::TypeMismatch,
-            format!("{who}: expected the sending end of a channel, found: {sender}"),
-        )
-    })
-}
-
 // Keeps `future` where a collection finds it until `send_forwarded` is called with the number
 // this returns
 pub(crate) fn hold_forwarded(sender: &SteelVal, future: SteelVal) -> Result<u64> {
-    let sender = SteelSender::as_ref(sender)?;
+    let sender = SteelSender::as_ref(sender).map_err(|_| {
+        crate::rerrs::SteelErr::new(
+            crate::rerrs::ErrorKind::TypeMismatch,
+            format!("future-forward!: expected the sending end of a channel, found: {sender}"),
+        )
+    })?;
     let mut in_transit = sender.in_transit.lock().unwrap();
     let held = in_transit.next;
     in_transit.next += 1;

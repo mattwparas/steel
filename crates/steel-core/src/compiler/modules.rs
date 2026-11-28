@@ -3471,7 +3471,8 @@ fn rust_module_source(module: &crate::steel_vm::builtin::BuiltInModule) -> Strin
 // spec as found
 fn find_in_dir(dir: &Path, spec: &str) -> Option<(PathBuf, String)> {
     let path = dir.join(spec);
-    if path.exists() {
+    // A file, so a directory `foo/` beside `foo.scm` doesn't hide it
+    if path.is_file() {
         return Some((path, spec.to_string()));
     }
     if Path::new(spec).extension().is_none() {
@@ -3500,16 +3501,13 @@ fn resolve_require_spec<'b>(
     s: &str,
     span: Span,
 ) -> Result<(PathOrBuiltIn, Option<(Found<'b>, String)>)> {
-    if let Some(lib) = BUILT_INS.iter().cloned().find(|x| x.0 == s) {
-        return Ok((PathOrBuiltIn::BuiltIn(lib.0.into()), None));
-    }
-
-    if custom_builtins.contains_key(s) || module_resolvers.iter().any(|x| x.exists(s)) {
-        return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
-    }
-
-    // A Rust module, which `load_requires` wraps in a Steel one
-    if builtin_modules.get(s).is_some() {
+    // The stdlib, a module registered from Steel source or by a resolver, or a Rust module,
+    // which `load_requires` wraps in a Steel one
+    if BUILT_INS.iter().any(|x| x.0 == s)
+        || custom_builtins.contains_key(s)
+        || module_resolvers.iter().any(|x| x.exists(s))
+        || builtin_modules.get(s).is_some()
+    {
         return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
     }
 
@@ -7888,6 +7886,13 @@ mod resolve_require_spec_tests {
         .unwrap();
         assert_eq!(path, try_canonicalize(src("values/mod.rs")));
         assert_eq!(how, "beside: mod.rs");
+    }
+
+    #[test]
+    fn a_directory_is_not_a_module() {
+        // scheme/modules/ is a directory, so `foo/` beside `foo.scm` doesn't hide it
+        let builtins = ModuleContainer::with_expected_capacity();
+        assert!(resolve(&src("scheme/kernel.scm"), &builtins, &[], &None, "modules").is_err());
     }
 
     #[test]

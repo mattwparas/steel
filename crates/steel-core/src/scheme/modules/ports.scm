@@ -48,6 +48,14 @@
          flush-output-port
          #%refilling)
 
+;; A procedure of an optional input port, the current input port without one
+(define-syntax input-port-case
+  (syntax-rules ()
+    [(_ port body)
+     (case-lambda
+       [() (let ([port (current-input-port)]) body)]
+       [(port) body])]))
+
 ;;;;;; Ports made from Steel procedures
 
 ;; Asks the `read-in` of a port made by `make-input-port` for more to read
@@ -274,9 +282,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-port-to-string
-  (case-lambda
-    [() (read-port-to-string (current-input-port))]
-    [(port) (#%waiting-read port #%read-port-to-string #%read-port-to-string*)]))
+  (input-port-case port (#%waiting-read port #%read-port-to-string #%read-port-to-string*)))
 
 ;;@doc
 ;; Reads the entire content of an input port into a string, without waiting.
@@ -285,9 +291,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-port-to-string*
-  (case-lambda
-    [() (#%read-port-to-string* (current-input-port))]
-    [(port) (#%read-port-to-string* port)]))
+  (input-port-case port (#%read-port-to-string* port)))
 
 ;;@doc
 ;; Alias of `read-port-to-string`.
@@ -304,9 +308,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-port-to-bytes
-  (case-lambda
-    [() (read-port-to-bytes (current-input-port))]
-    [(port) (#%waiting-read port #%read-port-to-bytes #%read-port-to-bytes*)]))
+  (input-port-case port (#%waiting-read port #%read-port-to-bytes #%read-port-to-bytes*)))
 
 ;;@doc
 ;; Reads the entire content of an input port into a byte vector, without waiting.
@@ -315,9 +317,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-port-to-bytes*
-  (case-lambda
-    [() (#%read-port-to-bytes* (current-input-port))]
-    [(port) (#%read-port-to-bytes* port)]))
+  (input-port-case port (#%read-port-to-bytes* port)))
 
 ;;@doc
 ;; Alias of `read-port-to-bytes`.
@@ -334,9 +334,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-line
-  (case-lambda
-    [() (read-line (current-input-port))]
-    [(port) (#%waiting-read port #%read-line #%read-line*)]))
+  (input-port-case port (#%waiting-read port #%read-line #%read-line*)))
 
 ;;@doc
 ;; Reads a line from an input port, without waiting.
@@ -345,9 +343,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-line*
-  (case-lambda
-    [() (#%read-line* (current-input-port))]
-    [(port) (#%read-line* port)]))
+  (input-port-case port (#%read-line* port)))
 
 ;;@doc
 ;; Reads a single byte from an input port.
@@ -356,9 +352,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-byte
-  (case-lambda
-    [() (#%refilling (current-input-port) #%read-byte)]
-    [(port) (#%refilling port #%read-byte)]))
+  (input-port-case port (#%refilling port #%read-byte)))
 
 ;;@doc
 ;; Alias of `read-byte`.
@@ -371,9 +365,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define peek-byte
-  (case-lambda
-    [() (#%refilling (current-input-port) #%peek-byte)]
-    [(port) (#%refilling port #%peek-byte)]))
+  (input-port-case port (#%refilling port #%peek-byte)))
 
 ;;@doc
 ;; Alias of `peek-byte`.
@@ -484,9 +476,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-char
-  (case-lambda
-    [() (#%refilling (current-input-port) #%read-char)]
-    [(port) (#%refilling port #%read-char)]))
+  (input-port-case port (#%refilling port #%read-char)))
 
 ;;@doc
 ;; Peeks the next character from an input port.
@@ -495,9 +485,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define peek-char
-  (case-lambda
-    [() (#%refilling (current-input-port) #%peek-char)]
-    [(port) (#%refilling port #%peek-char)]))
+  (input-port-case port (#%refilling port #%peek-char)))
 
 ;;@doc
 ;; Calls the given *proc* with the *port*.

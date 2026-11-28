@@ -41,14 +41,39 @@ fn runs(pairs: &[(u32, u32)]) -> Vec<(u32, u16, u8, i32)> {
     out
 }
 
-fn write_runs(out: &mut String, name: &str, doc: &str, pairs: &[(u32, u32)]) {
-    let runs = runs(pairs);
-    writeln!(out, "// {doc}: {} characters in {} runs", pairs.len(), runs.len()).unwrap();
-    writeln!(out, "pub(crate) static {name}: &[Run] = &[").unwrap();
-    for (start, count, step, delta) in runs {
-        writeln!(out, "    ({start:#x}, {count}, {step}, {delta}),").unwrap();
+// Writes `items` as the static `decl`, several to a line
+fn write_table(
+    out: &mut String,
+    comment: &str,
+    decl: &str,
+    items: impl IntoIterator<Item = String>,
+) {
+    writeln!(
+        out,
+        "// {comment}\n#[rustfmt::skip]\npub(crate) static {decl} = &["
+    )
+    .unwrap();
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && line.len() + item.len() > 96 {
+            writeln!(out, "   {line}").unwrap();
+            line.clear();
+        }
+        write!(line, " {item},").unwrap();
+    }
+    if !line.is_empty() {
+        writeln!(out, "   {line}").unwrap();
     }
     writeln!(out, "];\n").unwrap();
+}
+
+fn write_runs(out: &mut String, name: &str, doc: &str, pairs: &[(u32, u32)]) {
+    let runs = runs(pairs);
+    let comment = format!("{doc}: {} characters in {} runs", pairs.len(), runs.len());
+    let items = runs
+        .iter()
+        .map(|(start, count, step, delta)| format!("({start:#x}, {count}, {step}, {delta})"));
+    write_table(out, &comment, &format!("{name}: &[Run]"), items);
 }
 
 fn generate() {
@@ -67,12 +92,13 @@ fn generate() {
         if mapped != c {
             upper.push((u, mapped as u32));
         }
-        let mapped = cm.simple_lowercase(c);
-        if mapped != c {
-            lower.push((u, mapped as u32));
+        let lowered = cm.simple_lowercase(c);
+        if lowered != c {
+            lower.push((u, lowered as u32));
         }
+        // Folding is mostly lowercasing, so only where it isn't
         let simple = cm.simple_fold(c);
-        if simple != c {
+        if simple != lowered {
             fold.push((u, simple as u32));
         }
         let s = c.to_string();
@@ -87,6 +113,18 @@ fn generate() {
             }
         }
     }
+    // Every script's digits are a block of ten from its zero
+    let zeros: Vec<u32> = digits
+        .iter()
+        .flat_map(|&(a, b)| {
+            assert_eq!(
+                (b - a + 1) % 10,
+                0,
+                "Nd range {a:#x}..={b:#x} isn't blocks of ten"
+            );
+            (a..=b).step_by(10)
+        })
+        .collect();
 
     let mut out = String::new();
     writeln!(
@@ -96,38 +134,53 @@ fn generate() {
     )
     .unwrap();
     writeln!(out, "use crate::Run;\n").unwrap();
-    write_runs(&mut out, "SIMPLE_UPPER", "Simple uppercase mappings", &upper);
-    write_runs(&mut out, "SIMPLE_LOWER", "Simple lowercase mappings", &lower);
-    write_runs(&mut out, "SIMPLE_FOLD", "Simple case folding", &fold);
-
-    writeln!(
-        out,
-        "// Full folds that aren't the simple fold: {} characters",
-        full.len()
-    )
-    .unwrap();
-    writeln!(out, "pub(crate) static FULL_FOLD: &[(u32, &str)] = &[").unwrap();
-    for (c, s) in &full {
-        writeln!(out, "    ({c:#x}, {s:?}),").unwrap();
-    }
-    writeln!(out, "];\n").unwrap();
-
-    writeln!(out, "// General category Nd: {} ranges", digits.len()).unwrap();
-    writeln!(out, "pub(crate) static DECIMAL_DIGITS: &[(u32, u32)] = &[").unwrap();
-    for (a, b) in &digits {
-        writeln!(out, "    ({a:#x}, {b:#x}),").unwrap();
-    }
-    writeln!(out, "];").unwrap();
+    write_runs(
+        &mut out,
+        "SIMPLE_UPPER",
+        "Simple uppercase mappings",
+        &upper,
+    );
+    write_runs(
+        &mut out,
+        "SIMPLE_LOWER",
+        "Simple lowercase mappings",
+        &lower,
+    );
+    write_runs(
+        &mut out,
+        "FOLD_NOT_LOWER",
+        "Simple case folds that aren't the simple lowercase",
+        &fold,
+    );
+    write_table(
+        &mut out,
+        &format!(
+            "Full folds that aren't the simple fold: {} characters",
+            full.len()
+        ),
+        "FULL_FOLD: &[(u32, &str)]",
+        full.iter().map(|(c, s)| format!("({c:#x}, {s:?})")),
+    );
+    write_table(
+        &mut out,
+        &format!(
+            "General category Nd: the zeros of {} blocks of ten",
+            zeros.len()
+        ),
+        "DIGIT_ZEROS: &[u32]",
+        zeros.iter().map(|z| format!("{z:#x}")),
+    );
+    let out = out.trim_end().to_string() + "\n";
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/tables.rs");
     std::fs::write(path, out).unwrap();
     println!(
-        "wrote {path}: upper {}, lower {}, fold {}, full {}, digit ranges {}",
+        "wrote {path}: upper {}, lower {}, folds not lowercase {}, full {}, digit blocks {}",
         upper.len(),
         lower.len(),
         fold.len(),
         full.len(),
-        digits.len()
+        zeros.len()
     );
 }
 
@@ -167,7 +220,10 @@ fn check() {
         let s: String = chunk.iter().collect();
         if steel_unicode::fold_string(&s) != cm.fold_string(&s) {
             failures += 1;
-            eprintln!("fold_string differs for a string starting U+{:04X}", chunk[0] as u32);
+            eprintln!(
+                "fold_string differs for a string starting U+{:04X}",
+                chunk[0] as u32
+            );
         }
     }
     for s in ["", "abc", "ABC xyz 123", "Straße", "ΣΑΣ", "İstanbul", "ﬃ"] {

@@ -678,7 +678,11 @@ impl VisitorMutRef for Phase1Expander<'_> {
                 // The reader writes the core forms' names as keywords. One a phase 1 binding
                 // of its name hides is that binding's, as an identifier: a variable, a local,
                 // or a macro from a module required for syntax, which all shadow the language.
-                if let Some(head) = l.args.first_mut().and_then(ExprKind::atom_syntax_object_mut) {
+                if let Some(head) = l
+                    .args
+                    .first_mut()
+                    .and_then(ExprKind::atom_syntax_object_mut)
+                {
                     if let Some(name) = head.ty.core_name().filter(|_| !head.unresolved) {
                         let name = InternedString::from(name);
                         // The language's own macro for the form is the form
@@ -701,8 +705,8 @@ impl VisitorMutRef for Phase1Expander<'_> {
                 {
                     // A local or phase 1 variable of the same name hides the macro, as the
                     // module's bindings shadow its language, unless a template wrote it
-                    let hidden = !template
-                        && (self.is_local(&name) || self.renames.contains_key(&name));
+                    let hidden =
+                        !template && (self.is_local(&name) || self.renames.contains_key(&name));
 
                     if let Some((environment, real)) =
                         self.procedural.get(&name).filter(|_| !hidden).cloned()
@@ -1386,15 +1390,26 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
             out.extend(self.binding(expr));
         }
 
-        // A parameter, or one with a default, `[name default]`
-        fn bind_param(&self, param: &ExprKind, out: &mut Bound) {
-            match param {
+        // Adds the names `f` finds to the innermost scope
+        fn declare(&mut self, f: impl FnOnce(&Self, &mut Bound)) {
+            let mut names = Bound::default();
+            f(self, &mut names);
+            self.scopes.last_mut().unwrap().extend(names);
+        }
+
+        // A parameter, or one with a default, `[name default]`. The default sees the names in
+        // scope so far, and the name is in scope after it.
+        fn param(&mut self, param: &mut ExprKind) {
+            let name = match param {
                 ExprKind::List(default) => {
-                    if let Some(name) = default.args.first() {
-                        self.bind(name, out);
-                    }
+                    default.args.iter_mut().skip(1).for_each(|x| self.visit(x));
+                    default.args.first_mut()
                 }
-                param => self.bind(param, out),
+                param => Some(param),
+            };
+            if let Some(name) = name {
+                self.declare(|this, out| this.bind(name, out));
+                self.rename_expr(name);
             }
         }
 
@@ -1438,8 +1453,7 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
             else {
                 return;
             };
-            a.syn.ty =
-                Datum::Identifier(format!("##{}#{}", binding.0.resolve(), binding.1).into());
+            a.syn.ty = Datum::Identifier(format!("##{}#{}", binding.0.resolve(), binding.1).into());
         }
 
         fn rename_expr(&self, expr: &mut ExprKind) {
@@ -1448,35 +1462,23 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
             }
         }
 
-        fn rename_param(&mut self, param: &mut ExprKind) {
-            match param {
-                ExprKind::List(default) => {
-                    if let Some(name) = default.args.first_mut() {
-                        self.rename_expr(name);
-                    }
-                }
-                param => self.rename_expr(param),
-            }
-        }
-
         // A function's parameters and body, in a scope of its own. A parameter's default sees
         // the parameters before it, and the body all of them and its own defines.
         fn function(&mut self, params: &mut [ExprKind], body: &mut [ExprKind]) {
             self.scopes.push(Bound::default());
-            for param in params.iter_mut() {
-                if let ExprKind::List(default) = param {
-                    default.args.iter_mut().skip(1).for_each(|x| self.visit(x));
-                }
-                let mut names = Bound::default();
-                self.bind_param(param, &mut names);
-                self.scopes.last_mut().unwrap().extend(names);
-                self.rename_param(param);
-            }
-            let mut names = Bound::default();
-            self.body_defines(body, &mut names);
-            self.scopes.last_mut().unwrap().extend(names);
+            params.iter_mut().for_each(|param| self.param(param));
+            self.declare(|this, out| this.body_defines(body, out));
             body.iter_mut().for_each(|x| self.visit(x));
             self.scopes.pop();
+        }
+
+        // A lambda's or case-lambda clause's parameters, a list or one rest parameter, and body
+        fn function_of(&mut self, params: Option<&mut ExprKind>, body: &mut [ExprKind]) {
+            match params {
+                Some(ExprKind::List(params)) => self.function(&mut params.args, body),
+                Some(rest) => self.function(core::slice::from_mut(rest), body),
+                None => {}
+            }
         }
 
         // A define's `(name param ...)` header and body. A curried define, `((name a) b)`, is
@@ -1497,15 +1499,11 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
                 Some(ExprKind::List(inner)) => {
                     let opened = self.open_curried(inner);
                     self.scopes.push(Bound::default());
-                    for param in inner.args.iter_mut().skip(1) {
-                        if let ExprKind::List(default) = param {
-                            default.args.iter_mut().skip(1).for_each(|x| self.visit(x));
-                        }
-                        let mut names = Bound::default();
-                        self.bind_param(param, &mut names);
-                        self.scopes.last_mut().unwrap().extend(names);
-                        self.rename_param(param);
-                    }
+                    inner
+                        .args
+                        .iter_mut()
+                        .skip(1)
+                        .for_each(|param| self.param(param));
                     opened + 1
                 }
                 Some(name) => {
@@ -1526,7 +1524,11 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
 
     // The form a list is before it's parsed, by its head
     fn form_head(l: &super::ast::List) -> Option<&str> {
-        match l.first().and_then(ExprKind::atom_syntax_object).map(|x| &x.ty) {
+        match l
+            .first()
+            .and_then(ExprKind::atom_syntax_object)
+            .map(|x| &x.ty)
+        {
             Some(Datum::Let) => Some("let"),
             Some(Datum::Lambda) => Some("lambda"),
             Some(Datum::Define) => Some("define"),
@@ -1639,9 +1641,7 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
                                     }
                                     if let Some(name) = binding.args.first_mut() {
                                         if sequential {
-                                            let mut one = Bound::default();
-                                            this.bind(name, &mut one);
-                                            this.scopes.last_mut().unwrap().extend(one);
+                                            this.declare(|this, out| this.bind(name, out));
                                         }
                                         this.rename_expr(name);
                                     }
@@ -1661,11 +1661,7 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
                         };
                         let split = 1.min(clause.args.len());
                         let (front, body) = clause.args.split_at_mut(split);
-                        match front.first_mut() {
-                            Some(ExprKind::List(params)) => self.function(&mut params.args, body),
-                            Some(rest) => self.function(core::slice::from_mut(rest), body),
-                            None => {}
-                        }
+                        self.function_of(front.first_mut(), body);
                     }
                 }
                 Some("lambda" | "λ" | "fn") => {
@@ -1674,11 +1670,7 @@ fn rename_binders(exprs: &mut [ExprKind], top_level: bool, key: BinderKey<'_>) {
                     if let Some(head) = front.first_mut() {
                         self.visit(head);
                     }
-                    match front.get_mut(1) {
-                        Some(ExprKind::List(params)) => self.function(&mut params.args, body),
-                        Some(rest) => self.function(core::slice::from_mut(rest), body),
-                        None => {}
-                    }
+                    self.function_of(front.get_mut(1), body);
                 }
                 // A procedural macro's transformer is a function of its header's parameters too
                 Some("define" | "defn" | "#%define" | "define-syntax") => {

@@ -16,20 +16,27 @@ mod tables;
 // (first character, characters in the run, distance between them, delta to the mapping)
 type Run = (u32, u16, u8, i32);
 
-fn lookup(runs: &[Run], c: char) -> char {
+// The mapping of `c` in `runs`, if it has one there
+fn find(runs: &[Run], c: char) -> Option<char> {
     let u = c as u32;
     let index = runs.partition_point(|run| run.0 <= u);
-    if index == 0 {
-        return c;
-    }
-    let (start, count, step, delta) = runs[index - 1];
+    let (start, count, step, delta) = runs[index.checked_sub(1)?];
     let offset = u - start;
     if offset % step as u32 == 0 && offset / (step as u32) < count as u32 {
         // The generator only writes mappings to characters
-        char::from_u32((u as i64 + delta as i64) as u32).unwrap_or(c)
+        char::from_u32((u as i64 + delta as i64) as u32)
     } else {
-        c
+        None
     }
+}
+
+fn lookup(runs: &[Run], c: char) -> char {
+    find(runs, c).unwrap_or(c)
+}
+
+// The simple fold of a character that isn't ASCII: its lowercase, apart from the exceptions
+fn fold_char(c: char) -> char {
+    find(tables::FOLD_NOT_LOWER, c).unwrap_or_else(|| lookup(tables::SIMPLE_LOWER, c))
 }
 
 /// The simple (one character) uppercase mapping, or `c`.
@@ -55,7 +62,7 @@ pub fn simple_fold(c: char) -> char {
     if c.is_ascii() {
         c.to_ascii_lowercase()
     } else {
-        lookup(tables::SIMPLE_FOLD, c)
+        fold_char(c)
     }
 }
 
@@ -84,7 +91,7 @@ pub fn fold_string(s: &str) -> Cow<'_, str> {
         } else if let Some(folded) = full_fold(c) {
             out.push_str(folded);
         } else {
-            out.push(lookup(tables::SIMPLE_FOLD, c));
+            out.push(fold_char(c));
         }
     }
     Cow::Owned(out)
@@ -95,7 +102,8 @@ pub fn is_decimal_digit(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_digit();
     }
+    // Each script's digits are ten in a row from its zero
     let u = c as u32;
-    let index = tables::DECIMAL_DIGITS.partition_point(|range| range.0 <= u);
-    index > 0 && u <= tables::DECIMAL_DIGITS[index - 1].1
+    let index = tables::DIGIT_ZEROS.partition_point(|&zero| zero <= u);
+    index > 0 && u - tables::DIGIT_ZEROS[index - 1] < 10
 }

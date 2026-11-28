@@ -4,9 +4,18 @@
 (struct node (next payload) #:mutable)
 
 (define stop (box #f))
+;; Set once the bystander has gone round at least once, so it's running for what follows
+(define running (box #f))
 (define (idle n)
+  (when (= n 1)
+    (set-box! running #t))
   (if (unbox stop) n (idle (+ n 1))))
 (define bystander (spawn-native-thread (lambda () (idle 0))))
+;; Under load a new thread can start late, after everything below is done
+(define (wait-for-bystander)
+  (unless (unbox running)
+    (wait-for-bystander)))
+(wait-for-bystander)
 
 (define shared-box (box #f))
 (define shared-vector (mutable-vector #f))

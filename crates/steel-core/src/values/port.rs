@@ -15,8 +15,6 @@ use std::process::ChildStdin;
 use std::process::ChildStdout;
 use std::sync::Mutex;
 
-use crate::gc::shared::GcLock;
-use crate::gc::shared::ShareableMut;
 use crate::gc::Gc;
 use crate::gc::GcMut;
 use crate::rvals::Result;
@@ -30,7 +28,7 @@ steel_parser::process_state! {
     thread_local! {
         // TODO: This needs to be per engine, not global, and functions should accept the port they use
         // Probably by boxing up the port that gets used
-        pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort { port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())) } );
+        pub static DEFAULT_OUTPUT_PORT: GcMut<SteelPort> = Gc::new_mut(SteelPort::new(SteelPortRepr::StdOutput(io::stdout())) );
     }
     #[state(Runtime)]
     thread_local! {
@@ -76,62 +74,26 @@ impl PortCell {
     }
 }
 
-// The port's lock, as `GcLock`'s methods reach it
-#[cfg(feature = "sync")]
-impl ShareableMut<SteelPortRepr> for Gc<PortCell> {
-    type ShareableRead<'a> = parking_lot::MutexGuard<'a, SteelPortRepr>;
-    type ShareableWrite<'a> = parking_lot::MutexGuard<'a, SteelPortRepr>;
-    type TryReadResult<'a> = Option<parking_lot::MutexGuard<'a, SteelPortRepr>>;
-    type TryWriteResult<'a> = Option<parking_lot::MutexGuard<'a, SteelPortRepr>>;
-
-    fn read<'a>(&'a self) -> Self::ShareableRead<'a> {
+// The port behind its lock. A read takes the lock as a write does
+impl PortCell {
+    #[cfg(feature = "sync")]
+    pub fn read(&self) -> parking_lot::MutexGuard<'_, SteelPortRepr> {
         self.lock.lock()
     }
 
-    fn write<'a>(&'a self) -> Self::ShareableWrite<'a> {
+    #[cfg(feature = "sync")]
+    pub fn write(&self) -> parking_lot::MutexGuard<'_, SteelPortRepr> {
         self.lock.lock()
     }
 
-    fn try_read<'a>(&'a self) -> Self::TryReadResult<'a> {
-        self.lock.try_lock()
-    }
-
-    fn try_write<'a>(&'a self) -> Self::TryWriteResult<'a> {
-        self.lock.try_lock()
-    }
-}
-
-#[cfg(not(feature = "sync"))]
-impl ShareableMut<SteelPortRepr> for Gc<PortCell> {
-    type ShareableRead<'a> = core::cell::Ref<'a, SteelPortRepr>;
-    type ShareableWrite<'a> = core::cell::RefMut<'a, SteelPortRepr>;
-    type TryReadResult<'a> =
-        core::result::Result<core::cell::Ref<'a, SteelPortRepr>, core::cell::BorrowError>;
-    type TryWriteResult<'a> =
-        core::result::Result<core::cell::RefMut<'a, SteelPortRepr>, core::cell::BorrowMutError>;
-
-    fn read<'a>(&'a self) -> Self::ShareableRead<'a> {
+    #[cfg(not(feature = "sync"))]
+    pub fn read(&self) -> core::cell::Ref<'_, SteelPortRepr> {
         self.lock.borrow()
     }
 
-    fn write<'a>(&'a self) -> Self::ShareableWrite<'a> {
+    #[cfg(not(feature = "sync"))]
+    pub fn write(&self) -> core::cell::RefMut<'_, SteelPortRepr> {
         self.lock.borrow_mut()
-    }
-
-    fn try_read<'a>(&'a self) -> Self::TryReadResult<'a> {
-        self.lock.try_borrow()
-    }
-
-    fn try_write<'a>(&'a self) -> Self::TryWriteResult<'a> {
-        self.lock.try_borrow_mut()
-    }
-}
-
-impl core::ops::Deref for PortCell {
-    type Target = PortLock;
-
-    fn deref(&self) -> &PortLock {
-        &self.lock
     }
 }
 
@@ -849,22 +811,21 @@ impl SendablePort {
 }
 
 impl SteelPort {
+    /// A port over `repr`
+    pub fn new(repr: SteelPortRepr) -> SteelPort {
+        SteelPort {
+            port: PortCell::new(repr),
+        }
+    }
+
     pub fn from_sendable_port(value: SendablePort) -> Self {
         match value {
-            SendablePort::StdInput => SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
-                    io::stdin(),
-                ))),
-            },
-            SendablePort::StdOutput => SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())),
-            },
-            SendablePort::StdError => SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::StdError(io::stderr())),
-            },
-            SendablePort::Closed => SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::Closed),
-            },
+            SendablePort::StdInput => {
+                SteelPort::new(SteelPortRepr::StdInput(Peekable::new(io::stdin())))
+            }
+            SendablePort::StdOutput => SteelPort::new(SteelPortRepr::StdOutput(io::stdout())),
+            SendablePort::StdError => SteelPort::new(SteelPortRepr::StdError(io::stderr())),
+            SendablePort::Closed => SteelPort::new(SteelPortRepr::Closed),
         }
     }
 }
@@ -1473,12 +1434,10 @@ impl SteelPort {
     pub fn new_textual_file_input(path: &str) -> Result<SteelPort> {
         let file = OpenOptions::new().read(true).open(path)?;
 
-        Ok(SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::FileInput(
-                path.to_string(),
-                Peekable::new(BufReader::new(file)),
-            )),
-        })
+        Ok(SteelPort::new(SteelPortRepr::FileInput(
+            path.to_string(),
+            Peekable::new(BufReader::new(file)),
+        )))
     }
 
     pub fn new_textual_file_output(path: &str) -> Result<SteelPort> {
@@ -1488,12 +1447,10 @@ impl SteelPort {
             .create(true)
             .open(path)?;
 
-        Ok(SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::FileOutput(
-                path.to_string(),
-                BufWriter::new(file),
-            )),
-        })
+        Ok(SteelPort::new(SteelPortRepr::FileOutput(
+            path.to_string(),
+            BufWriter::new(file),
+        )))
     }
 
     pub fn new_textual_file_output_with_options(
@@ -1502,12 +1459,10 @@ impl SteelPort {
     ) -> Result<SteelPort> {
         let file = open_options.open(path)?;
 
-        Ok(SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::FileOutput(
-                path.to_string(),
-                BufWriter::new(file),
-            )),
-        })
+        Ok(SteelPort::new(SteelPortRepr::FileOutput(
+            path.to_string(),
+            BufWriter::new(file),
+        )))
     }
 
     pub fn new_file_input_output_with_options(
@@ -1516,34 +1471,24 @@ impl SteelPort {
     ) -> Result<SteelPort> {
         let file = open_options.open(path)?;
 
-        Ok(SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::FileInputOutput(
-                path.to_string(),
-                Peekable::new(BufReader::new(file)),
-            )),
-        })
+        Ok(SteelPort::new(SteelPortRepr::FileInputOutput(
+            path.to_string(),
+            Peekable::new(BufReader::new(file)),
+        )))
     }
 
     pub fn new_input_port_string(string: String) -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::StringInput(Peekable::new(
-                Cursor::new(string.into_bytes()),
-            ))),
-        }
+        SteelPort::new(SteelPortRepr::StringInput(Peekable::new(Cursor::new(
+            string.into_bytes(),
+        ))))
     }
 
     pub fn new_input_port_bytevector(vec: Vec<u8>) -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::StringInput(Peekable::new(
-                Cursor::new(vec),
-            ))),
-        }
+        SteelPort::new(SteelPortRepr::StringInput(Peekable::new(Cursor::new(vec))))
     }
 
     pub fn new_output_port_string() -> SteelPort {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::StringOutput(Vec::new())),
-        }
+        SteelPort::new(SteelPortRepr::StringOutput(Vec::new()))
     }
 
     //
@@ -1657,40 +1602,28 @@ impl SteelPort {
     }
 
     pub fn default_input_port() -> Self {
-        SteelPort {
-            port: crate::values::port::PortCell::new(SteelPortRepr::StdInput(Peekable::new(
-                io::stdin(),
-            ))),
-        }
+        SteelPort::new(SteelPortRepr::StdInput(Peekable::new(io::stdin())))
     }
 
     pub fn default_output_port() -> Self {
         if cfg!(test) {
             // Write out to thread safe port
-            SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
-                    Mutex::new(BufWriter::new(Vec::new())),
-                ))),
-            }
+            SteelPort::new(SteelPortRepr::DynWriter(Arc::new(Mutex::new(
+                BufWriter::new(Vec::new()),
+            ))))
         } else {
-            SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::StdOutput(io::stdout())),
-            }
+            SteelPort::new(SteelPortRepr::StdOutput(io::stdout()))
         }
     }
 
     pub fn default_error_port() -> Self {
         if cfg!(test) {
             // Write out to thread safe port
-            SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::DynWriter(Arc::new(
-                    Mutex::new(BufWriter::new(Vec::new())),
-                ))),
-            }
+            SteelPort::new(SteelPortRepr::DynWriter(Arc::new(Mutex::new(
+                BufWriter::new(Vec::new()),
+            ))))
         } else {
-            SteelPort {
-                port: crate::values::port::PortCell::new(SteelPortRepr::StdError(io::stderr())),
-            }
+            SteelPort::new(SteelPortRepr::StdError(io::stderr()))
         }
     }
 
