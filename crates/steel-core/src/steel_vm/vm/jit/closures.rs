@@ -84,157 +84,28 @@ fn handle_pure_function(ctx: *mut VmCore, ip: usize, offset: usize) -> SteelVal 
     let ctx = unsafe { &mut *ctx };
     ctx.ip = ip;
 
-    assert!(ctx.ip < ctx.instructions.len());
+    let (lambda, forward_index) = ctx.read_pure_function(offset);
 
-    ctx.ip += 1;
+    let constructed_lambda = match lambda {
+        PureFunction::Interned(lambda) => lambda,
+        PureFunction::New(closure_id, constructed_lambda) => {
+            #[cfg(feature = "jit2")]
+            let (constructed_lambda, background_job) =
+                jit::jit_compile_lambda_deferred(ctx, constructed_lambda, None, None);
 
-    let is_multi_arity = ctx.instructions[ctx.ip].payload_size.to_u32() == 1;
+            let constructed_lambda = Gc::new(constructed_lambda);
 
-    ctx.ip += 1;
-
-    // Check whether this is a let or a rooted function
-    let closure_id = ctx.instructions[ctx.ip].payload_size.to_u32();
-
-    ctx.ip += 1;
-
-    // TODO - used to be offset - 2, now 3 with the multi arity
-    let forward_jump = offset - 2;
-
-    // TODO clean this up a bit
-    // hold the spot for where we need to jump aftwards
-    let forward_index = ctx.ip + forward_jump;
-
-    let constructed_lambda = if let Some(prototype) = ctx
-        .thread
-        .function_interner
-        .pure_function_interner
-        .get(&closure_id)
-    {
-        prototype.clone()
-    } else {
-        // TODO -> this is probably quite slow
-        // If extraneous lets are lifted, we probably don't need this
-        // or if instructions get stored in some sort of shared memory so I'm not deep cloning the window
-
-        let forward_jump_index = ctx.ip + forward_jump - 1;
-
-        // Construct the closure body using the offsets from the payload
-        // used to be - 1, now - 2
-        let closure_body = ctx.instructions[ctx.ip..forward_jump_index].into();
-
-        let spans = if let Some(spans) = ctx
-            .thread
-            .stack_frames
-            .last()
-            .and_then(|x| ctx.thread.function_interner.spans.get(&x.function.id))
-        {
-            if forward_jump_index >= spans.len() {
-                if let Some(span_range) = ctx.root_spans.get(ctx.ip..forward_jump_index) {
-                    span_range.to_vec().into()
-                } else {
-                    Shared::from(Vec::new())
-                }
-            } else {
-                spans[ctx.ip..forward_jump_index].into()
+            if let Some(job) = background_job {
+                jit::submit_background_job(job, &constructed_lambda);
             }
-        } else {
-            // TODO: Under certain circumstances, it is possible we're doing some funky
-            // call/cc business, and the rooted spans don't make it back on during the call/cc
-            // section of the evaluation. In this case, we should try to optimistically store
-            // all of the spans that we have, rather than doing it lazily like we're doing now.
-            // See this body of code for an offending edge case:
-            /*
 
-            λ > (define the-empty-cont #f)
-            λ > (call/cc (lambda (k) (set! the-empty-cont k)))
-            => #false
-            λ > the-empty-cont
-            => #<procedure>
-            λ > (+ 10 20 30 40 (call/cc (k) (the-empty-cont k) k))
-            error[E02]: FreeIdentifier
-              ┌─ :1:26
-              │
-            1 │ (+ 10 20 30 40 (call/cc (k) (the-empty-cont k) k))
-              │                          ^ k
+            ctx.thread
+                .function_interner
+                .pure_function_interner
+                .insert(closure_id, Gc::clone(&constructed_lambda));
 
-            λ > (+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k)))
-            => #<procedure>
-            λ > ((+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k))) 100)
-            => #<procedure>
-            λ > (+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k)))
-            => #<procedure>
-            λ > ((+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k))))
-            => #<procedure>
-            λ > ((+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k))) 10)
-            => #<procedure>
-            λ > ((+ 10 20 30 40 (call/cc (lambda (k) (the-empty-cont k) k))) 100)
-            => #<procedure>
-            λ > (define the-next-cont #f)
-            λ > (+ 10 20 30 40 (call/cc (lambda (k) (set! the-next-cont k) k)))
-            error[E03]: TypeMismatch
-              ┌─ :1:2
-              │
-            1 │ (+ 10 20 30 40 (call/cc (lambda (k) (set! the-next-cont k) k)))
-              │  ^ + expects a number, found: (Continuation)
-
-            λ > (+ 10 20 30 40 (call/cc (lambda (k) (set! the-next-cont k) (the-empty-cont #f))))
-
-            => #false
-            λ > the-next-cont
-            => #<procedure>
-            λ > (the-next-cont 10)
-            => 110
-            λ > (+ 10 20 30 40 (call/cc (lambda (k) (set! the-next-cont k) (the-empty-cont #f))) (begin (displayln "hello world") 100))
-            => #false
-            λ > (the-next-cont 10)
-            hello world
-            => 210
-            // λ > (+ 10 20 30 40 (call/cc (lambda (k) (set! the-next-cont k) (the-empty-cont #f))) (begin (displayln "hello world") (call/cc (lambda (k) (set! the-next-cont k) (the-empty-cont #f))) 100))
-            => #false
-            λ > (the-next-cont 10)
-            hello world
-            thread 'main' panicked at crates/steel-core/src/steel_vm/vm.rs:2699:32:
-            range end index 31 out of range for slice of length 4
-            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
-                            */
-            if let Some(span_range) = ctx.root_spans.get(ctx.ip..forward_jump_index) {
-                span_range.to_vec().into()
-            } else {
-                Shared::from(Vec::new())
-            }
-        };
-
-        // snag the arity from the eclosure instruction
-        let arity = ctx.instructions[forward_index - 1].payload_size;
-
-        let constructed_lambda = ByteCodeLambda::new(
-            closure_id,
-            closure_body,
-            arity.to_usize(),
-            is_multi_arity,
-            CaptureVec::new(),
-        );
-
-        // Put the spans into the interner as well
-        ctx.thread.function_interner.spans.insert(closure_id, spans);
-
-        #[cfg(feature = "jit2")]
-        let (constructed_lambda, background_job) =
-            jit::jit_compile_lambda_deferred(ctx, constructed_lambda, None, None);
-
-        let constructed_lambda = Gc::new(constructed_lambda);
-
-        if let Some(job) = background_job {
-            jit::submit_background_job(job, &constructed_lambda);
+            constructed_lambda
         }
-
-        ctx.thread
-            .function_interner
-            .pure_function_interner
-            .insert(closure_id, Gc::clone(&constructed_lambda));
-
-        constructed_lambda
     };
 
     let res = SteelVal::Closure(constructed_lambda);

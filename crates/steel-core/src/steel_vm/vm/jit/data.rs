@@ -286,13 +286,71 @@ fn vector_ref_handler_register(ctx: *mut VmCore, vec_reg: u16, index: SteelVal) 
     }
 }
 
+// `vector-ref` of `vec` at `idx`, with `index` as the index shows in a type error
+#[inline(always)]
+fn vector_ref_at(vec: &SteelVal, idx: usize, index: &dyn std::fmt::Debug) -> Result<SteelVal> {
+    match vec {
+        SteelVal::MutableVector(v) => {
+            // TODO: If we move this into a context aware function,
+            // then we can avoid the lookup cost since we won't be in a safepoint.
+            if let Some(guard) = unsafe { v.inner_ref() } {
+                if idx >= guard.len() {
+                    stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", idx, guard.len());
+                }
+
+                Ok(guard[idx].clone())
+            } else {
+                let guard = &(unsafe { &(*v.inner.as_ptr()) }.lock());
+
+                let guard = &guard.value;
+
+                if idx >= guard.len() {
+                    stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", idx, guard.len());
+                }
+
+                Ok(guard[idx].clone())
+            }
+        }
+
+        SteelVal::VectorV(v) => {
+            if idx < v.len() {
+                Ok(v[idx].clone())
+            } else {
+                let e = format!(
+                    "Index out of bounds - attempted to access index: {} with length: {}",
+                    idx,
+                    v.len()
+                );
+                stop!(Generic => e);
+            }
+        }
+        SteelVal::FlatVector(v) => {
+            if idx < v.len() {
+                Ok(v[idx].clone())
+            } else {
+                let e = format!(
+                    "Index out of bounds - attempted to access index: {} with length: {}",
+                    idx,
+                    v.len()
+                );
+                stop!(Generic => e);
+            }
+        }
+
+        _ => stop!(TypeMismatch => format!(
+            "vector-ref expected a vector and a number, found: {:?} and {:?}",
+            vec, index
+        )),
+    }
+}
+
 #[cross_platform_fn]
 fn vector_ref_handler_register_two(ctx: *mut VmCore, vec_reg: usize, index: usize) -> SteelVal {
     let guard = unsafe { &mut *ctx };
 
     let offset = guard.get_offset();
 
-    let mut thunk = || {
+    let thunk = || {
         let temp_idx = &guard.thread.stack[index + offset];
         if let SteelVal::IntV(i) = temp_idx {
             let i = *i;
@@ -301,64 +359,7 @@ fn vector_ref_handler_register_two(ctx: *mut VmCore, vec_reg: usize, index: usiz
                 stop!(Generic => "vector-ref expects a positive integer, found: {:?}", i);
             }
 
-            let idx_usize = i as usize;
-
-            let vec = &mut guard.thread.stack[vec_reg + offset];
-
-            // Now match on the vector type
-            match vec {
-                SteelVal::MutableVector(v) => {
-                    // TODO: If we move this into a context aware function,
-                    // then we can avoid the lookup cost since we won't be in a safepoint.
-                    if let Some(guard) = unsafe { v.inner_ref() } {
-                        if idx_usize >= guard.len() {
-                            stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", i, guard.len());
-                        }
-
-                        Ok(guard[idx_usize].clone())
-                    } else {
-                        let guard = &(unsafe { &(*v.inner.as_ptr()) }.lock());
-
-                        let guard = &guard.value;
-
-                        if idx_usize >= guard.len() {
-                            stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", i, guard.len());
-                        }
-
-                        Ok(guard[idx_usize].clone())
-                    }
-                }
-
-                SteelVal::VectorV(v) => {
-                    if idx_usize < v.len() {
-                        Ok(v[idx_usize].clone())
-                    } else {
-                        let e = format!(
-                            "Index out of bounds - attempted to access index: {} with length: {}",
-                            idx_usize,
-                            v.len()
-                        );
-                        stop!(Generic => e);
-                    }
-                }
-                SteelVal::FlatVector(v) => {
-                    if idx_usize < v.len() {
-                        Ok(v[idx_usize].clone())
-                    } else {
-                        let e = format!(
-                            "Index out of bounds - attempted to access index: {} with length: {}",
-                            idx_usize,
-                            v.len()
-                        );
-                        stop!(Generic => e);
-                    }
-                }
-
-                _ => stop!(TypeMismatch => format!(
-                    "vector-ref expected a vector and a number, found: {:?} and {:?}",
-                    &guard.thread.stack[vec_reg + offset], guard.thread.stack[index + offset]
-                )),
-            }
+            vector_ref_at(&guard.thread.stack[vec_reg + offset], i as usize, temp_idx)
         } else {
             let idx = guard.thread.stack[index + offset].clone();
             stop!(TypeMismatch => "vector-ref expects an integer index, found: {:?}", idx);
@@ -382,67 +383,7 @@ fn vector_ref_handler_register_two_unboxed(ctx: *mut VmCore, vec_reg: usize, i: 
 
     let offset = guard.get_offset();
 
-    let mut thunk = || {
-        let idx_usize = i as usize;
-
-        let vec = &mut guard.thread.stack[vec_reg + offset];
-
-        // Now match on the vector type
-        match vec {
-            SteelVal::MutableVector(v) => {
-                // TODO: If we move this into a context aware function,
-                // then we can avoid the lookup cost since we won't be in a safepoint.
-                if let Some(guard) = unsafe { v.inner_ref() } {
-                    if idx_usize >= guard.len() {
-                        stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", i, guard.len());
-                    }
-
-                    Ok(guard[idx_usize].clone())
-                } else {
-                    let guard = &(unsafe { &(*v.inner.as_ptr()) }.lock());
-
-                    let guard = &guard.value;
-
-                    if idx_usize >= guard.len() {
-                        stop!(Generic => "index out of bounds, index given: {:?}, length of vector: {:?}", i, guard.len());
-                    }
-
-                    Ok(guard[idx_usize].clone())
-                }
-            }
-
-            SteelVal::VectorV(v) => {
-                if idx_usize < v.len() {
-                    Ok(v[idx_usize].clone())
-                } else {
-                    let e = format!(
-                        "Index out of bounds - attempted to access index: {} with length: {}",
-                        idx_usize,
-                        v.len()
-                    );
-                    stop!(Generic => e);
-                }
-            }
-            SteelVal::FlatVector(v) => {
-                if idx_usize < v.len() {
-                    Ok(v[idx_usize].clone())
-                } else {
-                    let e = format!(
-                        "Index out of bounds - attempted to access index: {} with length: {}",
-                        idx_usize,
-                        v.len()
-                    );
-                    stop!(Generic => e);
-                }
-            }
-
-            _ => stop!(TypeMismatch => format!(
-                "vector-ref expected a vector and a number, found: {:?} and {:?}",
-                &guard.thread.stack[vec_reg + offset], i )),
-        }
-    };
-
-    match thunk() {
+    match vector_ref_at(&guard.thread.stack[vec_reg + offset], i, &i) {
         Ok(v) => v,
         Err(e) => {
             guard.result = Some(Err(e));

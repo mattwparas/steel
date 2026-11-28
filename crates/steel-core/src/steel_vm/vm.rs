@@ -4295,63 +4295,10 @@ impl<'a> VmCore<'a> {
                 }
                 */
                 DenseInstruction {
-                    op_code: OpCode::CALLGLOBALTAIL | OpCode::CALLPRIMITIVETAIL,
-                    payload_size,
-                    ..
-                } => {
-                    let next_inst = self.instructions[self.ip + 1];
-                    // self.handle_tail_call_global(
-                    //     payload_size.to_usize(),
-                    //     next_inst.payload_size.to_usize(),
-                    // )?;
-
-                    let stack_func = self.thread.defined_global(payload_size.to_usize())?;
-                    self.ip += 1;
-                    let payload_size = next_inst.payload_size.to_usize();
-                    // self.handle_tail_call(stack_func, next_inst.payload_size.to_usize());
-
-                    use SteelVal::*;
-
-                    match stack_func {
-                        FuncV(f) => {
-                            let last_index = self.thread.stack.len() - payload_size;
-                            let result =
-                                match self.thread.enter_safepoint(move |ctx: &SteelThread| {
-                                    f(&ctx.stack[last_index..])
-                                }) {
-                                    Ok(v) => v,
-                                    Err(e) => return Err(e.set_span_if_none(self.current_span())),
-                                };
-
-                            // This is the old way... lets see if the below way improves the speed
-                            self.thread.stack.truncate(last_index);
-                            if let Some(r) = self.handle_pop_pure_value(result) {
-                                return r;
-                            }
-                            Ok(())
-                        }
-                        MutFunc(f) => self.call_primitive_mut_func(f, payload_size),
-                        BoxedFunction(f) => self.call_boxed_func(f.func(), payload_size),
-                        Closure(closure) => {
-                            self.new_handle_tail_call_closure(closure, payload_size)
-                        }
-                        BuiltIn(f) => self.call_builtin_func(f, payload_size),
-                        CustomStruct(s) => self.call_custom_struct(&s, payload_size),
-                        MutableStruct(s) => self.call_mutable_struct(&s, payload_size),
-                        ContinuationFunction(cc) => self.call_continuation(cc),
-                        _ => {
-                            // println!("{:?}", self.stack);
-                            // println!("{:?}", self.stack_index);
-                            // println!("Bad tail call");
-                            // crate::core::instructions::pretty_print_dense_instructions(&self.instructions);
-                            stop!(BadSyntax => format!("TailCall - Application not a procedure or function type
-                    not supported: {stack_func}"); self.current_span());
-                        }
-                    }?
-                }
-
-                DenseInstruction {
-                    op_code: OpCode::CALLGLOBALTAILNOARITY,
+                    op_code:
+                        OpCode::CALLGLOBALTAIL
+                        | OpCode::CALLPRIMITIVETAIL
+                        | OpCode::CALLGLOBALTAILNOARITY,
                     payload_size,
                     ..
                 } => {
@@ -5053,13 +5000,11 @@ impl<'a> VmCore<'a> {
         Ok(())
     }
 
-    fn handle_pure_function(&mut self, offset: usize) {
-        // println!("Instruction: {:?}", self.instructions[self.ip]);
-
-        // if self.instructions[self.ip].payload_size == 1 {
-        //     println!("Found multi arity function");
-        // }
-
+    // Read a pure function's header at `self.ip`, leaving `self.ip` at its
+    // body. Gives the interned closure, or a new lambda (its spans interned)
+    // that the caller compiles and interns, and the index after the body.
+    #[inline(always)]
+    fn read_pure_function(&mut self, offset: usize) -> (PureFunction, usize) {
         assert!(self.ip < self.instructions.len());
 
         self.ip += 1;
@@ -5085,13 +5030,13 @@ impl<'a> VmCore<'a> {
         // hold the spot for where we need to jump aftwards
         let forward_index = self.ip + forward_jump;
 
-        let constructed_lambda = if let Some(prototype) = self
+        let lambda = if let Some(prototype) = self
             .thread
             .function_interner
             .pure_function_interner
             .get(&closure_id)
         {
-            prototype.clone()
+            PureFunction::Interned(prototype.clone())
         } else {
             // debug_assert!(self.instructions[forward_index - 1].op_code == OpCode::ECLOSURE);
 
@@ -5209,67 +5154,80 @@ impl<'a> VmCore<'a> {
                 .spans
                 .insert(closure_id, spans);
 
-            // The jit wants a Gc it can point self calls at before the real
-            // lambda exists, so hand it a placeholder and move the finished one
-            // into that same allocation afterwards.
-            #[cfg(feature = "jit2")]
-            let constructed_lambda = {
-                let mut fake_lambda = ByteCodeLambda::default();
-                fake_lambda.id = closure_id;
-                fake_lambda.body_exp = constructed_lambda.body_exp.clone();
-                // The jit reads the callee's arity off this for self calls, so
-                // it has to be the real one. With the default arity of 0 no self
-                // call matches and each goes through the helper, and a variadic
-                // function's self calls look fixed arity.
-                fake_lambda.arity = constructed_lambda.arity;
-                fake_lambda.is_multi_arity = constructed_lambda.is_multi_arity;
+            PureFunction::New(closure_id, constructed_lambda)
+        };
 
-                let mut slot = Gc::new(fake_lambda);
+        (lambda, forward_index)
+    }
 
-                // Maybe slot:
-                let maybe_bind = self.instructions.get(forward_index + 1).and_then(|x| {
-                    if matches!(x.op_code, OpCode::BIND) {
-                        Some(x.payload_size.to_usize())
+    fn handle_pure_function(&mut self, offset: usize) {
+        let (lambda, forward_index) = self.read_pure_function(offset);
+
+        let constructed_lambda = match lambda {
+            PureFunction::Interned(lambda) => lambda,
+            PureFunction::New(closure_id, constructed_lambda) => {
+                // The jit wants a Gc it can point self calls at before the real
+                // lambda exists, so hand it a placeholder and move the finished one
+                // into that same allocation afterwards.
+                #[cfg(feature = "jit2")]
+                let constructed_lambda = {
+                    let mut fake_lambda = ByteCodeLambda::default();
+                    fake_lambda.id = closure_id;
+                    fake_lambda.body_exp = constructed_lambda.body_exp.clone();
+                    // The jit reads the callee's arity off this for self calls, so
+                    // it has to be the real one. With the default arity of 0 no self
+                    // call matches and each goes through the helper, and a variadic
+                    // function's self calls look fixed arity.
+                    fake_lambda.arity = constructed_lambda.arity;
+                    fake_lambda.is_multi_arity = constructed_lambda.is_multi_arity;
+
+                    let mut slot = Gc::new(fake_lambda);
+
+                    // Maybe slot:
+                    let maybe_bind = self.instructions.get(forward_index + 1).and_then(|x| {
+                        if matches!(x.op_code, OpCode::BIND) {
+                            Some(x.payload_size.to_usize())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let (constructed_lambda, background_job) = if crate::config::config().jit
+                        && cfg!(not(all(target_os = "windows", target_arch = "aarch64")))
+                    {
+                        jit::jit_compile_lambda_deferred(
+                            self,
+                            constructed_lambda,
+                            Some(&mut slot),
+                            maybe_bind,
+                        )
                     } else {
-                        None
-                    }
-                });
+                        (constructed_lambda, None)
+                    };
 
-                let (constructed_lambda, background_job) = if crate::config::config().jit
-                    && cfg!(not(all(target_os = "windows", target_arch = "aarch64")))
-                {
-                    jit::jit_compile_lambda_deferred(
-                        self,
-                        constructed_lambda,
-                        Some(&mut slot),
-                        maybe_bind,
-                    )
-                } else {
-                    (constructed_lambda, None)
+                    unsafe {
+                        *steel_rc::BiasedRc::get_mut_unchecked(&mut slot.0) = constructed_lambda;
+                    }
+
+                    // Submit only once the lambda is in its final allocation, since
+                    // the worker compiles against it and installs into it.
+                    if let Some(job) = background_job {
+                        jit::submit_background_job(job, &slot);
+                    }
+
+                    slot
                 };
 
-                unsafe {
-                    *steel_rc::BiasedRc::get_mut_unchecked(&mut slot.0) = constructed_lambda;
-                }
+                #[cfg(not(feature = "jit2"))]
+                let constructed_lambda = Gc::new(constructed_lambda);
 
-                // Submit only once the lambda is in its final allocation, since
-                // the worker compiles against it and installs into it.
-                if let Some(job) = background_job {
-                    jit::submit_background_job(job, &slot);
-                }
+                self.thread
+                    .function_interner
+                    .pure_function_interner
+                    .insert(closure_id, Gc::clone(&constructed_lambda));
 
-                slot
-            };
-
-            #[cfg(not(feature = "jit2"))]
-            let constructed_lambda = Gc::new(constructed_lambda);
-
-            self.thread
-                .function_interner
-                .pure_function_interner
-                .insert(closure_id, Gc::clone(&constructed_lambda));
-
-            constructed_lambda
+                constructed_lambda
+            }
         };
 
         let value = SteelVal::Closure(constructed_lambda);
@@ -8615,4 +8573,10 @@ pub(super) fn gte_handler_payload(ctx: &mut VmCore<'_>, payload: usize) -> Resul
 #[inline(always)]
 pub(crate) fn add_handler_none_none(l: &SteelVal, r: &SteelVal) -> Result<SteelVal> {
     add_two_fallible(l, r)
+}
+
+// What `read_pure_function` found
+enum PureFunction {
+    Interned(Gc<ByteCodeLambda>),
+    New(u32, ByteCodeLambda),
 }
