@@ -16,7 +16,7 @@ unsafe impl Send for Sendable {}
 #[test]
 fn values_queued_for_a_live_unregistered_owner_are_all_merged() {
     const DROPPERS: usize = 8;
-    const ROUNDS: usize = 300;
+    const ROUNDS: usize = if cfg!(miri) { 10 } else { 300 };
     let drops = Arc::new(AtomicUsize::new(0));
     let mut keep_alive = Vec::new();
     let mut lost_rounds = 0;

@@ -120,180 +120,43 @@ fn handle_new_start_closure(ctx: *mut VmCore, ip: usize, offset: usize) -> Steel
     let ctx = unsafe { &mut *ctx };
     ctx.ip = ip;
 
-    ctx.ip += 1;
+    let (lambda, forward_index) = ctx.read_closure(offset);
 
-    let is_multi_arity = ctx.instructions[ctx.ip].payload_size.to_u32() == 1;
-
-    ctx.ip += 1;
-
-    // // Get the ID of the function
-    let closure_id = ctx.instructions[ctx.ip].payload_size.to_u32();
-
-    ctx.ip += 1;
-
-    let forward_jump = offset - 3;
-
-    // Snag the number of upvalues here
-    let ndefs = ctx.instructions[ctx.ip].payload_size.to_usize();
-    ctx.ip += 1;
-
-    // TODO preallocate size
-    let mut captures = CaptureVec::with_capacity(ndefs);
-
-    // TODO clean this up a bit
-    // hold the spot for where we need to jump aftwards
-    let forward_index = ctx.ip + forward_jump;
-
-    // Insert metadata
-    // TODO: We probably can get a bit better than this.
-    // A lot of the captures are static, I'm not quite sure we necessarily need to patch down _every_ single one
-    // each time, especially since each lambda is a standalone instance of this.
-
-    // Top level %plain-let with closures will panic here:
-    // (%plain-let ((foo 10) (bar 20)) (lambda (+ foo bar)))
-    // So, this should probably do something like this:
-
-    if let Some(guard) = ctx.thread.stack_frames.last() {
-        let stack_index = ctx.get_offset();
-
-        for _ in 0..ndefs {
-            let instr = ctx.instructions[ctx.ip];
-            match (instr.op_code, instr.payload_size) {
-                (OpCode::COPYCAPTURESTACK, n) => {
-                    let offset = stack_index;
-                    let value = ctx.thread.stack[n.to_usize() + offset].clone();
-                    captures.push(value);
-                }
-                (OpCode::COPYCAPTURECLOSURE, n) => {
-                    debug_assert!(
-                        !ctx.thread.stack_frames.is_empty(),
-                        "Trying to capture from closure that doesn't exist",
-                    );
-
-                    debug_assert!((n.to_usize()) < guard.function.captures().len());
-
-                    let value = guard.function.captures()[n.to_usize()].clone();
-
-                    captures.push(value);
-                }
-                (l, _) => {
-                    crate::core::instructions::pretty_print_dense_instructions(&ctx.instructions);
-                    panic!(
-                        "Something went wrong in closure construction!, found: {:?} @ {}",
-                        l, ctx.ip,
-                    );
-                }
-            }
-            ctx.ip += 1;
-        }
-    } else {
-        let stack_index = ctx.get_offset();
-
-        for _ in 0..ndefs {
-            let instr = ctx.instructions[ctx.ip];
-            match (instr.op_code, instr.payload_size) {
-                (OpCode::COPYCAPTURESTACK, n) => {
-                    let offset = stack_index;
-                    let value = ctx.thread.stack[n.to_usize() + offset].clone();
-                    captures.push(value);
-                }
-                (l, _) => {
-                    panic!(
-                        "Something went wrong in closure construction!, found: {:?} @ {}",
-                        l, ctx.ip,
-                    );
-                }
-            }
-            ctx.ip += 1;
-        }
-    }
-
-    // TODO: Consider moving these captures into the interned closure directly
-    // Its possible we're just doing a lot of extra capturing that way if we repeatedly copy things
-    let constructed_lambda = if let Some(prototype) = ctx
-        .thread
-        .function_interner
-        .closure_interner
-        .get(&closure_id)
-    {
-        ByteCodeLambda::from_prototype(prototype, captures)
-    } else {
-        debug_assert!(ctx.instructions[forward_index - 1].op_code == OpCode::ECLOSURE);
-
-        if forward_index - 1 > ctx.instructions.len() {
-            crate::core::instructions::pretty_print_dense_instructions(ctx.instructions.as_ref());
-            println!("Forward index: {}", ctx.ip + forward_jump - 1);
-            println!("Length: {}", ctx.instructions.len());
-            panic!("Out of bounds forward jump");
-        }
-
-        let forward_jump_index = forward_index - 1;
-
-        // Construct the closure body using the offsets from the payload
-        // used to be - 1, now - 2
-        let closure_body = ctx.instructions[ctx.ip..forward_jump_index].into();
-
-        let spans = if let Some(spans) = ctx
-            .thread
-            .stack_frames
-            .last()
-            .and_then(|x| ctx.thread.function_interner.spans.get(&x.function.id))
-        {
-            if forward_jump_index >= spans.len() {
-                if let Some(span_range) = ctx.root_spans.get(ctx.ip..forward_jump_index) {
-                    span_range.to_vec().into()
-                } else {
-                    Shared::from(Vec::new())
-                }
-            } else {
-                spans[ctx.ip..forward_jump_index].into()
-            }
-        } else {
-            // For now, lets go ahead and use this... hack to get us going
-            if let Some(span_range) = ctx.root_spans.get(ctx.ip..forward_jump_index) {
-                span_range.to_vec().into()
-            } else {
-                Shared::from(Vec::new())
-            }
-        };
-
-        // snag the arity from the eclosure instruction
-        let arity = ctx.instructions[forward_jump_index].payload_size;
-
-        let constructed_lambda = ByteCodeLambda::new(
+    let constructed_lambda = match lambda {
+        NewClosure::Instance(lambda) => lambda,
+        NewClosure::New {
             closure_id,
-            closure_body,
-            arity.to_usize(),
-            is_multi_arity,
-            CaptureVec::new(),
-        );
+            lambda: constructed_lambda,
+            captures,
+            spans,
+        } => {
+            // Put the spans into the interner
+            ctx.thread.function_interner.spans.insert(closure_id, spans);
 
-        // Put the spans into the interner
-        ctx.thread.function_interner.spans.insert(closure_id, spans);
+            #[cfg(feature = "jit2")]
+            let mut constructed_lambda = if crate::config::config().jit
+                && cfg!(not(all(target_os = "windows", target_arch = "aarch64")))
+            {
+                let (lambda, background_job) =
+                    jit::jit_compile_lambda_deferred(ctx, constructed_lambda, None, None);
+                // Interned by value, as in `VmCore::handle_new_start_closure`.
+                if let Some(job) = background_job {
+                    jit::submit_background_job(job, &Gc::new(lambda.clone()));
+                }
+                lambda
+            } else {
+                constructed_lambda
+            };
 
-        #[cfg(feature = "jit2")]
-        let mut constructed_lambda = if crate::config::config().jit
-            && cfg!(not(all(target_os = "windows", target_arch = "aarch64")))
-        {
-            let (lambda, background_job) =
-                jit::jit_compile_lambda_deferred(ctx, constructed_lambda, None, None);
-            // Interned by value, as in `VmCore::handle_new_start_closure`.
-            if let Some(job) = background_job {
-                jit::submit_background_job(job, &Gc::new(lambda.clone()));
-            }
-            lambda
-        } else {
+            ctx.thread
+                .function_interner
+                .closure_interner
+                .insert(closure_id, constructed_lambda.clone());
+
+            constructed_lambda.set_captures(captures);
+
             constructed_lambda
-        };
-
-        ctx.thread
-            .function_interner
-            .closure_interner
-            .insert(closure_id, constructed_lambda.clone());
-
-        constructed_lambda.set_captures(captures);
-
-        constructed_lambda
+        }
     };
 
     ctx.ip = forward_index;

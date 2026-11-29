@@ -2485,11 +2485,17 @@ impl<'a> FunctionTranslator<'a> {
 
                         old
                     },
-                    // With other threads running, the value that comes out
-                    // can't be handed straight back, since one of them may be
-                    // part way through reading it. The out of line store sees
-                    // to that.
-                    |ctx| ctx.call_helper(SET_BOX_SHARED, [boxed, new_value]),
+                    // With other threads running, the same under the box's
+                    // lock, as `HeapRef::set_and_return` does. The cell is
+                    // alive without upgrading the handle, since this
+                    // thread isn't at a safepoint and only a collection frees
+                    // cells.
+                    |ctx| {
+                        let lock_pointer = ctx.builder.ins().iadd_imm_s(ptr, offset);
+                        let data_offset = SpinLock::<SteelVal>::data_offset() as i32;
+
+                        ctx.swap_under_lock(lock_pointer, lock_pointer, data_offset, new_value)
+                    },
                     typ,
                 );
 
@@ -2510,6 +2516,47 @@ impl<'a> FunctionTranslator<'a> {
             },
             typ,
         )
+    }
+
+    /// Swaps `new` into the field at `base + offset` under the seqlock at
+    /// `lock`, for a cell other threads may be reading. The value that comes
+    /// out can't be handed straight back, since another thread may be part
+    /// way through reading it: one that holds a reference is put aside by
+    /// `retire_swapped`, and the caller gets a reference of its own.
+    pub(super) fn swap_under_lock(
+        &mut self,
+        lock: Value,
+        base: Value,
+        offset: i32,
+        new: Value,
+    ) -> Value {
+        emit_spinlock_inline(&mut self.builder, lock);
+        let old = self
+            .builder
+            .ins()
+            .load(types::I128, MemFlagsData::trusted(), base, offset);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), new, base, offset);
+        emit_spinlock_unlock_inline(&mut self.builder, lock);
+
+        let unboxed = self.never_needs_release(old);
+        let typ = self.int;
+        self.converging_if_else_cold(
+            unboxed,
+            |_| old,
+            |ctx| ctx.call_helper(RETIRE_SWAPPED, [old]),
+            typ,
+        )
+    }
+
+    /// Whether dropping `value` never does any work. `UNBOXED_MASK` is a
+    /// subset of what `needs_release` lets through.
+    fn never_needs_release(&mut self, value: Value) -> Value {
+        let tag = self.get_tag(value);
+        let mask = self.i64_const(SteelVal::UNBOXED_MASK as i64);
+        let shifted = self.builder.ins().ushr(mask, tag);
+        self.builder.ins().band_imm_u(shifted, 1)
     }
 
     /// Inline `unbox-strong`: a clone of the value in a strong box.
@@ -2917,22 +2964,35 @@ impl<'a> FunctionTranslator<'a> {
                         types::I128,
                     )
                 },
-                // Another thread may be part way through reading the value
-                // this replaces, so it can't be dropped here. The out of
-                // line store sees to that, and takes a reference of its own
-                // to the new value.
+                // With other threads running, the same under the vector's
+                // lock, which also keeps its length and storage still. Another
+                // thread may be part way through reading the value this
+                // replaces, so one that holds a reference is put aside by
+                // `retire_removed` instead of being dropped here.
                 |ctx| {
-                    let stored = ctx.call_helper(VECTOR_SET_SHARED, [vector, idx, value]);
+                    let lock = ctx.heap_vec_lock_pointer(ptr);
+                    emit_spinlock_inline(&mut ctx.builder, lock);
+                    let len = ctx.heap_vec_len(ptr);
+                    let in_bounds = ctx.builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
 
                     ctx.converging_if_else_cold(
-                        stored,
+                        in_bounds,
                         |ctx| {
-                            if value_owned {
-                                ctx.drop_tagged_value(value);
-                            }
+                            let old = ctx.heap_vec_replace(ptr, idx, value, value_owned);
+                            emit_spinlock_unlock_inline(&mut ctx.builder, lock);
+
+                            let unboxed = ctx.never_needs_release(old);
+                            ctx.converging_if_no_value_else_cold(
+                                unboxed,
+                                |_| {},
+                                |ctx| ctx.call_helper_void(RETIRE_REMOVED, [old]),
+                            );
                             finish(ctx)
                         },
-                        |ctx| fallback(ctx),
+                        |ctx| {
+                            emit_spinlock_unlock_inline(&mut ctx.builder, lock);
+                            fallback(ctx)
+                        },
                         types::I128,
                     )
                 },
@@ -3552,8 +3612,8 @@ impl<'a> FunctionTranslator<'a> {
         )
     }
 
-    // vector-push! with no call while the buffer has room. Growing reallocates
-    // and a shared vector needs the lock, so both take the fallback.
+    // vector-push! with no call while the buffer has room. Growing reallocates,
+    // so it takes the fallback.
     pub(super) fn inline_mut_vector_push(
         &mut self,
         vector: Value,
@@ -3567,35 +3627,69 @@ impl<'a> FunctionTranslator<'a> {
             |ctx| {
                 let ptr = ctx.unbox_value_to_pointer(vector);
 
-                // With no other thread, len and cap can't move under us
-                let exclusive = ctx.single_threaded();
+                // The element goes in before the length that covers it
+                let push = move |ctx: &mut Self| {
+                    let len = ctx.heap_vec_len(ptr);
+                    let slot = ctx.heap_vec_element_address(ptr, len);
+                    ctx.builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), value, slot, 0);
 
-                let len = ctx.heap_vec_len(ptr);
-                let cap = ctx.heap_vec_cap(ptr);
-                let has_room = ctx.builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                    let new_len = ctx.builder.ins().iadd_imm_s(len, 1);
+                    ctx.builder.ins().store(
+                        MemFlagsData::trusted(),
+                        new_len,
+                        ptr,
+                        heap_vec_len_offset(),
+                    );
+                };
+                let has_room = move |ctx: &mut Self| {
+                    let len = ctx.heap_vec_len(ptr);
+                    let cap = ctx.heap_vec_cap(ptr);
+                    ctx.builder.ins().icmp(IntCC::UnsignedLessThan, len, cap)
+                };
+                let pushed = move |ctx: &mut Self| {
+                    ctx.drop_tagged_value(vector);
+                    ctx.encode_void()
+                };
 
-                let can_inline = ctx.builder.ins().band(exclusive, has_room);
-
-                ctx.converging_if_else_cold(
-                    can_inline,
+                // With no other thread, len and cap can't move under us.
+                // Otherwise the same under the vector's lock.
+                let alone = ctx.single_threaded();
+                ctx.converging_if(
+                    alone,
                     |ctx| {
-                        let slot = ctx.heap_vec_element_address(ptr, len);
-                        ctx.builder
-                            .ins()
-                            .store(MemFlagsData::trusted(), value, slot, 0);
-
-                        let new_len = ctx.builder.ins().iadd_imm_s(len, 1);
-                        ctx.builder.ins().store(
-                            MemFlagsData::trusted(),
-                            new_len,
-                            ptr,
-                            heap_vec_len_offset(),
-                        );
-
-                        ctx.drop_tagged_value(vector);
-                        ctx.encode_void()
+                        let room = has_room(ctx);
+                        ctx.converging_if_else_cold(
+                            room,
+                            |ctx| {
+                                push(ctx);
+                                pushed(ctx)
+                            },
+                            |ctx| fallback(ctx),
+                            types::I128,
+                        )
                     },
-                    |ctx| fallback(ctx),
+                    |ctx| {
+                        let lock = ctx.heap_vec_lock_pointer(ptr);
+                        emit_spinlock_inline(&mut ctx.builder, lock);
+                        let room = has_room(ctx);
+                        ctx.converging_if_else_cold(
+                            room,
+                            |ctx| {
+                                push(ctx);
+                                emit_spinlock_unlock_inline(&mut ctx.builder, lock);
+                                pushed(ctx)
+                            },
+                            // Growing has to keep the old storage for readers
+                            // (`reserve_shared`), so it goes out of line
+                            |ctx| {
+                                emit_spinlock_unlock_inline(&mut ctx.builder, lock);
+                                fallback(ctx)
+                            },
+                            types::I128,
+                        )
+                    },
                     types::I128,
                 )
             },
@@ -4128,8 +4222,24 @@ fn emit_spinlock_inline(builder: &mut FunctionBuilder, lock_ptr: Value) {
     builder.seal_block(acquired);
 }
 
-// Releasing adds one more, which makes the number even again.
+// Releasing adds one more, which makes the number even again. Only the holder
+// writes an odd number, so this can be a load and a store, as in
+// `SpinGuard::drop`. On x86 an ordinary store is a release, and cranelift keeps
+// stores in order, so the payload's writes are visible before the unlock.
+// Elsewhere a release store needs more than a plain store, so it stays an
+// atomic add.
 fn emit_spinlock_unlock_inline(builder: &mut FunctionBuilder, lock_ptr: Value) {
+    if cfg!(target_arch = "x86_64") {
+        let current = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), lock_ptr, 0);
+        let next = builder.ins().iadd_imm_s(current, 1);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), next, lock_ptr, 0);
+        return;
+    }
+
     let one = builder.ins().iconst(types::I32, 1);
     builder.ins().atomic_rmw(
         types::I32,

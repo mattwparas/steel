@@ -5237,7 +5237,12 @@ impl<'a> VmCore<'a> {
         self.ip = forward_index;
     }
 
-    fn handle_new_start_closure(&mut self, offset: usize) -> Result<()> {
+    // Read a closure's header and captures at `self.ip`, leaving `self.ip` at
+    // its body. Gives an instance of the interned prototype, or a new lambda
+    // with its captures and spans that the caller compiles and interns, and
+    // the index after the body.
+    #[inline(always)]
+    fn read_closure(&mut self, offset: usize) -> (NewClosure, usize) {
         assert!(self.ip < self.instructions.len());
 
         self.ip += 1;
@@ -5300,6 +5305,9 @@ impl<'a> VmCore<'a> {
                         captures.push(value);
                     }
                     (l, _) => {
+                        crate::core::instructions::pretty_print_dense_instructions(
+                            &self.instructions,
+                        );
                         panic!(
                             "Something went wrong in closure construction!, found: {:?} @ {}",
                             l, self.ip,
@@ -5332,15 +5340,13 @@ impl<'a> VmCore<'a> {
             }
         }
 
-        // TODO: Consider moving these captures into the interned closure directly
-        // Its possible we're just doing a lot of extra capturing that way if we repeatedly copy things
-        let constructed_lambda = if let Some(prototype) = self
+        let lambda = if let Some(prototype) = self
             .thread
             .function_interner
             .closure_interner
             .get(&closure_id)
         {
-            ByteCodeLambda::from_prototype(prototype, captures)
+            NewClosure::Instance(ByteCodeLambda::from_prototype(prototype, captures))
         } else {
             // log::trace!("Constructing closure for the first time");
 
@@ -5396,7 +5402,7 @@ impl<'a> VmCore<'a> {
             // snag the arity from the eclosure instruction
             let arity = self.instructions[forward_jump_index].payload_size;
 
-            let mut constructed_lambda = ByteCodeLambda::new(
+            let constructed_lambda = ByteCodeLambda::new(
                 closure_id,
                 closure_body,
                 arity.to_usize(),
@@ -5404,35 +5410,63 @@ impl<'a> VmCore<'a> {
                 CaptureVec::new(),
             );
 
-            #[cfg(feature = "jit2")]
-            let mut constructed_lambda = if crate::config::config().jit {
-                let (lambda, background_job) =
-                    jit::jit_compile_lambda_deferred(self, constructed_lambda, None, None);
-                // The prototype is interned by value, so the worker gets a
-                // copy. They share the body, which the install patches and
-                // instances resolve the entry by.
-                if let Some(job) = background_job {
-                    jit::submit_background_job(job, &Gc::new(lambda.clone()));
-                }
-                lambda
-            } else {
+            NewClosure::New {
+                closure_id,
+                lambda: constructed_lambda,
+                captures,
+                spans,
+            }
+        };
+
+        (lambda, forward_index)
+    }
+
+    fn handle_new_start_closure(&mut self, offset: usize) -> Result<()> {
+        let (lambda, forward_index) = self.read_closure(offset);
+
+        // TODO: Consider moving these captures into the interned closure directly
+        // Its possible we're just doing a lot of extra capturing that way if we repeatedly copy things
+        let constructed_lambda = match lambda {
+            NewClosure::Instance(lambda) => lambda,
+            NewClosure::New {
+                closure_id,
+                lambda: constructed_lambda,
+                captures,
+                spans,
+            } => {
+                #[cfg(not(feature = "jit2"))]
+                let mut constructed_lambda = constructed_lambda;
+
+                #[cfg(feature = "jit2")]
+                let mut constructed_lambda = if crate::config::config().jit {
+                    let (lambda, background_job) =
+                        jit::jit_compile_lambda_deferred(self, constructed_lambda, None, None);
+                    // The prototype is interned by value, so the worker gets a
+                    // copy. They share the body, which the install patches and
+                    // instances resolve the entry by.
+                    if let Some(job) = background_job {
+                        jit::submit_background_job(job, &Gc::new(lambda.clone()));
+                    }
+                    lambda
+                } else {
+                    constructed_lambda
+                };
+
+                self.thread
+                    .function_interner
+                    .closure_interner
+                    .insert(closure_id, constructed_lambda.clone());
+
+                // Put the spans into the interner
+                self.thread
+                    .function_interner
+                    .spans
+                    .insert(closure_id, spans);
+
+                constructed_lambda.set_captures(captures);
+
                 constructed_lambda
-            };
-
-            self.thread
-                .function_interner
-                .closure_interner
-                .insert(closure_id, constructed_lambda.clone());
-
-            // Put the spans into the interner
-            self.thread
-                .function_interner
-                .spans
-                .insert(closure_id, spans);
-
-            constructed_lambda.set_captures(captures);
-
-            constructed_lambda
+            }
         };
 
         let value = SteelVal::Closure(Gc::new(constructed_lambda));
@@ -8579,4 +8613,15 @@ pub(crate) fn add_handler_none_none(l: &SteelVal, r: &SteelVal) -> Result<SteelV
 enum PureFunction {
     Interned(Gc<ByteCodeLambda>),
     New(u32, ByteCodeLambda),
+}
+
+// What `read_closure` found
+enum NewClosure {
+    Instance(ByteCodeLambda),
+    New {
+        closure_id: u32,
+        lambda: ByteCodeLambda,
+        captures: CaptureVec,
+        spans: Shared<[Span]>,
+    },
 }

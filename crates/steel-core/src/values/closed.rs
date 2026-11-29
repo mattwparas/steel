@@ -3472,12 +3472,17 @@ fn drop_deferred_from(collection: bool) {
 /// that reader is relying on, so it is put aside here and dropped once every
 /// other thread has been seen at a safepoint, and the caller gets a reference
 /// of its own.
-#[inline]
+#[inline(always)]
 pub(crate) fn retire_swapped(old: SteelVal) -> SteelVal {
     if !cells_shared() || !needs_release(&old) {
         return old;
     }
 
+    retire_swapped_slow(old)
+}
+
+#[inline(never)]
+fn retire_swapped_slow(old: SteelVal) -> SteelVal {
     let kept = old.clone();
     defer(Deferred::Value(old));
     kept

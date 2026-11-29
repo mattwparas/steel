@@ -3832,6 +3832,8 @@ struct ModuleBuilder<'a> {
     main: bool,
     // Only required for syntax, so its phase 0 code waits until something requires it
     for_syntax_only: bool,
+    // compile_module ran, so the module is cached and emitted already
+    compiled_module: bool,
     late_exprs: Vec<ExprKind>,
     source_ast: Vec<ExprKind>,
     local_macros: FxHashSet<InternedString>,
@@ -4937,6 +4939,7 @@ impl<'a> ModuleBuilder<'a> {
             name,
             main: true,
             for_syntax_only: false,
+            compiled_module: false,
             late_exprs: Vec::new(),
             source_ast,
             local_macros: FxHashSet::default(),
@@ -5655,7 +5658,9 @@ impl<'a> ModuleBuilder<'a> {
                 // else if !new_module.compiled_modules.contains_key(&new_module.name) {
                 let expr = new_module.compile_module()?;
                 new_module.emit(&mut new_exprs, expr);
-            } else if !downstream_validated {
+            // Something it requires changed, so the cached copy is stale. compile
+            // already replaced it unless it skipped the module itself
+            } else if !downstream_validated && !new_module.compiled_module {
                 let expr = new_module.compile_module()?;
                 new_module.emit(&mut new_exprs, expr);
             }
@@ -6069,6 +6074,8 @@ impl<'a> ModuleBuilder<'a> {
 
     // TODO: This should run again on itself, probably
     fn compile_module(&mut self) -> Result<ExprKind> {
+        self.compiled_module = true;
+
         if let Some(kernel) = self.kernel.as_mut() {
             kernel.begin_compiling(self.name.to_str().unwrap().to_string());
         }
@@ -7653,6 +7660,7 @@ impl<'a> ModuleBuilder<'a> {
             name,
             main: false,
             for_syntax_only: false,
+            compiled_module: false,
             late_exprs: Vec::new(),
             local_macros: FxHashSet::default(),
             source_ast: Vec::new(),

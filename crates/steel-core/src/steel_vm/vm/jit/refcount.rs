@@ -25,6 +25,11 @@ fn clone_one(arg: SteelVal) {
     std::mem::forget((&*arg).clone());
 }
 
+// The post-decrement and slow-decrement helpers below are called by jitted code
+// that has given up the value's reference (lowering the biased count to zero
+// itself for the post-decrement ones, on the owner thread; or as a non-owner
+// for the slow ones). Each handle is held in a ManuallyDrop so it's not
+// dropped a second time, which is what the steel_rc functions require.
 #[cross_platform_fn]
 fn drop_value_post_fast_decrement(arg: SteelVal) {
     use SteelVal::*;
@@ -34,107 +39,107 @@ fn drop_value_post_fast_decrement(arg: SteelVal) {
     match &mut *arg {
         Closure(gc) => {
             // Fast decrement
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         VectorV(v) => {
-            v.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { v.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         StringV(s) => {
-            s.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { s.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         SymbolV(s) => {
-            s.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { s.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         KeywordV(s) => {
-            s.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { s.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         Custom(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         HashMapV(hm) => {
-            hm.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { hm.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         HashSetV(hs) => {
-            hs.0 .0.fast_decrement_post_ref_count_dec();
+            unsafe { hs.0 .0.fast_decrement_post_ref_count_dec() };
         }
 
         CustomStruct(gc) => {
-            gc.fast_decrement_post_ref_count_dec();
+            unsafe { gc.fast_decrement_post_ref_count_dec() };
         }
 
         MutableStruct(gc) => {
-            gc.fast_decrement_post_ref_count_dec();
+            unsafe { gc.fast_decrement_post_ref_count_dec() };
         }
 
         PortV(gc) => {
-            gc.port.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.port.0.fast_decrement_post_ref_count_dec() };
         }
 
         IterV(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         ReducerV(r) => {
-            r.0.fast_decrement_post_ref_count_dec();
+            unsafe { r.0.fast_decrement_post_ref_count_dec() };
         }
 
         BoxedFunction(f) => {
-            f.0.fast_decrement_post_ref_count_dec();
+            unsafe { f.0.fast_decrement_post_ref_count_dec() };
         }
 
         FutureFunc(f) => {
-            f.fast_decrement_post_ref_count_dec();
+            unsafe { f.fast_decrement_post_ref_count_dec() };
         }
 
         FutureV(v) => {
-            v.0.fast_decrement_post_ref_count_dec();
+            unsafe { v.0.fast_decrement_post_ref_count_dec() };
         }
 
         BoxedIterator(i) => {
-            i.0.fast_decrement_post_ref_count_dec();
+            unsafe { i.0.fast_decrement_post_ref_count_dec() };
         }
 
         SyntaxObject(s) => {
-            s.0.fast_decrement_post_ref_count_dec();
+            unsafe { s.0.fast_decrement_post_ref_count_dec() };
         }
 
         Reference(r) => {
-            r.0.fast_decrement_post_ref_count_dec();
+            unsafe { r.0.fast_decrement_post_ref_count_dec() };
         }
 
         ListV(l) => {
-            l.inner_ptr_mut().0.fast_decrement_post_ref_count_dec();
+            unsafe { l.inner_ptr_mut().0.fast_decrement_post_ref_count_dec() };
         }
 
         Pair(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         Boxed(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         BigNum(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         BigRational(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         Complex(gc) => {
-            gc.0.fast_decrement_post_ref_count_dec();
+            unsafe { gc.0.fast_decrement_post_ref_count_dec() };
         }
 
         ByteVector(bv) => {
-            bv.vec.0.fast_decrement_post_ref_count_dec();
+            unsafe { bv.vec.0.fast_decrement_post_ref_count_dec() };
         }
 
         other => {
@@ -149,7 +154,7 @@ fn drop_value_post_fast_decrement(arg: SteelVal) {
 #[cross_platform_fn]
 fn drop_value_post_fast_decrement_closure(arg: Gc<ByteCodeLambda>) {
     let mut arg = ManuallyDrop::new(arg);
-    arg.0.fast_decrement_post_ref_count_dec();
+    unsafe { arg.0.fast_decrement_post_ref_count_dec() };
 }
 
 #[cross_platform_fn]
@@ -168,107 +173,107 @@ fn drop_value_slow_decrement(arg: SteelVal) {
     match &mut *arg {
         Closure(gc) => {
             // Fast decrement
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         VectorV(v) => {
-            v.0 .0.raw_slow_decrement();
+            unsafe { v.0 .0.raw_slow_decrement() };
         }
 
         StringV(s) => {
-            s.0 .0.raw_slow_decrement();
+            unsafe { s.0 .0.raw_slow_decrement() };
         }
 
         SymbolV(s) => {
-            s.0 .0.raw_slow_decrement();
+            unsafe { s.0 .0.raw_slow_decrement() };
         }
 
         KeywordV(s) => {
-            s.0 .0.raw_slow_decrement();
+            unsafe { s.0 .0.raw_slow_decrement() };
         }
 
         Custom(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         HashMapV(hm) => {
-            hm.0 .0.raw_slow_decrement();
+            unsafe { hm.0 .0.raw_slow_decrement() };
         }
 
         HashSetV(hs) => {
-            hs.0 .0.raw_slow_decrement();
+            unsafe { hs.0 .0.raw_slow_decrement() };
         }
 
         CustomStruct(gc) => {
-            gc.raw_slow_decrement();
+            unsafe { gc.raw_slow_decrement() };
         }
 
         MutableStruct(gc) => {
-            gc.raw_slow_decrement();
+            unsafe { gc.raw_slow_decrement() };
         }
 
         PortV(gc) => {
-            gc.port.0.raw_slow_decrement();
+            unsafe { gc.port.0.raw_slow_decrement() };
         }
 
         IterV(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         ReducerV(r) => {
-            r.0.raw_slow_decrement();
+            unsafe { r.0.raw_slow_decrement() };
         }
 
         BoxedFunction(f) => {
-            f.0.raw_slow_decrement();
+            unsafe { f.0.raw_slow_decrement() };
         }
 
         FutureFunc(f) => {
-            f.raw_slow_decrement();
+            unsafe { f.raw_slow_decrement() };
         }
 
         FutureV(v) => {
-            v.0.raw_slow_decrement();
+            unsafe { v.0.raw_slow_decrement() };
         }
 
         BoxedIterator(i) => {
-            i.0.raw_slow_decrement();
+            unsafe { i.0.raw_slow_decrement() };
         }
 
         SyntaxObject(s) => {
-            s.0.raw_slow_decrement();
+            unsafe { s.0.raw_slow_decrement() };
         }
 
         Reference(r) => {
-            r.0.raw_slow_decrement();
+            unsafe { r.0.raw_slow_decrement() };
         }
 
         ListV(l) => {
-            l.inner_ptr_mut().0.raw_slow_decrement();
+            unsafe { l.inner_ptr_mut().0.raw_slow_decrement() };
         }
 
         Pair(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         Boxed(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         BigNum(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         BigRational(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         Complex(gc) => {
-            gc.0.raw_slow_decrement();
+            unsafe { gc.0.raw_slow_decrement() };
         }
 
         ByteVector(bv) => {
-            bv.vec.0.raw_slow_decrement();
+            unsafe { bv.vec.0.raw_slow_decrement() };
         }
 
         _ => {
@@ -280,5 +285,5 @@ fn drop_value_slow_decrement(arg: SteelVal) {
 #[cross_platform_fn]
 fn drop_value_slow_decrement_closure(arg: Gc<ByteCodeLambda>) {
     let mut arg = ManuallyDrop::new(arg);
-    arg.0.raw_slow_decrement();
+    unsafe { arg.0.raw_slow_decrement() };
 }

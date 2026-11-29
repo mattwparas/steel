@@ -5008,6 +5008,9 @@ version = "0.8.3"
 [[package]]
 name = "steel-vec"
 version = "0.8.3"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "steel-webrequests"

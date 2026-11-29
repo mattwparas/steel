@@ -507,6 +507,10 @@ fn background_queue() -> &'static crossbeam_channel::Sender<QueuedJob> {
                     if let Err(crossbeam_channel::SendError(mut queued)) = returns.send(queued) {
                         queued.pay_leaks();
                     }
+                    // Values this thread made and others dropped wait on its
+                    // queue, and it never runs a collection to merge them
+                    #[cfg(feature = "biased")]
+                    steel_rc::QueueHandle::run_explicit_merge();
                 }
             })
             .expect("spawning the background jit thread");

@@ -886,8 +886,8 @@ fn closure_field_offset(field: usize) -> i32 {
 }
 
 /// The biased half-word, which generated code adjusts directly. The owner id is
-/// in the high bits and its count in the low bits, so `word +/- 1` only moves
-/// the count.
+/// in the low bits (`steel_rc::biased_tid_mask`) and its count above it, so
+/// `word +/- steel_rc::biased_counter_one()` only moves the count.
 fn biased_word_offset() -> i32 {
     steel_rc::biased_offset() as i32
 }
@@ -6848,19 +6848,6 @@ impl FunctionTranslator<'_> {
         self.builder.ins().band(right_type, in_bounds)
     }
 
-    // The same, and no other thread is running, so the fields can be
-    // written in place.
-    fn mstruct_fast_check(
-        &mut self,
-        ptr: Value,
-        descriptor: StructTypeDescriptor,
-        index: usize,
-    ) -> Value {
-        let checked = self.mstruct_type_check(ptr, descriptor, index);
-        let alone = self.single_threaded();
-        self.builder.ins().band(checked, alone)
-    }
-
     fn mstruct_field_offset(index: usize) -> i32 {
         (MutableStructStorage::data_offset() + index * core::mem::size_of::<SteelVal>()) as i32
     }
@@ -6977,30 +6964,45 @@ impl FunctionTranslator<'_> {
             let field = ctx.i64_const(index as i64);
             ctx.call_helper_checked(MSTRUCT_SET_SLOW, [key, value, field, new])
         };
+        // Alone, a load and a store. With other threads running, the same
+        // under the struct's lock, as `set_index` does.
         let write = move |ctx: &mut Self, ptr: Value| {
             let offset = Self::mstruct_field_offset(index);
-            let old = ctx
-                .builder
-                .ins()
-                .load(types::I128, MemFlagsData::trusted(), ptr, offset);
-            ctx.builder
-                .ins()
-                .store(MemFlagsData::trusted(), new, ptr, offset);
-            old
+            let alone = ctx.single_threaded();
+            ctx.converging_if(
+                alone,
+                |ctx| {
+                    let old =
+                        ctx.builder
+                            .ins()
+                            .load(types::I128, MemFlagsData::trusted(), ptr, offset);
+                    ctx.builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), new, ptr, offset);
+                    old
+                },
+                |ctx| {
+                    let lock = ctx
+                        .builder
+                        .ins()
+                        .iadd_imm_s(ptr, MutableStructStorage::aux_offset() as i64);
+                    ctx.swap_under_lock(lock, ptr, offset, new)
+                },
+                types::I128,
+            )
         };
 
         let result = if self.mstruct_proven(register, descriptor) {
             let ptr = self.unbox_value_to_pointer(value);
-            let unshared = self.single_threaded();
-            self.converging_if(unshared, |ctx| write(ctx, ptr), slow, types::I128)
+            write(self, ptr)
         } else {
             let is_struct = self.is_type(value, SteelVal::MUTABLE_STRUCT_TAG);
             let result = self.converging_if(
                 is_struct,
                 |ctx| {
                     let ptr = ctx.unbox_value_to_pointer(value);
-                    let fast = ctx.mstruct_fast_check(ptr, descriptor, index);
-                    ctx.converging_if(fast, |ctx| write(ctx, ptr), slow, types::I128)
+                    let checked = ctx.mstruct_type_check(ptr, descriptor, index);
+                    ctx.converging_if(checked, |ctx| write(ctx, ptr), slow, types::I128)
                 },
                 slow,
                 types::I128,
@@ -7643,7 +7645,7 @@ impl FunctionTranslator<'_> {
     }
 
     // Inline decrement of a steel_rc::weak::Weak. ptr is the ArcInner, the weak
-    // count sits at offset 8.
+    // count sits at `steel_rc::weak::weak_offset` (4, after a u32 strong count).
     //
     // The raw counter has an implicit +1 while the heap owns the box. 2 is the
     // last handle to a live box, whose value is released now (`Drop for
@@ -7744,7 +7746,7 @@ impl FunctionTranslator<'_> {
     }
 
     /// Is this object biased to the running thread? BRC packs the owner id into
-    /// the high bits of the biased half-word, so read it out and compare.
+    /// the low bits of the biased half-word, so mask it out and compare.
     ///
     /// An unowned object has a zero id, and `VmCore::thread_id` is never zero
     /// in jitted code, so the unowned case fails to match.

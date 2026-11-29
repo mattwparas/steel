@@ -1,3 +1,5 @@
+use core::fmt;
+use core::iter::FusedIterator;
 use core::mem::{self};
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -12,8 +14,10 @@ use super::Vec;
 /// # Example
 ///
 /// ```
-/// let mut v = vec![0, 1, 2];
-/// let iter: std::vec::Drain<'_, _> = v.drain(..);
+/// let mut v: steel_vec::Vec<i32> = [0, 1, 2].into_iter().collect();
+/// let drained: std::vec::Vec<i32> = v.drain(1..).collect();
+/// assert_eq!(drained, [1, 2]);
+/// assert_eq!(&v[..], &[0]);
 /// ```
 pub struct Drain<'a, T: 'a> {
     /// Index of tail to preserve
@@ -31,7 +35,7 @@ impl<'a, T> Drain<'a, T> {
     /// # Examples
     ///
     /// ```
-    /// let mut vec = vec!['a', 'b', 'c'];
+    /// let mut vec: steel_vec::Vec<char> = ['a', 'b', 'c'].into_iter().collect();
     /// let mut drain = vec.drain(..);
     /// assert_eq!(drain.as_slice(), &['a', 'b', 'c']);
     /// let _ = drain.next().unwrap();
@@ -124,7 +128,13 @@ impl<T> Drop for Drain<'_, T> {
             // it from the original vec but also avoid creating a &mut to the front since that could
             // invalidate raw pointers to it which some unsafe code might rely on.
             let vec_ptr = vec.as_mut().as_mut_ptr();
-            let drop_offset = drop_ptr.offset_from_unsigned(vec_ptr);
+            // Zero sized elements all sit at the same address, and
+            // offset_from_unsigned panics on them
+            let drop_offset = if mem::size_of::<T>() == 0 {
+                0
+            } else {
+                drop_ptr.offset_from_unsigned(vec_ptr)
+            };
             let to_drop = ptr::slice_from_raw_parts_mut(vec_ptr.add(drop_offset), drop_len);
             ptr::drop_in_place(to_drop);
         }
@@ -132,3 +142,10 @@ impl<T> Drop for Drain<'_, T> {
 }
 
 impl<T> ExactSizeIterator for Drain<'_, T> {}
+impl<T> FusedIterator for Drain<'_, T> {}
+
+impl<T: fmt::Debug> fmt::Debug for Drain<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Drain").field(&self.iter.as_slice()).finish()
+    }
+}

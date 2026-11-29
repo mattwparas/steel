@@ -3,10 +3,13 @@ use std::fmt;
 use std::mem;
 use std::ops::Deref;
 use std::ptr::{self, drop_in_place, NonNull};
-use std::sync::atomic::{self, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicU32, Ordering};
 
+// Sized only: there is no way to make an unsized one (no unsizing coercion),
+// and freeing the block computes its layout after the value was dropped, which
+// for an unsized value would mean reading the dropped value's size
 #[repr(C)]
-struct ArcInner<T: ?Sized> {
+struct ArcInner<T> {
     strong: RefCount,
     weak: RefCount,
     data: T,
@@ -15,6 +18,10 @@ struct ArcInner<T: ?Sized> {
 /// The counter type in the header. Generated code loads it directly, so the
 /// width has to come from here rather than being assumed at the call site.
 pub type RefCount = AtomicU32;
+
+/// Past this many handles a count change aborts, leaving room before the
+/// counter wraps (`u32::MAX` also marks a weak count that's locked)
+const MAX_REFCOUNT: u32 = i32::MAX as u32;
 
 pub const fn ref_count_width() -> usize {
     core::mem::size_of::<RefCount>()
@@ -27,20 +34,20 @@ pub const fn weak_offset<T>() -> usize {
 }
 
 #[repr(transparent)]
-pub struct Arc<T: ?Sized> {
+pub struct Arc<T> {
     ptr: NonNull<ArcInner<T>>,
 }
 
-unsafe impl<T: ?Sized + Send + Sync> Send for Arc<T> {}
-unsafe impl<T: ?Sized + Send + Sync> Sync for Arc<T> {}
+unsafe impl<T: Send + Sync> Send for Arc<T> {}
+unsafe impl<T: Send + Sync> Sync for Arc<T> {}
 
 #[repr(C)]
-pub struct Weak<T: ?Sized> {
+pub struct Weak<T> {
     ptr: NonNull<ArcInner<T>>,
 }
 
-unsafe impl<T: ?Sized + Send + Sync> Send for Weak<T> {}
-unsafe impl<T: ?Sized + Send + Sync> Sync for Weak<T> {}
+unsafe impl<T: Send + Sync> Send for Weak<T> {}
+unsafe impl<T: Send + Sync> Sync for Weak<T> {}
 
 impl<T> Arc<T> {
     pub fn new(data: T) -> Self {
@@ -87,7 +94,7 @@ impl<T> Arc<T> {
     }
 }
 
-impl<T: ?Sized> Arc<T> {
+impl<T> Arc<T> {
     #[inline]
     fn inner(&self) -> &ArcInner<T> {
         unsafe { self.ptr.as_ref() }
@@ -114,6 +121,11 @@ impl<T: ?Sized> Arc<T> {
                 std::hint::spin_loop();
                 cur = this.inner().weak.load(Ordering::Relaxed);
                 continue;
+            }
+            // As in std, too many handles abort, since unwinding with
+            // the count wrong could free a live value
+            if cur > MAX_REFCOUNT {
+                std::process::abort();
             }
             match this.inner().weak.compare_exchange(
                 cur,
@@ -147,7 +159,7 @@ impl<T: ?Sized> Arc<T> {
     }
 }
 
-impl<T: ?Sized> Deref for Arc<T> {
+impl<T> Deref for Arc<T> {
     type Target = T;
 
     #[inline]
@@ -156,18 +168,18 @@ impl<T: ?Sized> Deref for Arc<T> {
     }
 }
 
-impl<T: ?Sized> Clone for Arc<T> {
+impl<T> Clone for Arc<T> {
     #[inline]
     fn clone(&self) -> Self {
         let old = self.inner().strong.fetch_add(1, Ordering::Relaxed);
-        if old > i32::MAX as u32 {
+        if old > MAX_REFCOUNT {
             std::process::abort();
         }
         Arc { ptr: self.ptr }
     }
 }
 
-impl<T: ?Sized> Drop for Arc<T> {
+impl<T> Drop for Arc<T> {
     fn drop(&mut self) {
         if self.inner().strong.fetch_sub(1, Ordering::Release) != 1 {
             return;
@@ -189,7 +201,7 @@ impl<T> Weak<T> {
     }
 }
 
-impl<T: ?Sized> Weak<T> {
+impl<T> Weak<T> {
     #[inline]
     fn inner(&self) -> &ArcInner<T> {
         unsafe { self.ptr.as_ref() }
@@ -205,6 +217,10 @@ impl<T: ?Sized> Weak<T> {
         loop {
             if cur == 0 {
                 return None;
+            }
+            // As in `Arc::clone`
+            if cur > MAX_REFCOUNT {
+                std::process::abort();
             }
             match self.inner().strong.compare_exchange(
                 cur,
@@ -245,18 +261,19 @@ impl<T: ?Sized> Weak<T> {
     }
 }
 
-impl<T: ?Sized> Clone for Weak<T> {
+impl<T> Clone for Weak<T> {
     #[inline]
     fn clone(&self) -> Self {
         let old = self.inner().weak.fetch_add(1, Ordering::Relaxed);
-        if old > i32::MAX as u32 {
-            panic!("Weak count overflowed");
+        // Abort rather than panic: the count is already raised
+        if old > MAX_REFCOUNT {
+            std::process::abort();
         }
         Weak { ptr: self.ptr }
     }
 }
 
-impl<T: ?Sized> Drop for Weak<T> {
+impl<T> Drop for Weak<T> {
     fn drop(&mut self) {
         if self.inner().weak.fetch_sub(1, Ordering::Release) != 1 {
             return;
@@ -264,27 +281,24 @@ impl<T: ?Sized> Drop for Weak<T> {
         atomic::fence(Ordering::Acquire);
 
         unsafe {
-            alloc::dealloc(
-                self.ptr.as_ptr() as *mut u8,
-                Layout::for_value(self.ptr.as_ref()),
-            );
+            alloc::dealloc(self.ptr.as_ptr() as *mut u8, Layout::new::<ArcInner<T>>());
         }
     }
 }
 
-impl<T: ?Sized + fmt::Debug> fmt::Debug for Arc<T> {
+impl<T: fmt::Debug> fmt::Debug for Arc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 
-impl<T: ?Sized + fmt::Display> fmt::Display for Arc<T> {
+impl<T: fmt::Display> fmt::Display for Arc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&**self, f)
     }
 }
 
-impl<T: ?Sized> fmt::Debug for Weak<T> {
+impl<T> fmt::Debug for Weak<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(Weak)")
     }
@@ -296,27 +310,27 @@ impl<T: Default> Default for Arc<T> {
     }
 }
 
-impl<T: ?Sized + PartialEq> PartialEq for Arc<T> {
+impl<T: PartialEq> PartialEq for Arc<T> {
     fn eq(&self, other: &Self) -> bool {
         **self == **other
     }
 }
 
-impl<T: ?Sized + Eq> Eq for Arc<T> {}
+impl<T: Eq> Eq for Arc<T> {}
 
-impl<T: ?Sized + std::hash::Hash> std::hash::Hash for Arc<T> {
+impl<T: std::hash::Hash> std::hash::Hash for Arc<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (**self).hash(state);
     }
 }
 
-impl<T: ?Sized + PartialOrd> PartialOrd for Arc<T> {
+impl<T: PartialOrd> PartialOrd for Arc<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         (**self).partial_cmp(&**other)
     }
 }
 
-impl<T: ?Sized + Ord> Ord for Arc<T> {
+impl<T: Ord> Ord for Arc<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (**self).cmp(&**other)
     }

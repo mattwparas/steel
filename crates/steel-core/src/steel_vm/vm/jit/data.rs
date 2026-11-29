@@ -758,16 +758,16 @@ fn jit_check_in(ctx: *mut VmCore) {
     }
 }
 
-// `#%set-box!` on a box other threads may be reading. `arg` is only lent, and
-// is known to be a box.
+// A value jitted code swapped out of a box other threads may be reading.
 #[cross_platform_fn]
-fn set_box_shared(arg: SteelVal, value: SteelVal) -> SteelVal {
-    let arg = core::mem::ManuallyDrop::new(arg);
+fn retire_swapped_jit(old: SteelVal) -> SteelVal {
+    crate::values::closed::retire_swapped(old)
+}
 
-    match &*arg {
-        SteelVal::HeapAllocated(h) => h.set_and_return(value),
-        _ => unreachable!("checked by the caller"),
-    }
+// A value jitted code removed from a vector other threads may be reading.
+#[cross_platform_fn]
+fn retire_removed_jit(old: SteelVal) {
+    crate::values::closed::retire_removed(old)
 }
 
 // `#%unbox` on a box other threads may be writing. The box is only lent,
@@ -816,30 +816,6 @@ fn vector_ref_shared(vector: SteelVal, index: usize) -> core::mem::MaybeUninit<S
             none
         }
     }
-}
-
-// `vector-set!` on a vector other threads may be reading. Both values are
-// only lent, and `vector` is known to be a mutable vector. Stores nothing and
-// says so if the index is out of bounds.
-#[cross_platform_fn]
-fn vector_set_shared(vector: SteelVal, index: usize, value: SteelVal) -> bool {
-    let vector = core::mem::ManuallyDrop::new(vector);
-    let value = core::mem::ManuallyDrop::new(value);
-
-    let SteelVal::MutableVector(handle) = &*vector else {
-        unreachable!("checked by the caller")
-    };
-
-    let old = {
-        let mut guard = unsafe { &*handle.inner.as_ptr() }.write();
-        match guard.value.get_mut(index) {
-            Some(slot) => core::mem::replace(slot, (*value).clone()),
-            None => return false,
-        }
-    };
-    crate::values::closed::retire_removed(old);
-
-    true
 }
 
 // TODO: Lets optimize this?

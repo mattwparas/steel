@@ -437,6 +437,10 @@ mod executor {
                 queue.waker = Some(cx.waker().clone());
             }
             while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
+            // Values this thread made and others dropped wait on its queue,
+            // and it never runs a collection to merge them
+            #[cfg(feature = "biased")]
+            steel_rc::QueueHandle::run_explicit_merge();
             Poll::<()>::Pending
         }));
     }

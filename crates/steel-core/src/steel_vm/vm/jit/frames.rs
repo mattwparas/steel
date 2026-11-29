@@ -131,7 +131,10 @@ fn grow_stack_slow(ctx: *mut VmCore) {
 #[cross_platform_fn]
 fn stack_ensure_capacity(ctx: *mut VmCore, capacity: usize) {
     let ctx = unsafe { &mut *ctx };
-    ctx.thread.stack.reserve_exact(capacity)
+    // The jit has already bumped the length past the capacity, which reserve
+    // allows. Amortized, so a deep stack built a few slots at a time doesn't
+    // reallocate on nearly every push.
+    ctx.thread.stack.reserve(capacity)
 }
 
 #[cross_platform_fn]

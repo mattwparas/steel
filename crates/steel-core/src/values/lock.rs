@@ -177,7 +177,13 @@ impl<T> Drop for SpinGuard<'_, T> {
     fn drop(&mut self) {
         // Only the holder changes an odd number, so this is the acquire's
         // number plus one.
-        self.lock.locked.fetch_add(1, Ordering::Release);
+        // A load and a store rather than an add: nothing else writes an odd
+        // number, so no other write can land in between, and a store is
+        // cheaper than a locked add
+        let current = self.lock.locked.load(Ordering::Relaxed);
+        self.lock
+            .locked
+            .store(current.wrapping_add(1), Ordering::Release);
     }
 }
 

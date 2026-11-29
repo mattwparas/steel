@@ -16,8 +16,7 @@ use std::thread::JoinHandle;
 
 use core::{cell::Cell, sync::atomic::Ordering};
 
-use core::convert::TryInto;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 
 use std::{alloc, cmp, fmt, iter, mem, ptr};
 
@@ -40,8 +39,8 @@ pub mod weak;
 const TID_BITS: u32 = 14;
 const MAX_TID: u32 = (1 << TID_BITS) - 1;
 
-/// Handed out when no id is available. Never equal to anything, so an object
-/// allocated by such a thread is never biased and takes the atomic path.
+/// Handed out when no id is available. A thread with it owns nothing: what it
+/// allocates starts out merged, so every count change takes the atomic path.
 const SENTINEL: u32 = MAX_TID;
 const SENTINEL_ID: NonZeroU32 = NonZeroU32::new(SENTINEL).unwrap();
 
@@ -63,21 +62,23 @@ impl Drop for TidReleaser {
     fn drop(&mut self) {
         let id = MY_TID.with(|tid| tid.replace(0));
         if id != 0 && id != SENTINEL {
-            if let Ok(mut free) = FREE_TIDS.lock() {
-                free.push(id);
-            }
+            QueueHandle::release_tid(id);
         }
     }
+}
+
+/// The free list, even if a thread panicked holding it. Nothing on it is left
+/// half changed, since it's only ever pushed to and popped.
+fn free_tids() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    FREE_TIDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Ids are recycled on thread exit, so the id space bounds concurrently live
 /// threads rather than total thread creations. That keeps the id small enough
 /// for a long running process.
 fn acquire_tid() -> u32 {
-    if let Ok(mut free) = FREE_TIDS.lock() {
-        if let Some(id) = free.pop() {
-            return id;
-        }
+    if let Some(id) = free_tids().pop() {
+        return id;
     }
 
     let mut current = NEXT_TID.load(Ordering::Relaxed);
@@ -103,7 +104,7 @@ fn acquire_tid() -> u32 {
 /// are reused so they stay small enough to pack into the biased half-word.
 /// Biased RC only needs one live thread to believe it owns an object, and a
 /// recycled id preserves that.
-#[derive(Debug, Clone, Copy, Hash, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct ThreadId(pub(crate) NonZeroU32);
 
@@ -141,16 +142,6 @@ impl ThreadId {
             id
         });
         Self::new(NonZeroU32::new(raw).unwrap_or(SENTINEL_ID))
-    }
-}
-
-impl PartialEq for ThreadId {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        match (self.0.get(), other.0.get()) {
-            (SENTINEL, _) | (_, SENTINEL) => false,
-            (a, b) => a == b,
-        }
     }
 }
 
@@ -218,8 +209,11 @@ pub const fn shared_offset() -> usize {
 #[derive(Debug)]
 pub struct RcWord {
     /// Owner id in the low `TID_BITS`, the owner's count above it. Only the
-    /// owner thread touches it, hence a plain `Cell`.
-    biased: Cell<u32>,
+    /// owner thread writes it, but other threads read the owner id (to pick
+    /// the fast or slow path, and which queue to hand a value to), so it's
+    /// atomic. Relaxed throughout: that compiles to plain loads and stores,
+    /// which is what the jit's inline paths do too.
+    biased: AtomicU32,
     shared: SharedPacked,
 }
 
@@ -379,8 +373,20 @@ impl Packed {
         }
     }
 
+    #[cfg(test)]
     fn update_counter(&mut self, f: impl FnOnce(i32) -> i32) {
         self.set_value((f)(self.value()))
+    }
+
+    /// Adds the owner's count in at a merge. A saturated count stays put, as
+    /// for `saturating_inc`: it no longer says how many references there
+    /// are, so moving it off the limit could later free a live object.
+    #[inline(always)]
+    fn merge_count(&mut self, biased: i32) {
+        let v = self.value();
+        if v != MIN_SHARED_COUNT && v != MAX_SHARED_COUNT {
+            self.set_value(v.saturating_add(biased));
+        }
     }
 
     fn new_with(value: i32, merged: bool, queued: bool) -> Self {
@@ -401,6 +407,17 @@ impl Packed {
 
     pub fn new() -> Self {
         Self::new_with(0, false, false)
+    }
+}
+
+/// `native` iterations normally, `miri` under Miri, which runs code about a
+/// thousand times slower
+#[cfg(test)]
+pub(crate) const fn iterations(native: usize, miri: usize) -> usize {
+    if cfg!(miri) {
+        miri
+    } else {
+        native
     }
 }
 
@@ -460,15 +477,15 @@ impl SharedPacked {
     }
 
     pub fn is_merged(&self) -> bool {
-        self.0.fetch_and(FLAG_MERGED, Ordering::Relaxed) != 0
+        self.0.load(Ordering::Acquire) & FLAG_MERGED != 0
     }
 
     pub fn is_queued(&self) -> bool {
-        self.0.fetch_and(FLAG_QUEUED, Ordering::Relaxed) != 0
+        self.0.load(Ordering::Acquire) & FLAG_QUEUED != 0
     }
 
     pub fn value(&self) -> u32 {
-        self.0.fetch_and(VALUE_MASK, Ordering::Relaxed)
+        self.0.load(Ordering::Acquire) & VALUE_MASK
     }
 }
 
@@ -482,10 +499,18 @@ impl RcWord {
     pub fn new() -> Self {
         let id = ThreadId::current_thread();
 
-        // debug_assert!(QueueHandle::is_thread_registered(id));
+        // A thread without an id can't own anything, since nothing would
+        // ever drain a queue for it. So the value starts out merged, with its
+        // one reference in the shared count.
+        if id.raw() == SENTINEL {
+            return Self {
+                biased: AtomicU32::new(0),
+                shared: SharedPacked(AtomicU32::new(Packed::new_with(1, true, false).0)),
+            };
+        }
 
         Self {
-            biased: Cell::new(pack_biased(id.raw(), 1)),
+            biased: AtomicU32::new(pack_biased(id.raw(), 1)),
             shared: SharedPacked::new(),
         }
     }
@@ -505,34 +530,43 @@ impl RcWord {
     /// The thread local portion of the count. A cheap, non destructive hint,
     /// unlike `has_unique_ref`, which consumes the shared count when it wins.
     pub fn biased_count(&self) -> u32 {
-        self.biased.get() >> COUNTER_SHIFT
+        self.biased.load(Ordering::Relaxed) >> COUNTER_SHIFT
     }
 
     /// The thread this object is biased to, if any.
     #[inline(always)]
     pub fn owner(&self) -> Option<ThreadId> {
-        match self.biased.get() & TID_MASK {
+        match self.owner_bits() {
             0 => None,
             tid => Some(ThreadId::new(unsafe { NonZeroU32::new_unchecked(tid) })),
         }
     }
 
-    /// Unbias the object, leaving the count alone. BRC's `biased.tid := 0`.
     #[inline(always)]
-    pub fn clear_owner(&self) {
-        self.biased.set(self.biased.get() & !TID_MASK);
+    fn owner_bits(&self) -> u32 {
+        self.biased.load(Ordering::Relaxed) & TID_MASK
+    }
+
+    /// Unbias the object, leaving the count alone. BRC's `biased.tid := 0`.
+    /// Only the owner (or a thread standing in for one that exited) may.
+    #[inline(always)]
+    pub(crate) fn clear_owner(&self) {
+        let word = self.biased.load(Ordering::Relaxed);
+        self.biased.store(word & !TID_MASK, Ordering::Relaxed);
     }
 
     /// Masks the incoming value. The count shares a word with the owner id, so
     /// a wrapping decrement has to stay inside its own field.
     #[inline(always)]
     fn set_biased_count(&self, counter: u32) {
-        self.biased.set(
-            (self.biased.get() & TID_MASK) | ((counter & BIASED_COUNTER_MASK) << COUNTER_SHIFT),
+        let word = self.biased.load(Ordering::Relaxed);
+        self.biased.store(
+            (word & TID_MASK) | ((counter & BIASED_COUNTER_MASK) << COUNTER_SHIFT),
+            Ordering::Relaxed,
         );
     }
 
-    pub fn fast_increment(&self) {
+    pub(crate) fn fast_increment(&self) {
         let counter = self.biased_count();
 
         if counter == MAX_BIASED_COUNT {
@@ -545,40 +579,10 @@ impl RcWord {
         self.set_biased_count(counter + 1);
     }
 
-    pub fn slow_increment(&self) {
-        // loop {
-        //     // TODO: Do some reading on the memory implications here
-        //     // Do we have to read the whole thing together?
-        //     let old = self.shared.load(Ordering::Relaxed);
-        //     let mut new = old;
-        //     new.update_counter(|x| x + 1);
-
-        //     if self
-        //         .rcword
-        //         .shared
-        //         .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-        //         .is_ok()
-        //     {
-        //         break;
-        //     }
-        // }
-
-        // TODO: Use fetch update instead!
-        // self.rcword
-        //     .shared
-        //     .0
-        //     .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |old| {
-        //         let mut value = Packed(old);
-        //         value.update_counter(|x| x + 1);
-        //         Some(value.0)
-        //     });
-
+    pub(crate) fn slow_increment(&self) {
         let mut old = self.shared.load(Ordering::Relaxed);
 
         loop {
-            // TODO: Do some reading on the memory implications here
-            // Do we have to read the whole thing together?
-            // let old = self.shared.load(Ordering::Relaxed);
             let mut new = old;
             new.saturating_inc();
 
@@ -594,19 +598,24 @@ impl RcWord {
         }
     }
 
-    pub fn increment(&self) {
-        // let owner_tid = self.thread_id.load(Ordering::Relaxed);
-        let owner_tid = self.owner();
-        let my_tid = ThreadId::current_thread();
-
-        if owner_tid == Some(my_tid) {
+    pub(crate) fn increment(&self) {
+        if self.owner() == Some(ThreadId::current_thread()) {
             self.fast_increment();
         } else {
             self.slow_increment();
         }
     }
 
-    pub fn fast_decrement_drop_impl(&self) -> DecrementAction {
+    /// The owner's last biased reference went. BRC's implicit merge: mark the
+    /// counts merged, and free if nothing is left.
+    ///
+    /// Except for a queued value. Its owner's queue points at it without a
+    /// reference, and merges and frees it when drained, so it's left to that.
+    /// Freeing it here would leave the queue pointing at freed memory: the
+    /// shared count of a queued value can come back up to zero (another thread
+    /// clones a reference the owner later drops) with the queue entry still
+    /// pending.
+    pub(crate) fn fast_decrement_drop_impl(&self) -> DecrementAction {
         let mut new;
 
         // Once the merge below is published, another thread dropping the last
@@ -620,6 +629,10 @@ impl RcWord {
         let mut old = self.shared.load(Ordering::Relaxed);
 
         loop {
+            if old.is_queued() && !old.is_merged() {
+                return DecrementAction::DoNothing;
+            }
+
             new = old;
             new.set_merged(true);
             match self
@@ -642,7 +655,7 @@ impl RcWord {
         }
     }
 
-    pub fn fast_decrement(&self) -> DecrementAction {
+    pub(crate) fn fast_decrement(&self) -> DecrementAction {
         self.set_biased_count(self.biased_count() - 1);
         if self.biased_count() > 0 {
             return DecrementAction::DoNothing;
@@ -651,132 +664,147 @@ impl RcWord {
         self.fast_decrement_drop_impl()
     }
 
-    pub fn slow_decrement(&self) -> DecrementAction {
-        // let mut old;
-        // let mut new;
-        // loop {
-        //     old = self.shared.load(Ordering::Relaxed);
-        //     new = old;
-
-        //     new.update_counter(|x| x - 1);
-
-        //     if new.get_counter() < 0 {
-        //         new.set_queued(true);
-        //     }
-
-        //     if self
-        //         .rcword
-        //         .shared
-        //         .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-        //         .is_ok()
-        //     {
-        //         break;
-        //     }
-        // }
-
-        let mut old = self.shared.load(Ordering::Relaxed);
-        let mut new;
+    /// A decrement by a thread that isn't the owner. The first one to take the
+    /// shared count below zero queues the value: `queue` is called with the
+    /// owner, and hands it the caller's handle, which the queue keeps without
+    /// a reference until the owner merges. Never returns `Queue`.
+    pub(crate) fn slow_decrement_with(&self, queue: impl FnOnce(ThreadId)) -> DecrementAction {
         loop {
-            new = old;
-            new.saturating_dec();
+            // Read before the change below. Once this thread queues the value,
+            // the owner can clear its id at any time (its last reference
+            // going), but leaves the merge to the queue, so the queue to use
+            // is the one of the id as it was before.
+            let tid = self.owner_bits();
 
-            if new.get_counter() < 0 {
-                new.set_queued(true);
-            }
+            let mut old = self.shared.load(Ordering::Relaxed);
+            let mut new;
+            let mut owner_merging = false;
+            loop {
+                new = old;
+                new.saturating_dec();
 
-            match self
-                .shared
-                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(e) => {
-                    old = Packed(e);
+                if !old.is_merged() && !old.is_queued() && new.get_counter() < 0 {
+                    if tid == 0 {
+                        // No owner and not merged yet: the owner is between
+                        // clearing its id and publishing the merge. There's no
+                        // queue to hand it to, so wait for the merge to show.
+                        owner_merging = true;
+                        break;
+                    }
+                    new.set_queued(true);
+                }
+
+                match self
+                    .shared
+                    .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(e) => {
+                        old = Packed(e);
+                    }
                 }
             }
-        }
 
-        std::sync::atomic::fence(Ordering::Acquire);
+            if owner_merging {
+                std::thread::yield_now();
+                continue;
+            }
 
-        if old.get_queued() != new.get_queued() {
-            self.merge_for_exited_owner()
-                .unwrap_or(DecrementAction::Queue)
-        } else if new.get_merged() && new.get_counter() == 0 {
-            DecrementAction::Deallocate
-        } else {
-            DecrementAction::DoNothing
+            std::sync::atomic::fence(Ordering::Acquire);
+
+            return if new.is_queued() && !old.is_queued() {
+                self.hand_to_owner(tid, queue)
+            } else if new.is_merged() && new.get_counter() == 0 {
+                DecrementAction::Deallocate
+            } else {
+                DecrementAction::DoNothing
+            };
         }
     }
 
-    pub fn decrement(&self) -> DecrementAction {
-        // let owner_tid = self.thread_id.load(Ordering::Relaxed);
-        let owner_tid = self.owner();
-        let my_tid = ThreadId::current_thread();
+    /// `slow_decrement_with` for callers with no handle to queue: a queued
+    /// value is left for its owner to merge without an entry, which only
+    /// leaks. For tests of the counts.
+    #[cfg(test)]
+    pub(crate) fn slow_decrement(&self) -> DecrementAction {
+        self.slow_decrement_with(|_| ())
+    }
 
-        if owner_tid == Some(my_tid) {
+    /// `queue` is as for `slow_decrement_with`.
+    pub(crate) fn decrement_with(&self, queue: impl FnOnce(ThreadId)) -> DecrementAction {
+        if self.owner() == Some(ThreadId::current_thread()) {
             self.fast_decrement()
         } else {
-            self.slow_decrement()
+            self.slow_decrement_with(queue)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrement(&self) -> DecrementAction {
+        self.decrement_with(|_| ())
     }
 }
 
 impl RcWord {
-    /// For a thread that is not the owner and has just taken the shared count
-    /// below zero: if the owner has exited, merges the counts in its place and
-    /// says what is left to do. `None` means the owner may still be running,
-    /// and the value goes on its queue as usual.
+    /// For the thread that just queued this, for owner `tid`: hands it to the
+    /// owner's queue, or if the owner has exited, merges the counts in its
+    /// place and says what's left to do.
     ///
-    /// Without this, a value that outlives the thread that made it is never
-    /// freed, since the queue of a thread that is gone is never read.
-    fn merge_for_exited_owner(&self) -> Option<DecrementAction> {
-        let merged = self.merge_exited_owner()?;
+    /// Without the second case a value that outlives the thread that made it
+    /// is never freed, since the queue of a thread that is gone is never read.
+    /// Both happen with the free list locked. An exiting thread drains its
+    /// queue and frees its id under the same lock, so a value is either on
+    /// the queue before the drain or finds the id free afterwards.
+    fn hand_to_owner(&self, tid: u32, queue: impl FnOnce(ThreadId)) -> DecrementAction {
+        let free = free_tids();
 
-        Some(if merged.get_counter() == 0 {
-            DecrementAction::Deallocate
-        } else {
-            DecrementAction::DoNothing
-        })
-    }
+        if free.contains(&tid) {
+            // An id on the free list belongs to no thread, and can't be handed
+            // out again while the list is locked, so nothing else reads or
+            // writes the biased half during the merge. Nothing else merges
+            // either: the owner's queue was drained before its id was freed,
+            // and only this thread queued the value.
+            let merged = self.merge_biased();
+            drop(free);
 
-    /// If the owner has exited, merges the counts in its place and gives the
-    /// shared half as it then is. `None` means the owner may still be
-    /// running, or that the counts are merged already.
-    ///
-    /// For the thread that queued the value, which is the only one allowed
-    /// to touch it without holding a reference.
-    fn merge_exited_owner(&self) -> Option<Packed> {
-        // An id on the free list belongs to no thread, and can't be handed
-        // out again while the list is locked. So nothing else reads or writes
-        // the biased half during the merge. The id is read with the list
-        // locked, since another thread may have merged while this one waited.
-        let free = FREE_TIDS.lock().ok()?;
-        let tid = self.biased.get() & TID_MASK;
-        if tid == 0 || tid == SENTINEL || !free.contains(&tid) {
-            return None;
+            return if merged.get_counter() == 0 {
+                DecrementAction::Deallocate
+            } else {
+                DecrementAction::DoNothing
+            };
         }
 
+        queue(ThreadId::new(
+            NonZeroU32::new(tid).expect("a queued value has an owner"),
+        ));
+        drop(free);
+
+        DecrementAction::DoNothing
+    }
+
+    /// Folds the owner's count into the shared half and marks it merged,
+    /// giving the shared half as it then is. For the owner merging a queued
+    /// value, or a thread standing in for an owner that exited.
+    fn merge_biased(&self) -> Packed {
+        // Read and give up before the merge is published, after which another
+        // thread can free this. See `fast_decrement_drop_impl`.
         let biased = self.biased_count() as i32;
-        // As in `fast_decrement_drop_impl`, before the merge is published.
         self.clear_owner();
 
         let mut old = self.shared.load(Ordering::Acquire);
-        let mut new;
         loop {
-            new = old;
-            new.update_counter(|x| x + biased);
+            let mut new = old;
+            new.merge_count(biased);
             new.set_merged(true);
 
             match self
                 .shared
                 .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
             {
-                Ok(_) => break,
+                Ok(_) => return new,
                 Err(e) => old = Packed(e),
             }
         }
-        drop(free);
-
-        Some(new)
     }
 
     /// The same for a thread that holds a reference, so that it can find
@@ -786,10 +814,8 @@ impl RcWord {
     /// A value that is queued is left alone. The thread that queued it holds
     /// no reference, and relies on nothing being freed until it has merged.
     fn merge_exited_owner_while_held(&self) -> bool {
-        let Ok(free) = FREE_TIDS.lock() else {
-            return false;
-        };
-        let tid = self.biased.get() & TID_MASK;
+        let free = free_tids();
+        let tid = self.owner_bits();
         if tid == 0 || tid == SENTINEL || !free.contains(&tid) {
             return self.owner().is_none() && self.shared.load(Ordering::Acquire).is_merged();
         }
@@ -803,7 +829,7 @@ impl RcWord {
             }
 
             let mut new = old;
-            new.update_counter(|x| x + biased);
+            new.merge_count(biased);
             new.set_merged(true);
 
             match self
@@ -831,7 +857,7 @@ impl RcWord {
         // The biased half first. Read in this order, a reference the owner
         // gives up between the two reads is counted and one it takes is
         // counted too, so the sum can only err upward.
-        let biased = self.biased.get();
+        let biased = self.biased.load(Ordering::Relaxed);
         let shared = self.shared.load(Ordering::Acquire);
 
         // After a merge the biased references are in the shared count, and
@@ -880,36 +906,11 @@ impl RcWord {
     }
 }
 
+// Changing the count goes through the handles. Public versions of these would
+// let safe code drop a reference it doesn't own, through `get_box`.
 impl<T: ?Sized> RcBox<T> {
-    // TODO: Lift this to the Obj struct that eventually gets made
-    pub fn increment(&self) {
+    pub(crate) fn increment(&self) {
         self.rcword.increment()
-    }
-
-    pub fn fast_increment(&self) {
-        self.rcword.fast_increment()
-    }
-
-    pub fn slow_increment(&self) {
-        self.rcword.slow_increment()
-    }
-
-    pub fn decrement(&self) -> DecrementAction {
-        self.rcword.decrement()
-    }
-
-    // TODO: @Matt
-    // Call this in the fast path for drop after the drop action is called.
-    pub fn fast_decrement_drop_impl(&self) -> DecrementAction {
-        self.rcword.fast_decrement_drop_impl()
-    }
-
-    pub fn fast_decrement(&self) -> DecrementAction {
-        self.rcword.fast_decrement()
-    }
-
-    pub fn slow_decrement(&self) -> DecrementAction {
-        self.rcword.slow_decrement()
     }
 
     fn has_unique_ref(&self) -> bool {
@@ -930,78 +931,52 @@ pub struct QueueHandle {
 
 /// The same as `std::thread::spawn`, however this will run
 /// an explicit merge on that thread when the given function
-/// exits.
+/// exits, also when it panics.
 pub fn with_explicit_merge<F, T>(f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T,
     F: Send + 'static,
     T: Send + 'static,
 {
+    struct MergeOnExit;
+
+    impl Drop for MergeOnExit {
+        fn drop(&mut self) {
+            QueueHandle::finish_thread_merge();
+        }
+    }
+
     std::thread::spawn(|| {
         QueueHandle::register_thread();
-        let res = f();
-        QueueHandle::finish_thread_merge();
-        res
+        let _merge = MergeOnExit;
+        f()
     })
 }
 
 pub trait BiasedMerge {
-    fn merge(self);
+    /// Merges a queued handle for its owner: folds the owner's count in, and
+    /// frees the value if no references are left. The handle holds none.
+    fn merge(self)
+    where
+        Self: Sized,
+    {
+        let mut this = ManuallyDrop::new(self);
+        if merge_queued(&*this) {
+            unsafe { this.drop_contents_and_maybe_box_outer() };
+        }
+    }
+
     fn meta_outer(&self) -> &RcWord;
     unsafe fn drop_contents_and_maybe_box_outer(&mut self);
 }
 
+/// The merge for a queued handle, see `BiasedMerge::merge`. True when nothing
+/// references the value any more, and the caller frees it.
+fn merge_queued(value: &dyn BiasedMerge) -> bool {
+    value.meta_outer().merge_biased().get_counter() == 0
+}
+
 impl<T: ?Sized> BiasedMerge for BiasedRc<T> {
-    fn merge(mut self) {
-        // let mut old;
-        // let mut new;
-        // loop {
-        //     old = self.meta().shared.load(Ordering::Acquire);
-        //     new = old;
-        //     new.update_counter(|x| x + self.meta().biased_count() as i32);
-        //     new.set_merged(true);
-
-        //     if self
-        //         .meta()
-        //         .shared
-        //         .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-        //         .is_ok()
-        //     {
-        //         break;
-        //     }
-        // }
-
-        // Read and give up before the merge is published, after which
-        // another thread can free this. See `fast_decrement_drop_impl`.
-        let biased = self.meta().biased_count() as i32;
-        self.meta().clear_owner();
-
-        let mut old = self.meta().shared.load(Ordering::Acquire);
-        let mut new;
-        loop {
-            new = old;
-            new.update_counter(|x| x + biased);
-            new.set_merged(true);
-
-            match self
-                .meta()
-                .shared
-                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(e) => {
-                    old = Packed(e);
-                }
-            }
-        }
-
-        if new.get_counter() == 0 {
-            unsafe { self.drop_contents_and_maybe_box() };
-        }
-
-        std::mem::forget(self);
-    }
-
     fn meta_outer(&self) -> &RcWord {
         self.meta()
     }
@@ -1013,6 +988,24 @@ impl<T: ?Sized> BiasedMerge for BiasedRc<T> {
 
 pub static QUEUE: LazyLock<QueueHandle> = LazyLock::new(|| QueueHandle::default());
 
+/// Values whose owner exited before they could be freed. A thread merges its
+/// queue on the way out, but freeing a value then would run its destructor
+/// during thread local teardown, so they wait here for the next merge on any
+/// thread. Only values that crossed threads are queued, so they're `Send`.
+static ORPHANS: std::sync::Mutex<Vec<Wrapper>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether anything may be queued for the thread with each id, so that a
+/// merge with nothing to do (nearly every one: steel-core merges on every
+/// vector allocation) skips the queue maps. Set after a push, cleared by the
+/// owner before it takes its queue, so a push is never missed: one landing
+/// after the take sets it again.
+static PENDING: [core::sync::atomic::AtomicBool; 1 << TID_BITS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 1 << TID_BITS];
+
+/// Whether `ORPHANS` may have anything in it, so a merge with none to free
+/// (nearly every one) doesn't take the lock. Set and cleared with it held.
+static HAS_ORPHANS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Registers the currently running thread with the queue collector.
 /// This isn't explicitly required; however if you do not
 pub fn register_thread() {
@@ -1023,35 +1016,21 @@ impl QueueHandle {
     pub fn register_thread() {
         let key = ThreadId::current_thread();
 
+        // A thread without an id owns nothing, so nothing is queued for it
+        if key.raw() == SENTINEL {
+            return;
+        }
+
         if !QUEUE.map.contains_key(&Some(key)) {
             QUEUE.map.insert(Some(key), Vec::new());
         }
     }
 
-    /// Hands an owned merge handle to its owning thread's queue.
-    ///
-    /// Separate from `enqueue` so that allocations other than `BiasedRc`, such
-    /// as a `PackedRc`, can take the same path.
-    pub fn enqueue_merge<M: BiasedMerge + 'static>(key: Option<ThreadId>, value: M) {
-        let wrapper = || {
-            Wrapper(Box::new(ManuallyDrop::new(unsafe {
-                core::ptr::read(&value as *const M)
-            })))
-        };
-
-        // Two threads each creating the list would lose one, so push_wrapper
-        // finds or creates under one lock.
-        Self::push_wrapper(key, wrapper());
-
-        core::mem::forget(value);
-    }
-
-    pub fn enqueue<T: ?Sized + 'static>(value: &BiasedRc<T>) {
-        let key = value.meta().owner();
-        Self::push_wrapper(
-            key,
-            Wrapper(Box::new(ManuallyDrop::new(BiasedRc::from_inner(value.ptr)))),
-        );
+    /// Hands an owned merge handle to its owning thread's queue, which keeps
+    /// it without a reference. Only for the thread that queued the value, with
+    /// the free list locked (see `RcWord::hand_to_owner`).
+    pub(crate) fn enqueue_merge<M: BiasedMerge + 'static>(key: ThreadId, value: M) {
+        Self::push_wrapper(Some(key), Wrapper(Box::new(ManuallyDrop::new(value))));
     }
 
     #[inline(never)]
@@ -1059,9 +1038,33 @@ impl QueueHandle {
         if let Some(mut q) = QUEUE.map.get_mut(&key) {
             q.push(wrapper);
         } else {
-            // Find or create under one lock, as in `enqueue_merge`
+            // Find or create under one lock, so two threads each creating
+            // the list don't lose one
             QUEUE.unregistered.entry(key).or_default().push(wrapper);
         }
+
+        // After the push: an owner that sees this sees the push too, since
+        // the map's lock was released before
+        if let Some(key) = key {
+            PENDING[key.raw() as usize].store(true, Ordering::Release);
+        }
+    }
+
+    // Everything queued for `id`, taken out of both maps
+    fn take_queued(id: ThreadId) -> Vec<Wrapper> {
+        // Taken out first, since a merge can drop a value that enqueues and
+        // the map's lock is not reentrant
+        let mut queued = QUEUE
+            .unregistered
+            .get_mut(&Some(id))
+            .map(|mut queued| core::mem::take(&mut *queued))
+            .unwrap_or_default();
+
+        if let Some(mut registered) = QUEUE.map.get_mut(&Some(id)) {
+            queued.append(&mut registered);
+        }
+
+        queued
     }
 
     // TODO: @Matt
@@ -1072,92 +1075,92 @@ impl QueueHandle {
     pub fn run_explicit_merge() -> usize {
         let current = ThreadId::current_thread();
 
-        // Attempt to coalesce the unregistered queue, if its now registered:
+        // Relaxed: one that's missed is freed by a later merge
+        let mut orphans = if HAS_ORPHANS.load(Ordering::Relaxed) {
+            match ORPHANS.try_lock() {
+                Ok(mut orphans) => {
+                    HAS_ORPHANS.store(false, Ordering::Relaxed);
+                    core::mem::take(&mut *orphans)
+                }
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let freed = orphans.len();
+        for mut orphan in orphans.drain(..) {
+            unsafe { orphan.0.drop_contents_and_maybe_box_outer() };
+        }
 
-        // Taken out first, since a merge can drop a value that enqueues and
-        // the map's lock is not reentrant
-        let mut unregistered = QUEUE
-            .unregistered
-            .get_mut(&Some(current))
-            .map(|mut queued| core::mem::take(&mut *queued))
-            .unwrap_or_default();
+        // A plain load first, since there's nearly always nothing
+        let pending = current.raw() != SENTINEL && {
+            let flag = &PENDING[current.raw() as usize];
+            flag.load(Ordering::Relaxed) && flag.swap(false, Ordering::AcqRel)
+        };
+        if !pending {
+            return freed;
+        }
 
-        let mut registered = QUEUE
-            .map
-            .get_mut(&Some(current))
-            .map(|mut queued| core::mem::take(&mut *queued))
-            .unwrap_or_default();
-
-        Self::explicit_merge(&mut unregistered) + Self::explicit_merge(&mut registered)
-
-        // ret + Self::explicit_merge(&mut guard.inner)
+        freed + Self::explicit_merge(&mut Self::take_queued(current))
     }
 
     pub fn finish_thread_merge() {
         let id = ThreadId::current_thread();
-        let q = QUEUE.map.remove(&Some(id));
-        q.map(|mut x| Self::explicit_merge(&mut x.1));
+        if id.raw() == SENTINEL {
+            return;
+        }
+        let mut queued = Self::take_queued(id);
+        // What was pushed since the take goes too. From here on pushes find
+        // the thread unregistered, and wait for `release_tid`.
+        if let Some((_, mut late)) = QUEUE.map.remove(&Some(id)) {
+            queued.append(&mut late);
+        }
+        Self::explicit_merge(&mut queued);
+    }
+
+    /// Drains `id`'s queue and frees the id, for a thread on its way out.
+    ///
+    /// The last drain and the freeing happen with the free list locked, which
+    /// is also held by a thread queueing a value (`RcWord::hand_to_owner`).
+    /// So every value is either queued before that, and merged here, or finds
+    /// the id free and merges in the owner's place. Values left with no
+    /// references go to `ORPHANS` rather than being freed now.
+    fn release_tid(id: u32) {
+        let id = ThreadId::new(NonZeroU32::new(id).unwrap());
+        loop {
+            let mut free = free_tids();
+            let mut queued = Self::take_queued(id);
+            if queued.is_empty() {
+                QUEUE.map.remove(&Some(id));
+                QUEUE.unregistered.remove(&Some(id));
+                // Nothing is queued, and nothing can be until the id is
+                // handed out again, with the list locked
+                PENDING[id.raw() as usize].store(false, Ordering::Relaxed);
+                free.push(id.raw());
+                return;
+            }
+            drop(free);
+
+            for wrapper in queued.drain(..) {
+                if merge_queued(&**wrapper.0) {
+                    let mut orphans = ORPHANS
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    orphans.push(wrapper);
+                    HAS_ORPHANS.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     pub fn explicit_merge(values: &mut Vec<Wrapper>) -> usize {
-        // println!(
-        //     "Running explicit merge on thread: {:?} with count: {}",
-        //     std::thread::current().id(),
-        //     values.len()
-        // );
-
         let ret = values.len();
 
         for value in values.drain(..) {
             let mut value = value.0;
-            // let mut old;
-            // let mut new;
-            // loop {
-            //     old = value.meta_outer().shared.load(Ordering::Acquire);
-            //     new = old;
-            //     new.update_counter(|x| x + value.meta_outer().biased_count() as i32);
-            //     new.set_merged(true);
-
-            //     if value
-            //         .meta_outer()
-            //         .shared
-            //         .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
-            //         .is_ok()
-            //     {
-            //         break;
-            //     }
-            // }
-
-            // Read and give up before the merge is published, after which
-            // another thread can free this. See `fast_decrement_drop_impl`.
-            let biased = value.meta_outer().biased_count() as i32;
-            value.meta_outer().clear_owner();
-
-            let mut old = value.meta_outer().shared.load(Ordering::Acquire);
-            let mut new;
-            loop {
-                new = old;
-                new.update_counter(|x| x + biased);
-                new.set_merged(true);
-
-                match value.meta_outer().shared.compare_exchange(
-                    old,
-                    new,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(e) => {
-                        old = Packed(e);
-                    }
-                }
-            }
-
-            if new.get_counter() == 0 {
-                // println!("invoking the destructor");
+            if merge_queued(&**value) {
                 unsafe { value.drop_contents_and_maybe_box_outer() };
             }
-
             drop(value);
         }
 
@@ -1215,13 +1218,14 @@ impl<T: ?Sized> RcBox<T> {
     /// Deallocates an `RcBox`
     ///
     /// `meta` will be dropped, but `data` must have already been dropped in place.
+    /// `layout` is the box's, taken before that (`Layout::for_value` would have
+    /// to look at the dropped value).
     ///
     /// # Safety
     /// The allocation must have been previously allocated with `RcBox::allocate_*()`.
     #[inline]
-    unsafe fn dealloc(ptr: NonNull<RcBox<T>>) {
+    unsafe fn dealloc(ptr: NonNull<RcBox<T>>, layout: Layout) {
         unsafe { ptr::addr_of_mut!((*ptr.as_ptr()).rcword).drop_in_place() };
-        let layout = Layout::for_value(unsafe { ptr.as_ref() });
         unsafe { alloc::dealloc(ptr.as_ptr().cast(), layout) };
     }
 
@@ -1390,33 +1394,48 @@ pub struct BiasedRc<T: ?Sized + 'static> {
 }
 
 impl<T: ?Sized + 'static> BiasedRc<T> {
-    pub fn raw_slow_decrement(&mut self) {
-        match self.get_box().slow_decrement() {
-            DecrementAction::DoNothing => {}
-            DecrementAction::Queue => {
-                // Enqueue the value
-                QueueHandle::enqueue(self);
-            }
-            DecrementAction::Deallocate => {
-                unsafe { self.drop_contents_and_maybe_box() };
-            }
-        }
+    /// Gives up this handle's reference the way a non-owning thread does,
+    /// for code (the jit) that has decided the path itself.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns this handle's reference, gives it up here, and never
+    /// uses or drops the handle afterwards (forget it). The calling thread is
+    /// not the value's owner.
+    pub unsafe fn raw_slow_decrement(&mut self) {
+        let action = self.meta().slow_decrement_with(self.queue_for_owner());
+        unsafe { self.finish_decrement(action) };
     }
 
     pub fn raw_slow_increment(&mut self) {
-        self.get_box().slow_increment();
+        self.meta().slow_increment();
     }
 
-    pub fn fast_decrement_post_ref_count_dec(&mut self) {
-        match self.get_box().fast_decrement_drop_impl() {
-            DecrementAction::DoNothing => {}
-            DecrementAction::Queue => {
-                // Enqueue the value
-                QueueHandle::enqueue(self);
-            }
-            DecrementAction::Deallocate => {
-                unsafe { self.drop_contents_and_maybe_box() };
-            }
+    /// Finishes an owner's decrement whose biased count was already lowered
+    /// to zero elsewhere. The jit lowers it inline and calls back in here.
+    ///
+    /// # Safety
+    ///
+    /// As for `raw_slow_decrement`, and the calling thread is the owner and
+    /// has already taken the biased count to zero for this handle.
+    pub unsafe fn fast_decrement_post_ref_count_dec(&mut self) {
+        let action = self.meta().fast_decrement_drop_impl();
+        unsafe { self.finish_decrement(action) };
+    }
+
+    /// Hands this handle, which holds no reference any more, to the owner's
+    /// queue. See `RcWord::slow_decrement_with`.
+    fn queue_for_owner(&self) -> impl FnOnce(ThreadId) {
+        let ptr = self.ptr;
+        move |owner| QueueHandle::enqueue_merge(owner, BiasedRc::from_inner(ptr))
+    }
+
+    /// # Safety
+    ///
+    /// `action` is the outcome of giving up this handle's reference.
+    unsafe fn finish_decrement(&mut self, action: DecrementAction) {
+        if let DecrementAction::Deallocate = action {
+            unsafe { self.drop_contents_and_maybe_box() };
         }
     }
 }
@@ -1554,6 +1573,9 @@ impl<T: ?Sized> BiasedRc<T> {
     }
 
     unsafe fn drop_contents_and_maybe_box(&mut self) {
+        // Taken while the value is still there
+        let layout = Layout::for_value(self.get_box());
+
         // Safety: only called if this was the last strong reference
         unsafe {
             ptr::drop_in_place(Self::get_mut_unchecked(self));
@@ -1561,7 +1583,7 @@ impl<T: ?Sized> BiasedRc<T> {
 
         // Safety: only called if this was the last (weak) reference
         unsafe {
-            RcBox::dealloc(self.ptr);
+            RcBox::dealloc(self.ptr, layout);
         }
     }
 }
@@ -1648,18 +1670,17 @@ impl<T> BiasedRc<T> {
 
     fn try_unwrap_internal_same_thread(this: Self) -> Result<T, Self> {
         let meta = this.meta();
-        let old = meta.shared.load(Ordering::Relaxed);
+        let old = meta.shared.load(Ordering::Acquire);
 
-        std::sync::atomic::fence(Ordering::Acquire);
-
-        if old.get_counter() != 0 {
+        // A queued value is still on the owner's queue, which reads it when
+        // it merges, so it can't be freed until then
+        if old.get_counter() != 0 || old.is_queued() {
             Err(this)
         } else {
-            // meta.thread_id.store(None, Ordering::Relaxed);
+            let layout = Layout::for_value(this.get_box());
             let copy = unsafe { ptr::read(Self::as_ptr(&this)) };
 
-            // Deallocate the box?
-            unsafe { RcBox::dealloc(this.ptr) };
+            unsafe { RcBox::dealloc(this.ptr, layout) };
 
             mem::forget(this);
 
@@ -1687,8 +1708,8 @@ impl<T> BiasedRc<T> {
         old.set_counter(1);
         new.set_counter(0);
 
-        std::sync::atomic::fence(Ordering::Acquire);
-
+        // AcqRel, so the other threads' uses of the value happen before the
+        // read below
         if meta
             .shared
             .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
@@ -1696,10 +1717,9 @@ impl<T> BiasedRc<T> {
         {
             Err(this)
         } else {
-            // meta.thread_id.store(None, Ordering::Relaxed);
+            let layout = Layout::for_value(this.get_box());
             let copy = unsafe { ptr::read(Self::as_ptr(&this)) };
-            // Deallocate the box?
-            unsafe { RcBox::dealloc(this.ptr) };
+            unsafe { RcBox::dealloc(this.ptr, layout) };
 
             mem::forget(this);
 
@@ -1762,16 +1782,8 @@ impl<T: ?Sized> Clone for BiasedRc<T> {
 impl<T: ?Sized + 'static> Drop for BiasedRc<T> {
     #[inline]
     fn drop(&mut self) {
-        match self.get_box().decrement() {
-            DecrementAction::DoNothing => {}
-            DecrementAction::Queue => {
-                // Enqueue the value
-                QueueHandle::enqueue(self);
-            }
-            DecrementAction::Deallocate => {
-                unsafe { self.drop_contents_and_maybe_box() };
-            }
-        }
+        let action = self.meta().decrement_with(self.queue_for_owner());
+        unsafe { self.finish_decrement(action) };
     }
 }
 
@@ -1916,8 +1928,10 @@ impl<'a, T> SliceBuilder<'a, T> {
     #[inline]
     pub fn finish(self) -> &'a mut RcBox<[T]> {
         assert_eq!(self.n_elems, self.rcbox.data.len());
-        let rcbox: *mut _ = self.rcbox;
-        std::mem::forget(self);
+        // Not mem::forget: moving self into it would retag the reference
+        // and invalidate the pointer taken from it
+        let mut this = ManuallyDrop::new(self);
+        let rcbox: *mut RcBox<[MaybeUninit<T>]> = &mut *this.rcbox;
         unsafe { (*rcbox).assume_init() }
     }
 }
@@ -1934,8 +1948,10 @@ impl<T> Drop for SliceBuilder<'_, T> {
             let slice: &mut [T] = &mut *(slice as *mut [MaybeUninit<T>] as *mut [T]);
             drop_in_place(slice);
         }
+        // MaybeUninit elements, so the layout can still be read from them
+        let layout = Layout::for_value(&*self.rcbox);
         unsafe {
-            RcBox::dealloc(self.rcbox.into());
+            RcBox::dealloc(self.rcbox.into(), layout);
         }
     }
 }
@@ -2504,7 +2520,35 @@ impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> PackedRc<H, T, D
     }
 
     /// Allocates a header and the elements the iterator yields, in one block.
+    ///
+    /// # Panics
+    ///
+    /// If the iterator yields fewer elements than its `len` said. Extra ones
+    /// are left in the iterator.
     pub fn new(header: H, values: impl ExactSizeIterator<Item = T>) -> Self {
+        // Frees the block, dropping the elements written so far and the
+        // header, if the iterator panics or comes up short
+        struct Partial<H, T> {
+            block: *mut PackedHeader<H>,
+            data: *mut T,
+            written: usize,
+            layout: Layout,
+        }
+
+        impl<H, T> Drop for Partial<H, T> {
+            fn drop(&mut self) {
+                unsafe {
+                    for i in 0..self.written {
+                        core::ptr::drop_in_place(self.data.add(i));
+                    }
+                    core::ptr::drop_in_place(core::ptr::addr_of_mut!((*self.block).header));
+                    std::alloc::dealloc(self.block as *mut u8, self.layout);
+                }
+            }
+        }
+
+        // `len` is a safe trait method, so it only sizes the block: no more
+        // than that is written, and fewer is caught below
         let len = values.len();
         assert!(len <= u32::MAX as usize, "packed allocation is too long");
 
@@ -2525,15 +2569,23 @@ impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> PackedRc<H, T, D
                 header,
             });
 
-            let data = (ptr.as_ptr() as *mut u8).add(Self::data_offset()) as *mut T;
+            let mut partial = Partial {
+                block: ptr.as_ptr(),
+                data: (ptr.as_ptr() as *mut u8).add(Self::data_offset()) as *mut T,
+                written: 0,
+                layout,
+            };
 
-            let mut written = 0;
-            for value in values {
-                data.add(written).write(value);
-                written += 1;
+            for value in values.take(len) {
+                partial.data.add(partial.written).write(value);
+                partial.written += 1;
             }
 
-            debug_assert_eq!(written, len, "iterator yielded a different count than len");
+            assert_eq!(
+                partial.written, len,
+                "iterator yielded fewer elements than its len"
+            );
+            mem::forget(partial);
 
             Self {
                 ptr,
@@ -2673,38 +2725,59 @@ impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> PackedRc<H, T, D
         Self::new(self.header().clone(), self.as_slice().iter().cloned())
     }
 
-    /// Applies the outcome of a decrement, which is either nothing, a hand off
-    /// to the owning thread, or tearing the block down.
+    /// Applies the outcome of a decrement: nothing, or tearing the block down.
+    ///
+    /// # Safety
+    ///
+    /// `action` is the outcome of giving up this handle's reference.
     #[inline]
-    fn apply(&mut self, action: DecrementAction) {
-        match action {
-            DecrementAction::DoNothing => {}
-            DecrementAction::Queue => {
-                let key = self.meta().owner();
-                let handoff = Self {
-                    ptr: self.ptr,
+    unsafe fn apply(&mut self, action: DecrementAction) {
+        if let DecrementAction::Deallocate = action {
+            unsafe { self.drop_contents_and_dealloc() }
+        }
+    }
+
+    /// Hands this handle, which holds no reference any more, to the owner's
+    /// queue. See `RcWord::slow_decrement_with`.
+    fn queue_for_owner(&self) -> impl FnOnce(ThreadId) {
+        let ptr = self.ptr;
+        move |owner| {
+            QueueHandle::enqueue_merge(
+                owner,
+                Self {
+                    ptr,
                     phantom: PhantomData,
-                };
-                QueueHandle::enqueue_merge(key, handoff);
-            }
-            DecrementAction::Deallocate => unsafe { self.drop_contents_and_dealloc() },
+                },
+            )
         }
     }
 
     /// Finishes a decrement whose counter was already lowered elsewhere. The
     /// JIT lowers it inline and calls back in here.
-    pub fn fast_decrement_post_ref_count_dec(&mut self) {
+    ///
+    /// # Safety
+    ///
+    /// The caller owns this handle's reference, gives it up here, and never
+    /// uses or drops the handle afterwards (forget it). The calling thread is
+    /// the owner, and has already taken the biased count to zero for it.
+    pub unsafe fn fast_decrement_post_ref_count_dec(&mut self) {
         let action = self.meta().fast_decrement_drop_impl();
-        self.apply(action);
+        unsafe { self.apply(action) };
     }
 
     pub fn raw_slow_increment(&mut self) {
         self.meta().slow_increment();
     }
 
-    pub fn raw_slow_decrement(&mut self) {
-        let action = self.meta().slow_decrement();
-        self.apply(action);
+    /// Gives up this handle's reference the way a non-owning thread does.
+    ///
+    /// # Safety
+    ///
+    /// As for `fast_decrement_post_ref_count_dec`, except that the calling
+    /// thread is not the owner.
+    pub unsafe fn raw_slow_decrement(&mut self) {
+        let action = self.meta().slow_decrement_with(self.queue_for_owner());
+        unsafe { self.apply(action) };
     }
 
     /// Drops the header and every element, then releases the block.
@@ -2744,21 +2817,12 @@ impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> Clone for Packed
 impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> Drop for PackedRc<H, T, D> {
     #[inline]
     fn drop(&mut self) {
-        let action = self.meta().decrement();
-        self.apply(action);
+        let action = self.meta().decrement_with(self.queue_for_owner());
+        unsafe { self.apply(action) };
     }
 }
 
 impl<H: 'static, T: 'static, D: PackedDropHandler<T> + 'static> BiasedMerge for PackedRc<H, T, D> {
-    fn merge(self) {
-        let mut this = ManuallyDrop::new(self);
-
-        match this.meta().fast_decrement_drop_impl() {
-            DecrementAction::Deallocate => unsafe { this.drop_contents_and_dealloc() },
-            _ => {}
-        }
-    }
-
     fn meta_outer(&self) -> &RcWord {
         self.meta()
     }
@@ -3329,7 +3393,7 @@ mod rcword_layout {
     fn ids_are_recycled_across_sequential_threads() {
         // Without recycling every thread would consume a fresh id
         let before = NEXT_TID.load(Ordering::Relaxed);
-        for _ in 0..4000 {
+        for _ in 0..iterations(4000, 100) {
             std::thread::spawn(|| {
                 let _ = ThreadId::current_thread();
             })
@@ -3357,7 +3421,7 @@ mod rcword_layout {
         }
 
         let before = NEXT_TID.load(Ordering::Relaxed);
-        for _ in 0..4000 {
+        for _ in 0..iterations(4000, 100) {
             std::thread::spawn(|| {
                 HELD.with(|held| *held.borrow_mut() = Some(BiasedRc::new(Counted)));
             })
@@ -3366,9 +3430,22 @@ mod rcword_layout {
         }
         let consumed = NEXT_TID.load(Ordering::Relaxed) - before;
         assert!(consumed < 64, "ids not being recycled: consumed {consumed}");
+
+        // With other tests running, a thread here can drop its value after
+        // another test's thread took the recycled id. That thread inherits
+        // the value, and merges it when it next merges or exits. A merge at
+        // exit leaves the free to the next merge anywhere (`ORPHANS`), so
+        // wait for that rather than expecting everything freed already.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while DROPPED.load(Ordering::Relaxed) != iterations(4000, 100) as u32
+            && std::time::Instant::now() < deadline
+        {
+            QueueHandle::run_explicit_merge();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(
             DROPPED.load(Ordering::Relaxed),
-            4000,
+            iterations(4000, 100) as u32,
             "every value is freed"
         );
     }
@@ -3511,7 +3588,7 @@ mod counter_overflow {
         let owner = word.owner();
         assert!(owner.is_some(), "owned on creation");
 
-        for _ in 0..20_000 {
+        for _ in 0..iterations(20_000, 500) {
             word.increment();
         }
         assert_eq!(
@@ -3519,7 +3596,7 @@ mod counter_overflow {
             0,
             "nothing spilled"
         );
-        for _ in 0..20_000 {
+        for _ in 0..iterations(20_000, 500) {
             assert!(matches!(word.decrement(), DecrementAction::DoNothing));
         }
         assert_eq!(word.owner(), owner, "still owned after the burst");
@@ -3613,7 +3690,7 @@ mod counter_overflow {
         seed_shared(&word, MAX_SHARED_COUNT);
         word.shared.set_flag_merged(true);
 
-        for _ in 0..100_000 {
+        for _ in 0..iterations(100_000, 1_000) {
             assert!(
                 !matches!(word.slow_decrement(), DecrementAction::Deallocate),
                 "a saturated object must never be freed"
@@ -3767,7 +3844,7 @@ mod cross_thread_tests {
     #[test]
     fn values_handed_between_threads_are_dropped_once() {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
-        const ROUNDS: usize = 200_000;
+        const ROUNDS: usize = iterations(200_000, 500);
 
         let slot = Arc::new(Mutex::new(Some(BiasedRc::new(Canary(&DROPS)))));
 
@@ -3821,7 +3898,7 @@ mod cross_thread_unwrap_tests {
     #[test]
     fn values_unwrapped_on_another_thread_are_dropped_once() {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
-        const ROUNDS: usize = 200_000;
+        const ROUNDS: usize = iterations(200_000, 500);
 
         let slot = Arc::new(Mutex::new(Some(BiasedRc::new(Canary(&DROPS)))));
 
@@ -3900,7 +3977,7 @@ fn a_chain_whose_owner_exited_is_dropped_without_recursing() {
 
     let chain = std::thread::spawn(|| {
         let mut chain = Link(None);
-        for _ in 0..2_000_000 {
+        for _ in 0..iterations(2_000_000, 2_000) {
             chain = Link(Some(BiasedRc::new(chain)));
         }
         chain

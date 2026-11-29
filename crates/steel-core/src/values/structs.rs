@@ -517,7 +517,10 @@ impl MutableStructCell {
 
     #[inline]
     fn unlock(&self) {
-        self.sequence().fetch_add(1, Ordering::Release);
+        // See `SpinGuard::drop`
+        let sequence = self.sequence();
+        let current = sequence.load(Ordering::Relaxed);
+        sequence.store(current.wrapping_add(1), Ordering::Release);
     }
 
     /// Moves the fields out, leaving void behind. The values are returned so
@@ -789,9 +792,12 @@ impl MutableStructRef {
         unsafe { MutableStructStorage::slice_from_raw(ptr as *const MutableStructBlock) }
     }
 
+    /// # Safety
+    ///
+    /// As for `steel_rc::PackedRc::fast_decrement_post_ref_count_dec`.
     #[inline]
-    pub fn fast_decrement_post_ref_count_dec(&mut self) {
-        self.0.fast_decrement_post_ref_count_dec()
+    pub unsafe fn fast_decrement_post_ref_count_dec(&mut self) {
+        unsafe { self.0.fast_decrement_post_ref_count_dec() }
     }
 
     #[inline]
@@ -799,9 +805,12 @@ impl MutableStructRef {
         self.0.raw_slow_increment()
     }
 
+    /// # Safety
+    ///
+    /// As for `steel_rc::PackedRc::raw_slow_decrement`.
     #[inline]
-    pub fn raw_slow_decrement(&mut self) {
-        self.0.raw_slow_decrement()
+    pub unsafe fn raw_slow_decrement(&mut self) {
+        unsafe { self.0.raw_slow_decrement() }
     }
 }
 
@@ -892,9 +901,12 @@ impl StructRef {
         self.0.ptr_eq(&other.0)
     }
 
+    /// # Safety
+    ///
+    /// As for `steel_rc::PackedRc::fast_decrement_post_ref_count_dec`.
     #[inline]
-    pub fn fast_decrement_post_ref_count_dec(&mut self) {
-        self.0.fast_decrement_post_ref_count_dec()
+    pub unsafe fn fast_decrement_post_ref_count_dec(&mut self) {
+        unsafe { self.0.fast_decrement_post_ref_count_dec() }
     }
 
     #[inline]
@@ -902,9 +914,12 @@ impl StructRef {
         self.0.raw_slow_increment()
     }
 
+    /// # Safety
+    ///
+    /// As for `steel_rc::PackedRc::raw_slow_decrement`.
     #[inline]
-    pub fn raw_slow_decrement(&mut self) {
-        self.0.raw_slow_decrement()
+    pub unsafe fn raw_slow_decrement(&mut self) {
+        unsafe { self.0.raw_slow_decrement() }
     }
 
     #[inline]

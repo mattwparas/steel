@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 
+use core::iter::FusedIterator;
 use core::ops::{Deref, DerefMut, Range, RangeBounds};
 use core::ptr::{self, NonNull};
 use core::{fmt, slice};
@@ -12,17 +13,28 @@ use crate::drain::Drain;
 
 mod drain;
 
+// The jit addresses these fields by offset, see "Layout" on `Vec`. The
+// pointer has to come first so `Vec::buf_offset` is also the data pointer's
+// offset.
 #[repr(C)]
 struct RawVec<T> {
     ptr: NonNull<T>,
     cap: usize,
 }
 
+const _: () = {
+    assert!(mem::offset_of!(RawVec<u8>, ptr) == 0);
+    assert!(mem::offset_of!(RawVec<u8>, cap) == mem::size_of::<usize>());
+    assert!(mem::offset_of!(Vec<u8>, buf) == 0);
+    assert!(mem::offset_of!(Vec<u8>, len) == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Vec<u8>>() == 3 * mem::size_of::<usize>());
+};
+
 unsafe impl<T: Send> Send for RawVec<T> {}
 unsafe impl<T: Sync> Sync for RawVec<T> {}
 
 impl<T> RawVec<T> {
-    fn new() -> Self {
+    const fn new() -> Self {
         // !0 is usize::MAX. This branch should be stripped at compile time.
         let cap = if mem::size_of::<T>() == 0 { !0 } else { 0 };
 
@@ -55,20 +67,39 @@ impl<T> RawVec<T> {
         Self { ptr, cap: capacity }
     }
 
+    // Room for `len + additional` elements, and no more. Only reads `len`, so
+    // it's fine for `len` to already be past the capacity (the jit bumps the
+    // stack's length before asking for room, see "Layout" on `Vec`).
     fn reserve_exact(&mut self, len: usize, additional: usize) {
         let required = len.checked_add(additional).expect("capacity overflow");
 
         // A zero sized type already has usize::MAX capacity, so required can't
         // exceed it and there's nothing to allocate
-        if mem::size_of::<T>() == 0 {
+        if mem::size_of::<T>() == 0 || required <= self.cap {
             return;
         }
 
-        if required <= self.cap {
+        self.grow_to(required);
+    }
+
+    // Like reserve_exact, but at least doubles, so repeated calls are amortized
+    fn reserve(&mut self, len: usize, additional: usize) {
+        let required = len.checked_add(additional).expect("capacity overflow");
+
+        if mem::size_of::<T>() == 0 || required <= self.cap {
             return;
         }
 
-        let new_cap = required;
+        // This can't overflow since self.cap <= isize::MAX for a sized T
+        self.grow_to(required.max(2 * self.cap));
+    }
+
+    // Reallocate to exactly `new_cap` elements, which is more than `self.cap`
+    fn grow_to(&mut self, new_cap: usize) {
+        debug_assert!(mem::size_of::<T>() != 0 && new_cap > self.cap);
+
+        // `Layout::array` checks that the number of bytes allocated is in
+        // 1..=isize::MAX and will error otherwise
         let new_layout = Layout::array::<T>(new_cap).expect("Allocation too large");
 
         let new_ptr = if self.cap == 0 {
@@ -118,33 +149,8 @@ impl<T> RawVec<T> {
         // getting to here necessarily means the Vec is overfull.
         assert!(mem::size_of::<T>() != 0, "capacity overflow");
 
-        let (new_cap, new_layout) = if self.cap == 0 {
-            (1, Layout::array::<T>(1))
-        } else {
-            // This can't overflow since self.cap <= isize::MAX.
-            let new_cap = 2 * self.cap;
-            (new_cap, Layout::array::<T>(new_cap))
-        };
-
-        // `Layout::array` checks that the number of bytes allocated is
-        // in 1..=isize::MAX and will error otherwise.  An allocation of
-        // 0 bytes isn't possible thanks to the above condition.
-        let new_layout = new_layout.expect("Allocation too large");
-
-        let new_ptr = if self.cap == 0 {
-            unsafe { allocate(new_layout) }
-        } else {
-            let old_layout = Layout::array::<T>(self.cap).unwrap();
-            let old_ptr = self.ptr.as_ptr() as *mut u8;
-            unsafe { realloc(old_ptr, old_layout, new_layout.size()) }
-        };
-
-        // If allocation fails, `new_ptr` will be null, in which case we abort.
-        self.ptr = match NonNull::new(new_ptr as *mut T) {
-            Some(p) => p,
-            None => handle_alloc_error(new_layout),
-        };
-        self.cap = new_cap;
+        // This can't overflow since self.cap <= isize::MAX.
+        self.grow_to(if self.cap == 0 { 1 } else { 2 * self.cap });
     }
 }
 
@@ -163,6 +169,26 @@ impl<T> Drop for RawVec<T> {
     }
 }
 
+/// A growable array whose layout the steel jit reads and writes directly.
+///
+/// # Layout
+///
+/// Jitted code addresses a `Vec` by field offset, so these are part of the
+/// API, checked at compile time and by `tests/layout.rs`:
+///
+/// - the data pointer is at [`Vec::buf_offset`] (0), the capacity at
+///   [`Vec::capacity_offset`] (8) and the length at [`Vec::len_offset`] (16),
+///   all `usize` sized, 24 bytes in total on 64 bit targets.
+/// - the pointer is never null. It's dangling while nothing is allocated, and
+///   always for a zero sized `T`, whose capacity is `usize::MAX`.
+/// - `len <= capacity`, except that the jit may bump `len` past the capacity
+///   and then call [`Vec::reserve`] or [`Vec::reserve_exact`], which only read
+///   the length. In that window only `len`, `capacity` and those two may be
+///   called: anything that makes a slice (indexing, iterating, `Deref`) is UB.
+/// - the capacity only changes through `push`, `insert`, `extend`, `append`,
+///   `reserve`, `reserve_exact`, `grow_capacity` and `shrink_to_fit`. Removing
+///   elements (`pop`, `truncate`, `clear`, `drain`, `remove`, `split_off`)
+///   never shrinks it, so a pointer loaded before those stays valid.
 #[repr(C)]
 pub struct Vec<T> {
     buf: RawVec<T>,
@@ -207,16 +233,29 @@ impl<T> Vec<T> {
         self.buf.ptr.as_ptr()
     }
 
+    /// Offset of the data pointer (a `*mut T`) in a `Vec`. See "Layout".
     pub const fn buf_offset() -> usize {
-        core::mem::offset_of!(Vec<T>, buf)
+        core::mem::offset_of!(Vec<T>, buf) + core::mem::offset_of!(RawVec<T>, ptr)
     }
 
+    /// Offset of the length (a `usize`) in a `Vec`. See "Layout".
     pub const fn len_offset() -> usize {
         core::mem::offset_of!(Vec<T>, len)
     }
 
+    /// Offset of the capacity (a `usize`) in a `Vec`. See "Layout".
     pub const fn capacity_offset() -> usize {
-        core::mem::offset_of!(RawVec<T>, cap) + Self::buf_offset()
+        core::mem::offset_of!(RawVec<T>, cap) + core::mem::offset_of!(Vec<T>, buf)
+    }
+
+    // These two shadow the slice methods so reading the length doesn't build a
+    // slice, which would be UB while the jit has it past the capacity
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn cap(&self) -> usize {
@@ -231,17 +270,44 @@ impl<T> Vec<T> {
         self.buf.shrink_to_fit(self.len);
     }
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Vec {
             buf: RawVec::new(),
             len: 0,
         }
     }
 
+    /// Doubles the capacity (or makes it 1 when nothing is allocated).
+    ///
+    /// # Panics
+    ///
+    /// For a zero sized `T`, whose capacity is already `usize::MAX`, and if
+    /// the new size overflows `isize::MAX` bytes.
     pub fn grow_capacity(&mut self) {
         self.buf.grow();
     }
 
+    /// Makes room for at least `additional` more elements, growing to the
+    /// larger of what's needed and double the current capacity, so repeated
+    /// calls are amortized like `std::vec::Vec::reserve`.
+    ///
+    /// Only reads the length, see "Layout".
+    ///
+    /// # Panics
+    ///
+    /// If the new capacity overflows `usize` or `isize::MAX` bytes.
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(self.len, additional);
+    }
+
+    /// Makes room for exactly `additional` more elements if there isn't room
+    /// already. Prefer [`Vec::reserve`] when called repeatedly.
+    ///
+    /// Only reads the length, see "Layout".
+    ///
+    /// # Panics
+    ///
+    /// If the new capacity overflows `usize` or `isize::MAX` bytes.
     pub fn reserve_exact(&mut self, additional: usize) {
         self.buf.reserve_exact(self.len, additional);
     }
@@ -300,12 +366,13 @@ impl<T> Vec<T> {
         if n > 0 {
             let ptr = vec.ptr();
 
-            // Safety: with_capacity reserved room for n elements, and len is only
-            // set once every slot is written. A panic in T::clone leaks the values
-            // written so far instead of dropping uninitialized memory.
+            // Safety: with_capacity reserved room for n elements. len is bumped
+            // after each write, so a panic in T::clone drops the clones written
+            // so far (and elem itself) and never uninitialized memory.
             unsafe {
                 for i in 0..n - 1 {
                     ptr::write(ptr.add(i), elem.clone());
+                    vec.len = i + 1;
                 }
                 ptr::write(ptr.add(n - 1), elem);
             }
@@ -316,10 +383,7 @@ impl<T> Vec<T> {
         vec
     }
 
-    pub fn split_off(&mut self, at: usize) -> Self
-    where
-        T: Clone,
-    {
+    pub fn split_off(&mut self, at: usize) -> Self {
         #[cold]
         #[track_caller]
         fn assert_failed(at: usize, len: usize) -> ! {
@@ -343,6 +407,15 @@ impl<T> Vec<T> {
         other
     }
 
+    /// Sets the length without dropping or initializing anything.
+    ///
+    /// # Safety
+    ///
+    /// The elements at `old_len..new_len` must be initialized, and the ones at
+    /// `new_len..old_len` are forgotten (moved out or leaked) by the caller.
+    /// `new_len` must be at most the capacity, unless it's immediately followed
+    /// by `reserve`/`reserve_exact` before anything else touches the vector, as
+    /// the jit does (see "Layout").
     pub unsafe fn set_len(&mut self, new_len: usize) {
         self.len = new_len;
     }
@@ -552,7 +625,22 @@ impl<T> Eq for Vec<T> where T: Eq {}
 
 impl<T> Drop for Vec<T> {
     fn drop(&mut self) {
-        while let Some(_) = self.pop() {}
+        // If an element's Drop panics, keep dropping the rest while unwinding
+        // instead of leaking them (a second panic aborts, as in std)
+        struct DropRest<'a, T>(&'a mut Vec<T>);
+
+        impl<T> Drop for DropRest<'_, T> {
+            fn drop(&mut self) {
+                while self.0.pop().is_some() {}
+            }
+        }
+
+        // Back to front, unlike std. Dropping the slice front to back measured
+        // 4-12% more cycles on several interpreter benchmarks (peval, destruc,
+        // conform) for the same instructions.
+        let rest = DropRest(self);
+        while rest.0.pop().is_some() {}
+        mem::forget(rest);
         // deallocation is handled by RawVec
     }
 }
@@ -574,7 +662,7 @@ impl<T> IntoIterator for Vec<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
     fn into_iter(self) -> IntoIter<T> {
-        let (iter, buf) = unsafe { (RawValIter::new(&self), ptr::read(&self.buf)) };
+        let (iter, buf) = unsafe { (RawValIter::new(self.ptr(), self.len), ptr::read(&self.buf)) };
 
         mem::forget(self);
 
@@ -599,14 +687,14 @@ struct RawValIter<T> {
 }
 
 impl<T> RawValIter<T> {
-    unsafe fn new(slice: &[T]) -> Self {
-        let start = slice.as_ptr();
-
+    // `start` is the allocation's own pointer rather than one from a slice, so
+    // it keeps the write provenance Drop needs to drop what's left in place
+    unsafe fn new(start: *const T, len: usize) -> Self {
         let (end, zst_remaining) = if mem::size_of::<T>() == 0 {
-            (start, slice.len())
+            (start, len)
         } else {
-            // add(0) on the dangling pointer of an empty slice is fine
-            (unsafe { start.add(slice.len()) }, 0)
+            // add(0) on the dangling pointer of an empty vector is fine
+            (unsafe { start.add(len) }, 0)
         };
 
         RawValIter {
@@ -614,6 +702,18 @@ impl<T> RawValIter<T> {
             end,
             zst_remaining,
         }
+    }
+
+    // The elements not yet handed out. Has to be the same allocation's pointer,
+    // with mutable provenance, for drop_in_place.
+    fn remaining(&self) -> *mut [T] {
+        let len = self.size_hint().0;
+        let start = if mem::size_of::<T>() == 0 {
+            NonNull::<T>::dangling().as_ptr()
+        } else {
+            self.start as *mut T
+        };
+        ptr::slice_from_raw_parts_mut(start, len)
     }
 
     // Hand back one zero sized element, if any are left
@@ -680,6 +780,17 @@ pub struct IntoIter<T> {
     iter: RawValIter<T>,
 }
 
+// The raw pointers make these opt-outs by default. It owns its Ts, like std's.
+unsafe impl<T: Send> Send for IntoIter<T> {}
+unsafe impl<T: Sync> Sync for IntoIter<T> {}
+
+impl<T> IntoIter<T> {
+    /// Returns the remaining items of this iterator as a slice.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { &*self.iter.remaining() }
+    }
+}
+
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
@@ -696,9 +807,19 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
     }
 }
 
+impl<T> ExactSizeIterator for IntoIter<T> {}
+impl<T> FusedIterator for IntoIter<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
+
 impl<T> Drop for IntoIter<T> {
     fn drop(&mut self) {
-        for _ in &mut *self {}
+        // As one slice, so a panicking Drop doesn't leak the rest
+        unsafe { ptr::drop_in_place(self.iter.remaining()) }
     }
 }
 
@@ -711,7 +832,7 @@ impl<T> Extend<T> for Vec<T> {
         let iter = iter.into_iter();
         let hint = iter.size_hint().0;
         if hint > 0 {
-            self.reserve_exact(hint);
+            self.reserve(hint);
         }
         for x in iter {
             self.push(x);

@@ -7,3 +7,6 @@ description = "Growable array with a stable layout the steel jit can address dir
 repository = "https://github.com/mattwparas/steel"
 
 [dependencies]
+
+[dev-dependencies]
+proptest = "1.1.0"
