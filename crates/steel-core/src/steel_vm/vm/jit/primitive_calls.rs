@@ -1,5 +1,46 @@
 use super::*;
 
+/// A primitive's result as its value's tag and payload words, read where the
+/// primitive wrote them (see `copy_by_halves`). An error is put in `err` and
+/// gives the tag `u64::MAX`. Two words stay in registers on the way out, where
+/// a `Result` would be copied whole. It is read in place and forgotten: moving
+/// it copies it in words, which stalls as a whole copy does.
+#[inline(always)]
+pub(super) fn result_halves(res: Result<SteelVal>, err: &mut Option<SteelErr>) -> [u64; 2] {
+    // Volatile, as in `value_halves`
+    let halves = match &res {
+        Ok(v) => unsafe { value_halves(v) },
+        Err(_) => {
+            *err = unsafe { core::ptr::read_volatile(&res as *const Result<SteelVal>) }.err();
+            [u64::MAX, 0]
+        }
+    };
+    core::mem::forget(res);
+    halves
+}
+
+/// The value `result_halves` read, or its error handed to the interpreter.
+#[inline(always)]
+pub(super) fn value_or_raise(
+    ctx: *mut VmCore,
+    fallback_ip: usize,
+    halves: [u64; 2],
+    err: Option<SteelErr>,
+) -> SteelVal {
+    match err {
+        None => unsafe { core::mem::transmute::<[u64; 2], SteelVal>(halves) },
+        Some(e) => raise_at(unsafe { &mut *ctx }, fallback_ip, e),
+    }
+}
+
+/// `result_halves` then `value_or_raise`.
+#[inline(always)]
+pub(super) fn ok_or_raise(ctx: *mut VmCore, fallback_ip: usize, res: Result<SteelVal>) -> SteelVal {
+    let mut err = None;
+    let halves = result_halves(res, &mut err);
+    value_or_raise(ctx, fallback_ip, halves, err)
+}
+
 /// Hands an error from a primitive to the interpreter, which reports it from
 /// `fallback_ip`.
 #[cold]
@@ -21,10 +62,11 @@ helper_family! {
     arities [0 1 2 3 4 5 6 7 8],
     |args| {
         let ctx = unsafe { &mut *ctx };
-        match ctx.thread.enter_safepoint_holding(&args, |_: &SteelThread| (func)(&args)) {
-            Ok(v) => v,
-            Err(e) => raise_at(ctx, fallback_ip, e),
-        }
+        let mut err = None;
+        let halves = ctx.thread.enter_safepoint_holding(&args, |_: &SteelThread| {
+            result_halves((func)(&args), &mut err)
+        });
+        value_or_raise(ctx, fallback_ip, halves, err)
     }
 }
 
@@ -42,17 +84,18 @@ helper_family! {
         // Bit `i` of `owned` is set when argument `i` was handed over. The rest
         // are still held by the caller, so they are read here but not dropped.
         let ctx = unsafe { &mut *ctx };
-        let args = core::mem::ManuallyDrop::new(args);
-        let res = ctx.thread.enter_safepoint_holding(&*args, |_: &SteelThread| (func)(&*args));
-        for (i, arg) in args.iter().enumerate() {
+        let mut args = core::mem::ManuallyDrop::new(args);
+        let mut err = None;
+        let halves = ctx.thread.enter_safepoint_holding(&*args, |_: &SteelThread| {
+            result_halves((func)(&*args), &mut err)
+        });
+        // Dropped where they are, a copy to drop would stall (see `copy_by_halves`)
+        for (i, arg) in args.iter_mut().enumerate() {
             if owned & (1 << i) != 0 {
-                drop(unsafe { core::ptr::read(arg) });
+                unsafe { core::ptr::drop_in_place(arg) };
             }
         }
-        match res {
-            Ok(v) => v,
-            Err(e) => raise_at(ctx, fallback_ip, e),
-        }
+        value_or_raise(ctx, fallback_ip, halves, err)
     }
 }
 
@@ -65,10 +108,7 @@ helper_family! {
         fallback_ip: usize
     ) -> SteelVal,
     arities [0 1 2 3 4 5 6 7 8],
-    |args| match (func)(&mut args) {
-        Ok(v) => v,
-        Err(e) => raise_at(unsafe { &mut *ctx }, fallback_ip, e),
-    }
+    |args| ok_or_raise(ctx, fallback_ip, (func)(&mut args))
 }
 
 /// `call_primitive_function_fixed_deopt_N`, for a primitive taking exactly `N`
@@ -124,10 +164,7 @@ macro_rules! make_primitive_function_fixed_arity_deopt {
                 fallback_ip: usize,
                 $($typ: SteelVal),*
             ) -> SteelVal {
-                match (func)($($typ),*) {
-                    Ok(v) => v,
-                    Err(e) => raise_at(unsafe { &mut *ctx }, fallback_ip, e),
-                }
+                ok_or_raise(ctx, fallback_ip, (func)($($typ),*))
             }
         )*
     };

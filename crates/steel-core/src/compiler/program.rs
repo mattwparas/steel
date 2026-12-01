@@ -1214,6 +1214,7 @@ impl RawProgramWithSymbols {
                 .collect(),
             constant_map: self.constant_map,
             spans,
+            closed_globals: None,
         })
     }
 }
@@ -1264,6 +1265,9 @@ pub struct Executable {
     pub(crate) instructions: Vec<InstructionPointer<[DenseInstruction]>>,
     pub(crate) constant_map: ConstantMap,
     pub(crate) spans: Vec<Shared<[Span]>>,
+    // The globals counted as closed once it was compiled, for running it again
+    // where later programs' globals already are (`Engine::replay_programs`)
+    pub(crate) closed_globals: Option<std::sync::Arc<std::collections::HashSet<usize>>>,
 }
 
 impl Executable {

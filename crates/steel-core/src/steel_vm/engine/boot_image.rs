@@ -226,6 +226,7 @@ struct SavedExecutable {
     version: String,
     instructions: Vec<Vec<DenseInstruction>>,
     spans: Vec<Vec<Span>>,
+    closed_globals: Option<Vec<usize>>,
 }
 
 impl SavedExecutable {
@@ -239,6 +240,10 @@ impl SavedExecutable {
                 .map(|x| x.iter().copied().collect())
                 .collect(),
             spans: program.spans.iter().map(|x| x.to_vec()).collect(),
+            closed_globals: program
+                .closed_globals
+                .as_ref()
+                .map(|closed| closed.iter().copied().collect()),
         }
     }
 
@@ -255,6 +260,10 @@ impl SavedExecutable {
                 .collect(),
             constant_map: constants.clone(),
             spans: self.spans.iter().map(|x| Shared::from(x.clone())).collect(),
+            closed_globals: self
+                .closed_globals
+                .as_ref()
+                .map(|closed| std::sync::Arc::new(closed.iter().copied().collect())),
         }
     }
 }
@@ -1162,8 +1171,10 @@ fn make_kernel_engine(saved: SavedEngine, register: &dyn Fn(&mut Engine)) -> Res
 
     let mut engine = builtins;
     let constants = restore_constants(&saved.constants, &mut engine)?;
-    let compiler = Compiler::restore(saved.compiler, constants.clone(), engine.modules.clone());
+    let mut compiler = Compiler::restore(saved.compiler, constants.clone(), engine.modules.clone());
     compiler.sources.register_paths_globally();
+    // Before its programs run, as in `Engine::new_kernel`
+    compiler.jit = false;
     engine.virtual_machine.compiler = Arc::new(RwLock::new(compiler));
 
     let steps: Vec<BootStep> = saved
@@ -1705,6 +1716,10 @@ mod tests {
     // reads them.
     #[test]
     fn a_loaded_boot_image_is_the_built_one() {
+        // Needs a boot image, which `STEEL_BOOT_IMAGE=0` turns off
+        if !crate::config::config().boot_image {
+            return;
+        }
         const TEST: &str =
             "steel_vm::engine::boot_image::tests::a_loaded_boot_image_is_the_built_one";
         if let Some(out) = std::env::var_os("BOOT_CHECK_OUT") {

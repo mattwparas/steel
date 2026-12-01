@@ -197,6 +197,8 @@
          ;; For the control module
          #%push-parameter-binding!
          #%pop-parameter-binding!
+         ;; For steel/fibers, which gives each fiber its own
+         #%parameterization
          #%set-parameter-printer!
          ;; For the kernel, which runs transformers
          #%syntax-bindings
@@ -1642,6 +1644,7 @@
 ;; The bindings this thread made with parameterize, innermost first. A new
 ;; thread starts with its spawner's bindings.
 (define parameterization (make-tls '()))
+(define #%parameterization parameterization)
 
 (define (parameter-binding param bindings)
   (cond
@@ -1671,20 +1674,26 @@
 (define (make-parameter value)
   (define param (Parameter 'uninitialized value))
 
+  ;; With no arguments it reads, with one it sets. Not `case-lambda`, which makes
+  ;; a closure for the clause and `apply`s it on every call.
   (set-Parameter-getter!
    param
-   (case-lambda
-     [()
-      (let ([bindings (get-tls parameterization)])
-        (if (null? bindings)
-            (Parameter-value param)
-            (let ([binding (parameter-binding param bindings)])
-              (if binding (cdr binding) (Parameter-value param)))))]
-     [(new-value)
-      (let ([bindings (get-tls parameterization)])
-        (if (parameter-binding param bindings)
-            (set-tls! parameterization (replace-parameter-binding param new-value bindings))
-            (set-Parameter-value! param new-value)))]))
+   (lambda args
+     (cond
+       [(null? args)
+        (let ([bindings (get-tls parameterization)])
+          (if (null? bindings)
+              (Parameter-value param)
+              (let ([binding (parameter-binding param bindings)])
+                (if binding (cdr binding) (Parameter-value param)))))]
+       [(null? (cdr args))
+        (let ([new-value (car args)]
+              [bindings (get-tls parameterization)])
+          (if (parameter-binding param bindings)
+              (set-tls! parameterization (replace-parameter-binding param new-value bindings))
+              (set-Parameter-value! param new-value)))]
+       [else
+        (error "parameter: expects 0 or 1 arguments, given:" (length args))])))
 
   param)
 

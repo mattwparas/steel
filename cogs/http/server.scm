@@ -1,4 +1,5 @@
 (require-builtin steel/tcp)
+(require "steel/fibers")
 (require "chars.scm")
 (require "url.scm")
 (require "headers.scm")
@@ -168,16 +169,29 @@
 
 (define (wire-headers received keep-alive?)
   (define body (response-body received))
-  (define headers
-    (~> (response-headers received)
-        (header-default "Server" *server-name*)
-        (header-default "Connection" (if keep-alive? "keep-alive" "close"))))
+  (define headers (response-headers received))
+  (define bodyless? (bodyless-status? (response-status received)))
   (when (header-contains? headers "Transfer-Encoding")
     (error
      "http: this server sends a body with a Content-Length, not chunked - take Transfer-Encoding off the response"))
-  (if (bodyless-status? (response-status received))
-      (header-remove headers "Content-Length")
-      (header-default headers "Content-Length" (int->string (bytes-length body)))))
+  ;; The defaults are known to be usable headers, so they are not checked again
+  (define defaults
+    (let* ([added (if (or bodyless? (header-contains? headers "Content-Length"))
+                      '()
+                      (list (cons "Content-Length" (int->string (body-length body)))))]
+           [added (if (header-contains? headers "Connection")
+                      added
+                      (cons (cons "Connection" (if keep-alive? "keep-alive" "close")) added))])
+      (if (header-contains? headers "Server")
+          added
+          (cons (cons "Server" *server-name*) added))))
+  (define kept
+    (if bodyless?
+        (header-remove headers "Content-Length")
+        headers))
+  (if (empty? defaults)
+      kept
+      (append kept defaults)))
 
 (define (response->wire received keep-alive method)
   (define status (response-status received))
@@ -196,10 +210,41 @@
             (response-body received))))
 
 (define (write-wire! writer wire)
-  (if (equal? (bytes-length (cdr wire)) 0)
-      (display (car wire) writer)
-      (write-bytes (bytes-append (string->bytes (car wire)) (cdr wire)) writer))
+  (define body (cdr wire))
+  (cond
+    [(file-body? body) (write-file-body! writer (car wire) body)]
+    [(equal? (bytes-length body) 0) (display (car wire) writer)]
+    [else (write-bytes (bytes-append (string->bytes (car wire)) body) writer)])
   (flush-output-port writer))
+
+;; How much of a file body is read and written at a time
+(define *file-piece-bytes* 65536)
+
+;; Writes `head` and then the file behind `body`, a piece at a time. The head
+;; goes out with the first piece, so a small file takes one write.
+(define (write-file-body! writer head body)
+  (define head-bytes (string->bytes head))
+  (define head-length (bytes-length head-bytes))
+  (define total (file-body-length body))
+  (define buffer (make-bytes (+ head-length (min total *file-piece-bytes*)) 0))
+  (bytes-copy! buffer 0 head-bytes)
+  (call-with-file-body
+   body
+   (lambda (port)
+     ;; `from` is where the file's bytes go in the buffer: after the head the
+     ;; first time, at the start after that
+     (let loop ([left total]
+                [from head-length])
+       (define wanted (min left (- (bytes-length buffer) from)))
+       (define read
+         (if (> wanted 0)
+             (read-bytes! buffer port from (+ from wanted))
+             0))
+       (when (or (eof-object? read) (and (equal? read 0) (> wanted 0)))
+         (error "http: the file ended before the body did:" (file-body-file body)))
+       (write-bytes buffer writer 0 (+ from read))
+       (when (> left read)
+         (loop (- left read) 0))))))
 
 (define (http-write-response! writer received #:keep-alive [keep-alive #f] #:method [method "GET"])
   (write-wire! writer (response->wire received keep-alive method)))
@@ -228,7 +273,6 @@
                   (write-wire! writer (response->wire answered keep-alive? method))
                   #t)))
 
-;; TODO: Add thread pool support here
 ;;@doc
 ;; Serves requests on one connection until it ends, and returns how many it
 ;; served. `handler` takes a `request?` and returns a `response?`. If it fails
@@ -242,12 +286,26 @@
 ;; * handler : procedure?
 ;; * keep-alive : bool? = #true - hold the connection open for another request
 ;; * limit : (or/c int? #f) = #f - stop after this many requests
+;; With a read waiter (the async server), waits for the next request before
+;; reading it rather than part way through. A fiber resumes in the interpreter
+;; up to where it parked, so parking here leaves reading the request to compiled
+;; code, and less of the stack is saved. A wait that times out ends as it would
+;; in `read-request`.
+(define (read-next-request reader writer idle?)
+  (if (and (current-read-waiter) (would-block-object? (peek-byte reader)))
+      (let ([waited (or-bad-request (lambda () (wait-to-read) #t))])
+        (cond
+          [(and idle? (problem-report? waited) (equal? (problem-report-status waited) 408)) (eof-object)]
+          [(problem-report? waited) waited]
+          [else (read-next-request reader writer idle?)]))
+      (read-request reader writer idle?)))
+
 (define (http-serve-connection reader writer handler #:keep-alive [keep-alive #t] #:limit [limit #f])
   (let loop ([served 0])
     (cond
       [(and limit (>= served limit)) served]
       [else
-       (let ([outcome (read-request reader writer (> served 0))])
+       (let ([outcome (read-next-request reader writer (> served 0))])
          (cond
            [(eof-object? outcome) served]
            [(problem-report? outcome)
@@ -271,19 +329,173 @@
     (tcp-stream-set-read-timeout! stream (server-read-timeout server)))
   (cons (tcp-stream-buffered-reader stream) (tcp-stream-writer stream)))
 
-;;@doc
-;; Waits for one connection, serves it, and closes it.
-(define (http-serve-one server handler #:keep-alive [keep-alive #t] #:limit [limit #f])
-  (define stream (tcp-accept (server-listener server)))
-  (define ports (connection-ports server stream))
+;; Serves a connection with `ports`, a reader and writer pair, and closes it
+(define (serve-stream stream ports handler keep-alive limit)
   (dynamic-wind
    (lambda () void)
    (lambda ()
      (http-serve-connection (car ports) (cdr ports) handler #:keep-alive keep-alive #:limit limit))
    (lambda () (with-handler (lambda (err) void) (tcp-shutdown! stream)))))
 
-;; TODO: Add threads here
 ;;@doc
+;; Waits for one connection, serves it, and closes it.
+(define (http-serve-one server handler #:keep-alive [keep-alive #t] #:limit [limit #f])
+  (define stream (tcp-accept (server-listener server)))
+  (serve-stream stream (connection-ports server stream) handler keep-alive limit))
+
+;; Serves a connection in a fiber, which waits for the stream instead of
+;; blocking the thread
+(define (serve-stream-async server stream handler keep-alive limit)
+  (define ports (waiting-stream-ports stream (server-read-timeout server)))
+  ;; Kept on the poller while it's served, so each wait on it only re-arms it
+  (watch-source stream)
+  (dynamic-wind (lambda () void)
+                (lambda ()
+                  (parameterize ([current-read-waiter (list-ref ports 2)])
+                    (serve-stream stream (cons (car ports) (list-ref ports 1)) handler keep-alive limit)))
+                (lambda () (unwatch-source stream))))
+
+;; The next connection on a non-blocking listener, waiting for one in a fiber
+(define (accept-waiting listener)
+  (define stream (tcp-accept listener))
+  (if (would-block-object? stream)
+      (begin
+        (wait-readable listener)
+        (accept-waiting listener))
+      stream))
+
+;; Takes the next of `connections` for a thread to serve, or #false once
+;; they have all been taken.
+(define (connection-claimer connections)
+  (define lock (mutex))
+  (define claimed (box 0))
+  (lambda ()
+    (define guard (lock-acquire! lock))
+    (define taken (unbox claimed))
+    (define claim? (or (not connections) (< taken connections)))
+    (when claim?
+      (set-box! claimed (+ taken 1)))
+    (lock-release! guard)
+    claim?))
+
+;; Runs `(serve n)` on a thread for each `n` below `threads`, and sums what
+;; they return
+(define (sum-on-threads threads serve)
+  (define workers
+    (map (lambda (n) (spawn-native-thread (lambda () (serve n)))) (range 0 threads)))
+  (foldl (lambda (worker total) (+ total (thread-join! worker))) 0 workers))
+
+(define (serve-on-threads server handler keep-alive connections requests threads)
+  (define claim! (connection-claimer connections))
+  (sum-on-threads threads
+                  (lambda (n)
+                    (let loop ([served 0])
+                      (if (claim!)
+                          (begin
+                            (http-serve-one server handler #:keep-alive keep-alive #:limit requests)
+                            (loop (+ served 1)))
+                          served)))))
+
+;; How many connections each thread has open, so that a thread takes a new
+;; one only when no other thread has fewer. Otherwise whichever thread wakes
+;; first would take every connection waiting.
+(struct balancer (lock open))
+
+(define (make-balancer threads)
+  (balancer (mutex) (make-vector threads 0)))
+
+(define (with-balancer balancer proc)
+  (define guard (lock-acquire! (balancer-lock balancer)))
+  (define result (proc (balancer-open balancer)))
+  (lock-release! guard)
+  result)
+
+(define (fewest-open? balancer n)
+  (with-balancer balancer
+                 (lambda (open)
+                   (define mine (vector-ref open n))
+                   (let loop ([other 0])
+                     (cond
+                       [(>= other (vector-length open)) #t]
+                       [(< (vector-ref open other) mine) #f]
+                       [else (loop (+ other 1))])))))
+
+(define (count-open! balancer n change)
+  (with-balancer balancer
+                 (lambda (open) (vector-set! open n (+ (vector-ref open n) change)))))
+
+;; Waits until thread `n` has no more connections open than any other
+(define (wait-for-turn balancer n)
+  (unless (fewest-open? balancer n)
+    (fiber-sleep 1)
+    (wait-for-turn balancer n)))
+
+;; Thread `n`: accepts the connections it claims, and serves each in a fiber,
+;; until it claims no more and they are all done. A thread waits for its turn
+;; before claiming, so the last of the connections goes to a thread that can
+;; take it.
+(define (serve-claimed-async server handler keep-alive requests claim! balancer n)
+  (define listener (server-listener server))
+  (define (serve stream)
+    (dynamic-wind (lambda () void)
+                  (lambda () (serve-stream-async server stream handler keep-alive requests))
+                  (lambda () (count-open! balancer n -1))))
+  (run-fibers (lambda ()
+                (let loop ([served 0])
+                  (wait-for-turn balancer n)
+                  (if (claim!)
+                      (let ([stream (accept-waiting listener)])
+                        (count-open! balancer n 1)
+                        (spawn-fiber (lambda () (serve stream)))
+                        (loop (+ served 1)))
+                      served)))))
+
+(define (serve-async server handler keep-alive connections requests threads)
+  (define listener (server-listener server))
+  (define claim! (connection-claimer connections))
+  (define balancer (make-balancer threads))
+  (define (serve-claimed n)
+    (serve-claimed-async server handler keep-alive requests claim! balancer n))
+  (dynamic-wind (lambda () (tcp-listener-set-non-blocking! listener))
+                (lambda ()
+                  (if (equal? threads 1)
+                      (serve-claimed 0)
+                      (sum-on-threads threads serve-claimed)))
+                (lambda () (tcp-listener-set-non-blocking! listener #f))))
+
+;;@doc
+;; Serves connections one after another, and returns how many it served.
+;; With `threads` above 1, that many threads each take connections as they
+;; come in and serve them at the same time, so `handler` has to be safe to
+;; run on several threads at once.
+;;
+;; A thread serves one connection at a time, so an idle keep-alive connection
+;; holds its thread until the server's read timeout, or until the client
+;; closes it. Give a server with threads a read timeout.
+;;
+;; An error accepting a connection ends the thread that hit it, and is raised
+;; once the other threads are done.
+;;
+;; With `async` as #true, a thread serves every connection it takes at once,
+;; each in its own fiber (see `steel/fibers`). A connection waiting for its
+;; client lets the others run, so idle keep-alive connections cost no thread.
+;; With `threads` above 1 as well, each thread takes connections and serves
+;; them in fibers. `handler` runs in the connection's fiber: it can wait with
+;; the fiber functions, such as `fiber-sleep` or `run-blocking`, but anything
+;; else that blocks holds up every connection on its thread.
+;;
+;; (http-serve server handler [#:keep-alive keep-alive]
+;;             [#:connections connections] [#:requests requests]
+;;             [#:threads threads] [#:async async]) -> int?
+;;
+;; * server : server?
+;; * handler : procedure?
+;; * keep-alive : bool? = #true - hold connections open for another request
+;; * connections : (or/c int? #f) = #f - stop after this many connections
+;; * requests : (or/c int? #f) = #f - the most requests served on one connection
+;; * threads : int? = 1 - how many connections are served at once
+;; * async : bool? = #false - serve connections in fibers
+;;
 ;; # Examples
 ;;
 ;; ```scheme
@@ -294,10 +506,20 @@
                     handler
                     #:keep-alive [keep-alive #t]
                     #:connections [connections #f]
-                    #:requests [requests #f])
-  (let loop ([served 0])
-    (cond
-      [(and connections (>= served connections)) served]
-      [else
-       (http-serve-one server handler #:keep-alive keep-alive #:limit requests)
-       (loop (+ served 1))])))
+                    #:requests [requests #f]
+                    #:threads [threads 1]
+                    #:async [async #f])
+  (unless (and (int? threads) (> threads 0))
+    (error "http: threads is a positive number, got:" threads))
+  (unless (boolean? async)
+    (error "http: async is #true or #false, got:" async))
+  (cond
+    [async (serve-async server handler keep-alive connections requests threads)]
+    [(equal? threads 1)
+     (let loop ([served 0])
+       (cond
+         [(and connections (>= served connections)) served]
+         [else
+          (http-serve-one server handler #:keep-alive keep-alive #:limit requests)
+          (loop (+ served 1))]))]
+    [else (serve-on-threads server handler keep-alive connections requests threads)]))

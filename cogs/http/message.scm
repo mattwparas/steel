@@ -1,3 +1,5 @@
+(require-builtin steel/tcp)
+(require "steel/fibers")
 (require "chars.scm")
 (require "url.scm")
 (require "headers.scm")
@@ -32,6 +34,13 @@
          response-header*
          response-keep-alive?
          make-response
+         file-body
+         file-body?
+         file-body-file
+         call-with-file-body
+         file-body-start
+         file-body-length
+         body-length
          reason-phrase
          method->string
          content-length
@@ -41,6 +50,9 @@
          read-until-close
          read-chunked
          usable-trailers
+         current-read-waiter
+         wait-to-read
+         waiting-stream-ports
          would-block-error?)
 
 ;;@doc
@@ -72,7 +84,94 @@
     [(not body) #f]
     [(string? body) (string->bytes body)]
     [(bytes? body) body]
+    [(file-span? body) (read-file-span body)]
     [else (error "http: a body has to be a string or a bytevector, got:" body)]))
+
+;; The bytes of a file body, read all at once
+(define (read-file-span body)
+  (call-with-file-body body
+                       (lambda (port)
+                         (define read (read-bytes (file-span-length body) port))
+                         (if (eof-object? read)
+                             (bytes)
+                             read))))
+
+;; `source` is a path, or an input port already open on the file
+(struct file-span (source start length))
+
+;;@doc
+;; A response body made of `length` bytes of a file, starting at byte
+;; `start`. The server copies it to the connection a piece at a time rather
+;; than holding the whole file in memory. Without a `length`, it runs from
+;; `start` to the end of the file as it is now.
+;;
+;; The file is a path, or an input port open on it. A path is opened when the
+;; response is written, so whatever is at that path then is sent. A port reads
+;; the file that was opened, even if the path has been replaced since, and is
+;; closed once the body is written. Either way, if the file has fewer bytes
+;; than the body when it is written, the connection is closed part way
+;; through the body.
+;;
+;; (file-body file [#:start start] [#:length length]) -> file-body?
+;;
+;; * file : (or/c string? input-port?)
+;; * start : int? = 0
+;; * length : (or/c int? #f) = #f
+(define (file-body file #:start [start 0] #:length [length #f])
+  (unless (or (string? file) (input-port? file))
+    (error "http: a file body needs a path or an input port, got:" file))
+  (unless (and (int? start) (>= start 0))
+    (error "http: a file body starts at a byte offset, got:" start))
+  (unless (or (not length) (and (int? length) (>= length 0)))
+    (error "http: a file body's length is a number of bytes, got:" length))
+  (define size (fs-metadata-len (file-metadata file)))
+  (when (> start size)
+    (error "http: a file body starts past the end of the file:" file))
+  (when (and length (> (+ start length) size))
+    (error "http: a file body runs past the end of the file:" file))
+  (file-span file start (or length (- size start))))
+
+;;@doc
+;; Whether `body` is a `file-body`
+(define (file-body? body)
+  (file-span? body))
+
+;;@doc
+;; The path or input port a `file-body` reads from
+(define (file-body-file body)
+  (file-span-source body))
+
+;;@doc
+;; Calls `proc` with an input port on the file behind a `file-body`,
+;; positioned at its start, and closes the port after
+(define (call-with-file-body body proc)
+  (define source (file-span-source body))
+  (define port
+    (if (string? source)
+        (open-input-file source)
+        source))
+  (dynamic-wind (lambda () void)
+                (lambda ()
+                  (file-position port (file-span-start body))
+                  (proc port))
+                (lambda () (close-input-port port))))
+
+;;@doc
+;; The byte of the file a `file-body` starts at
+(define (file-body-start body)
+  (file-span-start body))
+
+;;@doc
+;; How many bytes of the file a `file-body` holds
+(define (file-body-length body)
+  (file-span-length body))
+
+;;@doc
+;; How many bytes a response body holds, for a bytevector or a `file-body`
+(define (body-length body)
+  (if (file-span? body)
+      (file-span-length body)
+      (bytes-length body)))
 
 (define (basic-credentials auth)
   (cond
@@ -176,7 +275,7 @@
 ;;@doc
 ;; The body decoded as utf8. It is an error if the body is not utf8.
 (define (response-text received)
-  (bytes->string/utf8 (response-body received)))
+  (bytes->string/utf8 (body->bytes (response-body received))))
 
 ;;@doc
 ;; The first value of a response header, or `default` when it is absent
@@ -216,9 +315,11 @@
         (cons 408 "Request Timeout")
         (cons 409 "Conflict")
         (cons 411 "Length Required")
+        (cons 412 "Precondition Failed")
         (cons 413 "Content Too Large")
         (cons 414 "URI Too Long")
         (cons 415 "Unsupported Media Type")
+        (cons 416 "Range Not Satisfiable")
         (cons 418 "I'm a teapot")
         (cons 422 "Unprocessable Content")
         (cons 426 "Upgrade Required")
@@ -237,6 +338,18 @@
       (cdr found)
       ""))
 
+;;@doc
+;; Builds a response. A string body is sent as utf8. A `file-body` is copied
+;; from its file when the response is written.
+;;
+;; (make-response status [#:reason reason] [#:headers headers] [#:body body]
+;;                [#:version version]) -> response?
+;;
+;; * status : int?
+;; * reason : (or/c string? #f) = #f - the usual phrase for `status`
+;; * headers : (or/c list? hash?) = '()
+;; * body : (or/c string? bytes? file-body? #f) = #f
+;; * version : string? = *http-version*
 (define (make-response status
                        #:reason [reason #f]
                        #:headers [headers '()]
@@ -250,7 +363,9 @@
             status
             (or reason (reason-phrase status))
             (normalize-headers headers)
-            (or (body->bytes body) (bytes))))
+            (if (file-span? body)
+                body
+                (or (body->bytes body) (bytes)))))
 
 (define (strip-cr line)
   (if (ends-with? line "\r")
@@ -266,23 +381,58 @@
 (define (would-block-error? err)
   (equal? (trim (to-string (error-object-message err))) *would-block-message*))
 
-(define (line-so-far chars)
-  (strip-cr (list->string (reverse chars))))
+;;@doc
+;; What a read does when its port has nothing ready. `#f` gives up with an
+;; error. A procedure is called with no arguments: it waits, and returns #t
+;; for the read to try again, or #f to give up. The async server sets one
+;; that lets other fibers run while it waits.
+(define current-read-waiter (make-parameter #f))
+
+;; Waits for the port to have more, or raises the would-block error
+(define (wait-to-read)
+  (define wait (current-read-waiter))
+  (unless (and wait (wait))
+    (would-block-error)))
+
+;; A writer for a non-blocking stream that lets other fibers run while the
+;; stream has no room
+(define (waiting-writer stream)
+  (make-output-port 'http-connection
+                    #f
+                    (lambda (bytes start end non-block? enable-break?)
+                      (let loop ()
+                        (define written (tcp-write-some stream bytes start end))
+                        (cond
+                          ;; an empty range is a flush, and nothing is held back
+                          [(equal? start end) #t]
+                          [(would-block-object? written)
+                           (wait-writable stream)
+                           (loop)]
+                          [else written])))
+                    #f))
+
+;;@doc
+;; Makes `stream` non-blocking, and returns a reader, a writer and a read
+;; waiter for it that let other fibers run while it waits. The waiter gives
+;; up after `timeout` milliseconds, or never with #f.
+;;
+;; (waiting-stream-ports stream timeout) -> (list input-port? output-port? procedure?)
+(define (waiting-stream-ports stream timeout)
+  (tcp-stream-set-non-blocking! stream)
+  (list (tcp-stream-buffered-reader stream)
+        (waiting-writer stream)
+        (lambda () (wait-readable stream timeout))))
 
 (define (read-wire-line reader)
-  (let loop ([chars '()]
-             [length 0])
-    (define char (read-char reader))
+  (let loop ()
+    (define line (read-line* reader *max-line-length*))
     (cond
-      [(would-block-object? char) (would-block-error)]
-      [(eof-object? char)
-       (if (empty? chars)
-           char
-           (line-so-far chars))]
-      [(char=? char #\newline) (line-so-far chars)]
-      [(>= length *max-line-length*)
-       (error "http: a line of the head was longer than" *max-line-length* "characters")]
-      [else (loop (cons char chars) (+ length 1))])))
+      [(would-block-object? line)
+       (wait-to-read)
+       (loop)]
+      [(not line) (error "http: a line of the head was longer than" *max-line-length* "characters")]
+      [(eof-object? line) line]
+      [else (strip-cr line)])))
 
 (define (known-version? version)
   (or (equal? version "HTTP/1.1") (equal? version "HTTP/1.0")))
@@ -318,10 +468,7 @@
   (or (digit-char? char) (and (>= code 65) (<= code 70)) (and (>= code 97) (<= code 102))))
 
 (define (content-length headers)
-  (define parts
-    (apply append
-           (map (lambda (value) (map trim (split-many value ",")))
-                (header-ref* headers "Content-Length"))))
+  (define parts (header-parts headers "Content-Length"))
   (cond
     [(empty? parts) #f]
     [else
@@ -347,19 +494,25 @@
       [(equal? left 0) (apply bytes-append (reverse chunks))]
       [else
        (let ([chunk (read-bytes (min left *read-chunk-bytes*) reader)])
-         (when (eof-object? chunk)
-           (error "http: the connection closed with" left "bytes of the body still to come"))
-         (when (would-block-object? chunk)
-           (would-block-error))
-         (when (equal? (bytes-length chunk) 0)
-           (error "http: the port stopped handing out bytes with" left "left to read"))
-         (loop (cons chunk chunks) (- left (bytes-length chunk))))])))
+         (cond
+           [(eof-object? chunk)
+            (error "http: the connection closed with" left "bytes of the body still to come")]
+           [(would-block-object? chunk)
+            (wait-to-read)
+            (loop chunks left)]
+           [(equal? (bytes-length chunk) 0)
+            (error "http: the port stopped handing out bytes with" left "left to read")]
+           [else (loop (cons chunk chunks) (- left (bytes-length chunk)))]))])))
 
 (define (read-until-close reader)
-  (define body (read-port-to-bytes reader))
-  (if (eof-object? body)
-      (bytes)
-      body))
+  (let loop ([chunks '()])
+    (define chunk (read-bytes *read-chunk-bytes* reader))
+    (cond
+      [(eof-object? chunk) (apply bytes-append (reverse chunks))]
+      [(would-block-object? chunk)
+       (wait-to-read)
+       (loop chunks)]
+      [else (loop (cons chunk chunks))])))
 
 (define (parse-chunk-size line)
   (define digits (trim (car (split-many line ";"))))

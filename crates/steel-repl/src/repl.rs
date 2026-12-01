@@ -325,8 +325,8 @@ impl<S: Display, P: AsRef<Path> + Debug> Repl<S, P> {
 
         let globals = Arc::new(Mutex::new(self.vm.globals().iter().copied().collect()));
 
-        // Ctrl-C while code runs interrupts it. Where there's no such event
-        // (Hermit) it just doesn't.
+        // Ctrl-C while code runs interrupts it. On Hermit the program running
+        // the REPL delivers it (terminal::interrupt).
         let interrupt_safepoint = safepoint.clone();
         let _ = crate::terminal::install_interrupt_handler(move || {
             interrupt_safepoint.clone().interrupt();

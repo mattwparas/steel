@@ -147,6 +147,17 @@ fn builtin_native_tail(
                 return ctx.thread.stack.pop().unwrap();
             }
 
+            // Its value is this frame's, as any builtin's value is
+            if is_exception_handler_call(f) {
+                if let Some(value) = run_pushed_thunk(ctx, frames_before) {
+                    ctx.ip = fallback_ip;
+                    return value;
+                }
+                if !ctx.is_native {
+                    return SteelVal::Void;
+                }
+            }
+
             // The builtin replaced this frame with a compiled function's, so the
             // caller can tail call into it instead of handing the frame to the
             // interpreter. `apply` reads the instruction before `ip` to decide

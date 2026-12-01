@@ -1065,6 +1065,10 @@ mod tests {
     // again, and so is the module that requires it.
     #[test]
     fn modules_read_from_the_cache_run_as_compiled() {
+        // Needs a boot image, which `STEEL_BOOT_IMAGE=0` turns off
+        if !crate::config::config().boot_image {
+            return;
+        }
         const TEST: &str =
             "compiler::module_cache::tests::modules_read_from_the_cache_run_as_compiled";
         if let Some(out) = std::env::var_os("MODULE_CHECK_OUT") {

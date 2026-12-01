@@ -1,4 +1,5 @@
 (require-builtin steel/tcp)
+(require "steel/fibers")
 (require "chars.scm")
 (require "url.scm")
 (require "headers.scm")
@@ -35,7 +36,9 @@
          transport?
          transport-reader
          transport-writer
+         transport-wait
          make-transport
+         current-read-waiter
          tcp-connector
          current-http-connector
          connection?
@@ -60,12 +63,14 @@
 ;; The value sent in the `User-Agent` header
 (define *user-agent* "steel-http/0.1.0")
 
-(struct transport (reader writer close) #:transparent)
+(struct transport (reader writer close wait) #:transparent)
 
 ;;@doc
-;; Builds a transport out of a reader, a writer, and a thunk to call when closing
-(define (make-transport reader writer #:close [close (lambda () void)])
-  (transport reader writer close))
+;; Builds a transport out of a reader, a writer, and a thunk to call when
+;; closing. `wait`, if given, is the `current-read-waiter` while a response
+;; is read from it with `http-exchange`.
+(define (make-transport reader writer #:close [close (lambda () void)] #:wait [wait #f])
+  (transport reader writer close wait))
 
 (define (connect-address url)
   (define host (url-host url))
@@ -76,17 +81,24 @@
                  (int->string (url-port url))))
 
 ;;@doc
-;; Opens a plain tcp connection to the host of a url.
+;; Opens a plain tcp connection to the host of a url. Opened in a fiber, the
+;; connection lets other fibers run while it waits to read or write
+;; (connecting itself still blocks).
 (define (tcp-connector url #:read-timeout [read-timeout #f])
   (unless (equal? (url-scheme url) "http")
     (error "http: the tcp connector only speaks http, not"
            (url-scheme url)
            "- require steel/http/tls.scm and parameterize current-http-connector for https"))
   (define stream (tcp-connect (connect-address url)))
-  (tcp-stream-set-read-timeout! stream read-timeout)
-  (transport (tcp-stream-buffered-reader stream)
-             (tcp-stream-writer stream)
-             (lambda () (with-handler (lambda (err) void) (tcp-shutdown! stream)))))
+  (define (close)
+    (with-handler (lambda (err) void) (tcp-shutdown! stream)))
+  (cond
+    [(in-fiber?)
+     (let ([ports (waiting-stream-ports stream read-timeout)])
+       (transport (car ports) (list-ref ports 1) close (list-ref ports 2)))]
+    [else
+     (tcp-stream-set-read-timeout! stream read-timeout)
+     (transport (tcp-stream-buffered-reader stream) (tcp-stream-writer stream) close #f)]))
 
 ;;@doc
 ;; The procedure the client uses to reach a host. Accepts a url and returns a `transport?`.
@@ -242,9 +254,10 @@
 ;;@doc
 ;; Writes `request` over `connection` and reads the response back.
 (define (http-exchange connection request #:keep-alive [keep-alive #f])
+  (define link (connection-transport connection))
   (http-write-request! connection request #:keep-alive keep-alive)
-  (http-read-response (transport-reader (connection-transport connection))
-                      #:method (request-method request)))
+  (parameterize ([current-read-waiter (or (transport-wait link) (current-read-waiter))])
+    (http-read-response (transport-reader link) #:method (request-method request))))
 
 (define (redirect-status? status)
   (member status (list 301 302 303 307 308)))

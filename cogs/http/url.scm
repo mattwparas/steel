@@ -122,19 +122,19 @@
 ;; A scheme that is not followed by `//`, like `mailto:`. A colon followed by
 ;; only digits is a port, so `localhost:8080` is a host and not a scheme.
 (define (opaque-scheme str)
-  (define cut (index-of-any str (list #\: #\/ #\? #\#)))
+  (define cut (index-of-any str '(#\: #\/ #\? #\#)))
   (and cut
        (char=? (string-ref str cut) #\:)
        (scheme-name? (substring str 0 cut))
        (let* ([rest (drop-prefix str (+ cut 1))]
-              [end (or (index-of-any rest (list #\/ #\? #\#)) (string-length rest))])
+              [end (or (index-of-any rest '(#\/ #\? #\#)) (string-length rest))])
          (not (all-digits? (substring rest 0 end))))
        (substring str 0 cut)))
 
 (define (split-host-and-port authority)
   (cond
     [(starts-with? authority "[")
-     (let ([close (index-of-any authority (list #\]))])
+     (let ([close (index-of-any authority '(#\]))])
        (unless close
          (error "url: an ipv6 literal was never closed:" authority))
        (cons (substring authority 1 close)
@@ -175,7 +175,7 @@
     (if scheme
         (drop-prefix str (+ (string-length scheme) 3))
         str))
-  (define authority-end (or (index-of-any rest (list #\/ #\? #\#)) (string-length rest)))
+  (define authority-end (or (index-of-any rest '(#\/ #\? #\#)) (string-length rest)))
   (define authority (substring rest 0 authority-end))
   (define tail (drop-prefix rest authority-end))
   (define at (last-index-of authority #\@))
@@ -183,12 +183,12 @@
     (split-host-and-port (if at
                              (drop-prefix authority (+ at 1))
                              authority)))
-  (define hash-at (index-of-any tail (list #\#)))
+  (define hash-at (index-of-any tail '(#\#)))
   (define before-fragment
     (if hash-at
         (substring tail 0 hash-at)
         tail))
-  (define question-at (index-of-any before-fragment (list #\?)))
+  (define question-at (index-of-any before-fragment '(#\?)))
   (define path
     (if question-at
         (substring before-fragment 0 question-at)
@@ -303,14 +303,14 @@
                #:query (url-query from)
                #:fragment (drop-prefix reference 1))]
     [else
-     (let* ([hash-at (index-of-any reference (list #\#))]
+     (let* ([hash-at (index-of-any reference '(#\#))]
             [fragment (if hash-at
                           (drop-prefix reference (+ hash-at 1))
                           #f)]
             [before-fragment (if hash-at
                                  (substring reference 0 hash-at)
                                  reference)]
-            [question-at (index-of-any before-fragment (list #\?))]
+            [question-at (index-of-any before-fragment '(#\?))]
             [query (if question-at
                        (drop-prefix before-fragment (+ question-at 1))
                        #f)]

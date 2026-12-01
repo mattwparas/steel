@@ -122,6 +122,11 @@ pub struct JIT {
     // By function id and the environment the code was compiled against (see
     // `jit_name`)
     names: HashMap<(u32, u64), String>,
+    // The inner function each entry point handed out belongs to. Engines made
+    // by deep cloning share lambdas, so a lambda compiled in one engine is
+    // already compiled when another compiles a call to it, under the first
+    // engine's name, not `id@env` of the engine compiling the call.
+    entry_names: HashMap<usize, String>,
     // The environment of the function being compiled
     current_env: u64,
 
@@ -682,6 +687,7 @@ impl Default for JIT {
             module,
             function_map,
             names: Default::default(),
+            entry_names: Default::default(),
             current_env: 0,
             defined: Default::default(),
             function_return_types: Default::default(),
@@ -2378,7 +2384,9 @@ impl JIT {
             if let Some(data) = self.module.get_name(&inner_name) {
                 match data {
                     cranelift_module::FuncOrDataId::Func(func_id) => {
-                        return Ok(self.module.get_finalized_function(func_id));
+                        let code = self.module.get_finalized_function(func_id);
+                        self.entry_names.insert(code as usize, inner_name);
+                        return Ok(code);
                     }
                     cranelift_module::FuncOrDataId::Data(_) => panic!(),
                 }
@@ -2621,6 +2629,7 @@ impl JIT {
             .map_err(|e| e.to_string())?;
 
         let code = self.module.get_finalized_function(inner_id);
+        self.entry_names.insert(code as usize, inner_name.clone());
 
         // Lets figure out... what we need here
         write_perf_map_entry(code, code_size, &inner_name);
@@ -3269,6 +3278,7 @@ impl JIT {
             function_context,
             closed_globals,
             names: &self.names,
+            entry_names: &self.entry_names,
             env: self.current_env,
             function_return_types: &self.function_return_types,
             exit_types: &mut exit_types,
@@ -4415,6 +4425,8 @@ struct FunctionTranslator<'a> {
     closed_globals: &'a HashSet<usize>,
 
     names: &'a HashMap<(u32, u64), String>,
+    // See `JIT::entry_names`
+    entry_names: &'a HashMap<usize, String>,
     // The environment this function is compiled against
     env: u64,
 
@@ -6966,6 +6978,7 @@ impl FunctionTranslator<'_> {
         };
         // Alone, a load and a store. With other threads running, the same
         // under the struct's lock, as `set_index` does.
+        let popped = self.primitive_result_popped();
         let write = move |ctx: &mut Self, ptr: Value| {
             let offset = Self::mstruct_field_offset(index);
             let alone = ctx.single_threaded();
@@ -6986,7 +6999,7 @@ impl FunctionTranslator<'_> {
                         .builder
                         .ins()
                         .iadd_imm_s(ptr, MutableStructStorage::aux_offset() as i64);
-                    ctx.swap_under_lock(lock, ptr, offset, new)
+                    ctx.swap_under_lock(lock, ptr, offset, new, popped)
                 },
                 types::I128,
             )
@@ -9151,6 +9164,10 @@ impl FunctionTranslator<'_> {
 
         let callee_is_self = self.callee_shares_our_instructions(func.body_exp());
         let instr_fat_ptr = self.rooted_instructions_const(func.body_exp());
+        let callee_name = func
+            .super_instructions()
+            .and_then(|entry| self.entry_names.get(&(entry.0.as_ptr() as usize)))
+            .cloned();
 
         jit_leak(&func).into_raw();
         let baked = jit_leak(&func);
@@ -9181,6 +9198,7 @@ impl FunctionTranslator<'_> {
             instr_fat_ptr,
             callee_is_self,
             target,
+            callee_name,
             rest,
         )
     }
@@ -10361,6 +10379,26 @@ impl FunctionTranslator<'_> {
 
     /// The same for a primitive call at `ip`, whose arity sits in the
     /// instruction after it.
+    /// Whether the value of the primitive call at `ip` is popped straight
+    /// away, so it may as well be void.
+    pub(super) fn primitive_result_popped(&self) -> bool {
+        let after_call = self.ip + 1;
+        let skip = matches!(
+            self.instructions.get(after_call).map(|ins| ins.op_code),
+            Some(OpCode::FUNC | OpCode::FUNCNOARITY)
+        );
+        // Ending a let's scope keeps the value on top
+        let mut ip = after_call + skip as usize;
+        for _ in 0..4 {
+            match self.instructions.get(ip).map(|ins| ins.op_code) {
+                Some(OpCode::LETENDSCOPE) => ip += 1,
+                Some(OpCode::POPSINGLE) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn primitive_feeds_vector_op(&self) -> bool {
         let after_call = self.ip + 1;
         let skip = matches!(
@@ -12549,6 +12587,7 @@ impl FunctionTranslator<'_> {
         instr_fat_ptr: Value,
         callee_is_self: bool,
         target: Option<FuncId>,
+        callee_name: Option<String>,
         rest: Option<(usize, usize)>,
     ) -> Value {
         let vm_ctx = self.get_ctx();
@@ -12599,7 +12638,7 @@ impl FunctionTranslator<'_> {
                 // (tag, Value) rather than an i128 value directly.
                 let jit_func = match target {
                     Some(target) => ctx.module.declare_func_in_func(target, ctx.builder.func),
-                    None => ctx.get_jit_func(id),
+                    None => ctx.get_jit_func(id, callee_name.clone()),
                 };
 
                 // Check the result here
@@ -13928,6 +13967,14 @@ impl FunctionTranslator<'_> {
     }
 
     fn push_const_index(&mut self, index: usize) -> Value {
+        // A string is baked in like a symbol, the code holding a count on it
+        if let SteelVal::StringV(s) = self.constants.get_value(index) {
+            let as_ptr: i64 = unsafe { std::mem::transmute::<SteelString, _>(jit_leak(&s)) };
+            let value = self.i64_const(as_ptr);
+            self.increment_ref_count_closure(value);
+            return self.encode_value(SteelVal::STRING_TAG as _, value);
+        }
+
         let local_callee = self.helper_callee(PUSH_CONST_INDEX);
 
         let ctx = self.get_ctx();
@@ -13971,7 +14018,9 @@ impl FunctionTranslator<'_> {
     /// In this case, we've encountered a bytecode function id, which we then
     /// register in the jit context. From there, we can fetch the value from it,
     /// and subsequently make a direct call to the function.
-    fn get_jit_func(&mut self, id: u32) -> FuncRef {
+    /// `name` is the callee's inner function when its entry point is known
+    /// (see `JIT::entry_names`).
+    fn get_jit_func(&mut self, id: u32, name: Option<String>) -> FuncRef {
         let mut sig = self.module.make_signature();
 
         let mut param = AbiParam::new(self.module.target_config().pointer_type());
@@ -13988,10 +14037,8 @@ impl FunctionTranslator<'_> {
 
         sig.call_conv = CallConv::Tail;
 
-        let name = self
-            .names
-            .get(&(id, self.env))
-            .cloned()
+        let name = name
+            .or_else(|| self.names.get(&(id, self.env)).cloned())
             .unwrap_or_else(|| format!("{}_inner", jit_name(id, self.env)));
 
         let callee = self

@@ -82,6 +82,7 @@ fn register_common(module: &mut BuiltInModule) {
         .register_native_fn_definition(READ_PORT_TO_BYTES_READY_DEFINITION)
         .register_native_fn_definition(READ_LINE_DEFINITION)
         .register_native_fn_definition(READ_LINE_READY_DEFINITION)
+        .register_native_fn_definition(READ_LINE_LIMITED_READY_DEFINITION)
         .register_native_fn_definition(READ_LINE_FROM_PORT_DEFINITION)
         .register_native_fn_definition(GET_OUTPUT_STRING_DEFINITION)
         .register_native_fn_definition(GET_OUTPUT_BYTEVECTOR_DEFINITION)
@@ -536,6 +537,19 @@ pub fn read_line_ready(port: &SteelPort) -> Result<SteelVal> {
     }
 }
 
+/// Reads a line of at most `max` bytes, not counting the `\n` at its end, from
+/// an input port, without waiting. A longer line is left unread.
+///
+/// (#%read-line-limited* port max) -> (or string? eof-object? would-block-object? #false)
+#[function(name = "#%read-line-limited*", args(Any, Number))]
+pub fn read_line_limited_ready(port: &SteelPort, max: usize) -> Result<SteelVal> {
+    match port.read_line_limited(max)? {
+        MaybeBlocking::Nonblocking(Some((size, result))) => Ok(line(size, result)),
+        MaybeBlocking::Nonblocking(None) => Ok(SteelVal::BoolV(false)),
+        MaybeBlocking::WouldBlock => Ok(would_block_object()),
+    }
+}
+
 /// Reads a line from the given port, including the '\n' at the end.
 ///
 /// Use of this procedure is discouraged in favor of the (read-line) procedure,
@@ -938,15 +952,29 @@ pub fn write_bytes(
     mut rest: RestArgsIter<'_, isize>,
 ) -> Result<SteelVal> {
     let guard = bytes.vec.read();
-    let length = guard.len();
+    let (start, end) = byte_range("write-bytes", 4, guard.len(), &mut rest)?;
 
+    port.write(&guard[start..end])?;
+
+    Ok(SteelVal::IntV((end - start) as isize))
+}
+
+/// The optional `start` and `end` arguments that pick out part of a
+/// bytevector of `length` bytes, for a function that takes at most `most`
+/// arguments.
+pub(crate) fn byte_range(
+    who: &str,
+    most: usize,
+    length: usize,
+    rest: &mut RestArgsIter<'_, isize>,
+) -> Result<(usize, usize)> {
     let mut index = |default: usize| -> Result<usize> {
         match rest.next().transpose()? {
             None => Ok(default),
             Some(i) => usize::try_from(i).map_err(|_| {
                 crate::SteelErr::new(
                     crate::rerrs::ErrorKind::ContractViolation,
-                    format!("write-bytes expects a non-negative index, found {}", i),
+                    format!("{} expects a non-negative index, found {}", who, i),
                 )
             }),
         }
@@ -956,20 +984,18 @@ pub fn write_bytes(
     let end = index(length)?;
 
     if let Some(extra) = rest.next() {
-        stop!(ArityMismatch => "write-bytes expects at most 4 arguments, got an additional argument {}", extra?)
+        stop!(ArityMismatch => "{} expects at most {} arguments, got an additional argument {}", who, most, extra?)
     }
 
     if start > length {
-        stop!(ContractViolation => "write-bytes: starting index {} is out of range for a bytevector of {} bytes", start, length)
+        stop!(ContractViolation => "{}: starting index {} is out of range for a bytevector of {} bytes", who, start, length)
     }
 
     if end < start || end > length {
-        stop!(ContractViolation => "write-bytes: ending index {} is out of range [{}, {}] for a bytevector of {} bytes", end, start, length, length)
+        stop!(ContractViolation => "{}: ending index {} is out of range [{}, {}] for a bytevector of {} bytes", who, end, start, length, length)
     }
 
-    port.write(&guard[start..end])?;
-
-    Ok(SteelVal::IntV((end - start) as isize))
+    Ok((start, end))
 }
 
 /// Peeks the next byte from an input port.

@@ -2482,9 +2482,10 @@ impl Kernel {
             phase1: Arc::new(RwLock::new(saved.phase1)),
             programs: Arc::new(RwLock::new(saved.programs)),
         };
-        let engine = make_engine(&|engine: &mut Engine| {
+        let mut engine = make_engine(&|engine: &mut Engine| {
             register_transformer_functions(engine, &transformers)
         });
+        engine.virtual_machine.compiler.write().jit = false;
 
         Kernel {
             transformers,

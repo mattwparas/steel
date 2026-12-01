@@ -599,9 +599,20 @@ impl<'a> FunctionTranslator<'a> {
         let res = self.converging_if(
             is_mutable,
             |ctx| {
-                let ptr = ctx.unbox_value_to_pointer(vector);
-                let len = ctx.heap_vec_len(ptr);
-                ctx.encode_value(SteelVal::INT_TAG as _, len)
+                // Read in place only with no other thread. Otherwise the call
+                // takes the vector's lock, as another thread can be part way
+                // through changing the length (`vector-append!`).
+                let alone = ctx.single_threaded();
+                ctx.converging_if(
+                    alone,
+                    |ctx| {
+                        let ptr = ctx.unbox_value_to_pointer(vector);
+                        let len = ctx.heap_vec_len(ptr);
+                        ctx.encode_value(SteelVal::INT_TAG as _, len)
+                    },
+                    fallback,
+                    types::I128,
+                )
             },
             |ctx| {
                 let is_flat = ctx.is_type(vector, SteelVal::FLAT_VECTOR_TAG);
@@ -2453,6 +2464,7 @@ impl<'a> FunctionTranslator<'a> {
     ) -> Value {
         let is_box = self.is_type(boxed, SteelVal::HEAP_REF_VALUE_TAG);
         let typ = self.int;
+        let popped = self.primitive_result_popped();
 
         self.converging_if(
             is_box,
@@ -2494,7 +2506,13 @@ impl<'a> FunctionTranslator<'a> {
                         let lock_pointer = ctx.builder.ins().iadd_imm_s(ptr, offset);
                         let data_offset = SpinLock::<SteelVal>::data_offset() as i32;
 
-                        ctx.swap_under_lock(lock_pointer, lock_pointer, data_offset, new_value)
+                        ctx.swap_under_lock(
+                            lock_pointer,
+                            lock_pointer,
+                            data_offset,
+                            new_value,
+                            popped,
+                        )
                     },
                     typ,
                 );
@@ -2520,15 +2538,17 @@ impl<'a> FunctionTranslator<'a> {
 
     /// Swaps `new` into the field at `base + offset` under the seqlock at
     /// `lock`, for a cell other threads may be reading. The value that comes
-    /// out can't be handed straight back, since another thread may be part
-    /// way through reading it: one that holds a reference is put aside by
-    /// `retire_swapped`, and the caller gets a reference of its own.
+    /// out can't be dropped straight away, since another thread may be part
+    /// way through reading it: one that holds a reference is put aside, and
+    /// the caller gets a reference of its own. With `popped`, the caller
+    /// doesn't want it, and gets void.
     pub(super) fn swap_under_lock(
         &mut self,
         lock: Value,
         base: Value,
         offset: i32,
         new: Value,
+        popped: bool,
     ) -> Value {
         emit_spinlock_inline(&mut self.builder, lock);
         let old = self
@@ -2545,9 +2565,65 @@ impl<'a> FunctionTranslator<'a> {
         self.converging_if_else_cold(
             unboxed,
             |_| old,
-            |ctx| ctx.call_helper(RETIRE_SWAPPED, [old]),
+            |ctx| {
+                if popped {
+                    ctx.defer_inline(old);
+                    ctx.encode_void()
+                } else {
+                    ctx.clone_value(old);
+                    ctx.defer_inline(old);
+                    old
+                }
+            },
             typ,
         )
+    }
+
+    /// Puts `old` aside until no other thread can be reading it, as
+    /// `retire_removed` does, taking its reference. Pushes to the thread's
+    /// `RecentDeferred` inline, and goes out of line when that is full.
+    pub(super) fn defer_inline(&mut self, old: Value) {
+        use crate::values::closed::RecentDeferred;
+
+        let ctx = self.vm_context;
+        let recent = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ctx,
+            core::mem::offset_of!(VmCore, recent_deferred) as i32,
+        );
+        let len = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            recent,
+            RecentDeferred::len_offset() as i32,
+        );
+        let room = self.builder.ins().icmp_imm_u(
+            IntCC::UnsignedLessThan,
+            len,
+            RecentDeferred::CAPACITY as i64,
+        );
+        self.converging_if_no_value_else_cold(
+            room,
+            |ctx| {
+                let byte_offset = ctx.builder.ins().ishl_imm_u(len, 4);
+                let slot = ctx.builder.ins().iadd(recent, byte_offset);
+                ctx.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    old,
+                    slot,
+                    RecentDeferred::values_offset() as i32,
+                );
+                let new_len = ctx.builder.ins().iadd_imm_s(len, 1);
+                ctx.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    new_len,
+                    recent,
+                    RecentDeferred::len_offset() as i32,
+                );
+            },
+            |ctx| ctx.call_helper_void(RETIRE_REMOVED, [old]),
+        );
     }
 
     /// Whether dropping `value` never does any work. `UNBOXED_MASK` is a
@@ -2985,7 +3061,7 @@ impl<'a> FunctionTranslator<'a> {
                             ctx.converging_if_no_value_else_cold(
                                 unboxed,
                                 |_| {},
-                                |ctx| ctx.call_helper_void(RETIRE_REMOVED, [old]),
+                                |ctx| ctx.defer_inline(old),
                             );
                             finish(ctx)
                         },

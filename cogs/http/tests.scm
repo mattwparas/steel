@@ -1,10 +1,15 @@
 (require-builtin steel/tcp)
+(require-builtin steel/time)
+(require "steel/fibers")
 (require "url.scm")
 (require "headers.scm")
 (require "base64.scm")
 (require "client.scm")
 (require "message.scm")
 (require "server.scm")
+(require "static.scm")
+(require-builtin steel/filesystem)
+(require "steel/result")
 (require "steel/tests/unit-test.scm"
          (for-syntax "steel/tests/unit-test.scm"))
 
@@ -1167,3 +1172,686 @@
                500
                (response-status (round-trip (make-request "GET" "http://x/a")
                                             (lambda (sent) (error "blew up"))))))
+
+;; Opens a connection to `server` and sends a GET for `path` on it.
+(define (send-get server path #:close [close #f])
+  (define connection (http-connect (string-append "http://" (server-address server) "/")))
+  (http-write-request! connection
+                       (make-request "GET"
+                                     (string-append "http://x" path)
+                                     #:headers (if close
+                                                   (list (cons "Connection" "close"))
+                                                   '()))
+                       #:keep-alive (not close))
+  connection)
+
+(define (read-reply connection)
+  (response-text (http-read-response (transport-reader (connection-transport connection)))))
+
+;; A handler that answers once `count` requests are being handled at the same
+;; time, or after about two seconds if they never are.
+(define (together-handler count)
+  (define lock (mutex))
+  (define arrived (box 0))
+  (lambda (sent)
+    (define guard (lock-acquire! lock))
+    (set-box! arrived (+ (unbox arrived) 1))
+    (lock-release! guard)
+    (let wait ([tries 0])
+      (cond
+        [(>= (unbox arrived) count) (make-response 200 #:body "together")]
+        [(> tries 400) (make-response 200 #:body "alone")]
+        [else
+         (time/sleep-ms 5)
+         (wait (+ tries 1))]))))
+
+(define (serving thunk)
+  (spawn-native-thread thunk))
+
+(test-module
+ "http-server-thread-tests"
+ (check-equal? "threads serve connections at the same time"
+               (list 4 '("together" "together" "together" "together"))
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [handler (together-handler 4)]
+                      [running (serving (lambda ()
+                                          (http-serve server
+                                                      handler
+                                                      #:connections 4
+                                                      #:threads 4)))]
+                      [connections (map (lambda (n) (send-get server "/a" #:close #t))
+                                        (range 0 4))]
+                      [replies (map read-reply connections)])
+                 (list (thread-join! running) replies)))
+ (check-equal? "connection limit holds across threads"
+               (list 5 '("hello /0" "hello /1" "hello /2" "hello /3" "hello /4"))
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server hello #:connections 5 #:threads 3)))]
+                      [replies (map (lambda (n)
+                                      (read-reply (send-get server
+                                                            (string-append "/" (int->string n))
+                                                            #:close #t)))
+                                    (range 0 5))])
+                 (list (thread-join! running) replies)))
+ (check-equal? "keep-alive on a thread"
+               (list 1 "hello /one" "hello /two")
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server hello #:connections 1 #:threads 2)))]
+                      [connection (send-get server "/one")]
+                      [first (read-reply connection)])
+                 (http-write-request! connection
+                                      (make-request "GET"
+                                                    "http://x/two"
+                                                    #:headers (list (cons "Connection" "close"))))
+                 (let ([second (read-reply connection)])
+                   (list (thread-join! running) first second))))
+ (check-equal? "handler error on a thread is a 500"
+               (list 1 500)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server
+                                                      (lambda (sent) (error "blew up"))
+                                                      #:connections 1
+                                                      #:threads 2)))]
+                      [connection (send-get server "/a" #:close #t)]
+                      [received (http-read-response (transport-reader (connection-transport
+                                                                       connection)))])
+                 (list (thread-join! running) (response-status received))))
+ (check-equal? "invalid thread counts error"
+               (list #t #t #t)
+               (map (lambda (threads)
+                      (with-handler (lambda (err) #t)
+                                    (begin
+                                      (http-serve (http-listen "127.0.0.1:0")
+                                                  hello
+                                                  #:connections 0
+                                                  #:threads threads)
+                                      #f)))
+                    (list 0 -1 "two"))))
+
+;; A handler for fibers that answers once `count` requests are being handled
+;; at the same time, or after about two seconds if they never are.
+(define (fiber-together-handler count)
+  (define lock (mutex))
+  (define arrived (box 0))
+  (lambda (sent)
+    (define guard (lock-acquire! lock))
+    (set-box! arrived (+ (unbox arrived) 1))
+    (lock-release! guard)
+    (let wait ([tries 0])
+      (cond
+        [(>= (unbox arrived) count) (make-response 200 #:body "together")]
+        [(> tries 400) (make-response 200 #:body "alone")]
+        [else
+         (fiber-sleep 5)
+         (wait (+ tries 1))]))))
+
+(define (status-line reader)
+  (trim (read-line reader)))
+
+(define *big-body-bytes* 16000000)
+
+(define (big-or-hello sent)
+  (if (equal? (url-path (request-url sent)) "/big")
+      (make-response 200 #:body (make-bytes *big-body-bytes* 65))
+      (hello sent)))
+
+(define (echo-body sent)
+  (make-response 200 #:body (bytes->string/utf-8 (request-body sent))))
+
+(define (write-flushed text writer)
+  (write-string text writer)
+  (flush-output-port writer))
+
+(test-module
+ "http-server-async-tests"
+ (check-equal? "async connections are served at the same time"
+               (list 4 '("together" "together" "together" "together"))
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [connections (map (lambda (n) (send-get server "/a" #:close #t))
+                                        (range 0 4))]
+                      [served (http-serve server
+                                          (fiber-together-handler 4)
+                                          #:connections 4
+                                          #:async #t)])
+                 (list served (map read-reply connections))))
+ (check-equal? "an idle keep-alive connection does not hold up the others"
+               (list 2 "hello /one" "hello /two" #t "hello /three")
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server hello #:connections 2 #:async #t)))]
+                      [idle (send-get server "/one")]
+                      [first (read-reply idle)]
+                      [started (current-milliseconds)]
+                      [second (read-reply (send-get server "/two" #:close #t))]
+                      [quick? (< (- (current-milliseconds) started) 2000)])
+                 (http-write-request! idle
+                                      (make-request "GET"
+                                                    "http://x/three"
+                                                    #:headers (list (cons "Connection" "close"))))
+                 (let ([third (read-reply idle)])
+                   (list (thread-join! running) first second quick? third))))
+ (check-equal? "a stalled write does not hold up the others"
+               (list 2 "hello /small" *big-body-bytes*)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server
+                                                      big-or-hello
+                                                      #:connections 2
+                                                      #:async #t)))]
+                      [big (send-get server "/big" #:close #t)]
+                      [small (read-reply (send-get server "/small" #:close #t))]
+                      [big-body (response-body (http-read-response
+                                                (transport-reader (connection-transport big))))])
+                 (list (thread-join! running) small (bytes-length big-body))))
+ (check-equal? "a request that arrives in pieces is read as it comes"
+               (list 1 "HTTP/1.1 200 OK" "1234567890")
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server echo-body #:connections 1 #:async #t)))]
+                      [client (tcp-connect (server-address server))]
+                      [writer (tcp-stream-writer client)])
+                 (write-flushed "POST /p HTTP/1.1\r\nHo" writer)
+                 (time/sleep-ms 50)
+                 (write-flushed "st: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\n12345"
+                                writer)
+                 (time/sleep-ms 50)
+                 (write-flushed "67890" writer)
+                 (let ([received (http-read-response (tcp-stream-buffered-reader client))])
+                   (list (thread-join! running)
+                         (string-append (response-version received)
+                                        " "
+                                        (int->string (response-status received))
+                                        " "
+                                        (response-reason received))
+                         (response-text received)))))
+ (check-equal? "a silent client gets a 408 from an async server"
+               (list 1 "HTTP/1.1 408 Request Timeout")
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 50)]
+                      [quiet (tcp-connect (server-address server))]
+                      [served (http-serve server hello #:connections 1 #:async #t)])
+                 (list served (status-line (tcp-stream-buffered-reader quiet)))))
+ (check-equal? "an idle async keep-alive connection closes without a 408"
+               (list 1 "hello /a" #t)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 50)]
+                      [idle (send-get server "/a")]
+                      [served (http-serve server hello #:connections 1 #:async #t)]
+                      [reader (transport-reader (connection-transport idle))]
+                      [reply (response-text (http-read-response reader))])
+                 (list served reply (eof-object? (read-line reader)))))
+ (check-equal? "handler error in a fiber is a 500"
+               (list 1 500)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [connection (send-get server "/a" #:close #t)]
+                      [served (http-serve server
+                                          (lambda (sent) (error "blew up"))
+                                          #:connections 1
+                                          #:async #t)])
+                 (list served
+                       (response-status (http-read-response (transport-reader (connection-transport
+                                                                               connection)))))))
+ (check-equal? "the listener blocks again after async serving"
+               (list 1 "hello /a" "hello /b")
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [first (send-get server "/a" #:close #t)]
+                      [served (http-serve server hello #:connections 1 #:async #t)]
+                      [second (send-get server "/b" #:close #t)])
+                 (http-serve-one server hello)
+                 (list served (read-reply first) (read-reply second))))
+ (check-equal? "invalid async arguments error"
+               (list #t #t)
+               (map (lambda (serve)
+                      (with-handler (lambda (err) #t)
+                                    (begin
+                                      (serve (http-listen "127.0.0.1:0"))
+                                      #f)))
+                    (list (lambda (server) (http-serve server hello #:connections 0 #:async "yes"))
+                          (lambda (server)
+                            (http-serve server hello #:connections 0 #:async #t #:threads 0)))))
+ (check-equal? "a read waiter is asked when the port has nothing ready"
+               (list "late line" 1 #t)
+               (let* ([listener (tcp-listen "127.0.0.1:0")]
+                      [client (tcp-connect (tcp-listener-local-addr listener))]
+                      [stream (tcp-accept listener)]
+                      [asked (box 0)]
+                      [reader (begin
+                                (tcp-stream-set-non-blocking! stream)
+                                (tcp-stream-buffered-reader stream))]
+                      [line (parameterize ([current-read-waiter
+                                            (lambda ()
+                                              (set-box! asked (+ (unbox asked) 1))
+                                              (write-flushed "late line\r\n"
+                                                             (tcp-stream-writer client))
+                                              (time/sleep-ms 20)
+                                              #t)])
+                              (read-wire-line reader))])
+                 (list line
+                       (unbox asked)
+                       (with-handler would-block-error?
+                                     (parameterize ([current-read-waiter (lambda () #f)])
+                                       (read-wire-line reader)))))))
+
+;; Counts how often a fiber got to run while `thunk` ran in another one
+(define (ticks-during thunk)
+  (run-fibers (lambda ()
+                (define done? (box #f))
+                (define ticks (box 0))
+                (define ticker
+                  (spawn-fiber (lambda ()
+                                 (let loop ()
+                                   (unless (unbox done?)
+                                     (set-box! ticks (+ (unbox ticks) 1))
+                                     (fiber-sleep 5)
+                                     (loop))))))
+                (define result (thunk))
+                (set-box! done? #t)
+                (fiber-join ticker)
+                (list result (unbox ticks)))))
+
+(define (slow-hello sent)
+  (fiber-sleep 200)
+  (hello sent))
+
+(test-module
+ "http-async-thread-and-client-tests"
+ (check-equal? "async threads serve connections at the same time"
+               (list 8 (map (lambda (n) "together") (range 0 8)))
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [connections (map (lambda (n) (send-get server "/a" #:close #t))
+                                        (range 0 8))]
+                      [served (http-serve server
+                                          (fiber-together-handler 8)
+                                          #:connections 8
+                                          #:threads 3
+                                          #:async #t)])
+                 (list served (map read-reply connections))))
+ (check-equal? "connection limit holds across async threads"
+               (list 5 '("hello /0" "hello /1" "hello /2" "hello /3" "hello /4"))
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server
+                                                      hello
+                                                      #:connections 5
+                                                      #:threads 3
+                                                      #:async #t)))]
+                      [replies (map (lambda (n)
+                                      (read-reply (send-get server
+                                                            (string-append "/" (int->string n))
+                                                            #:close #t)))
+                                    (range 0 5))])
+                 (list (thread-join! running) replies)))
+ (check-equal? "a client in a fiber lets other fibers run while it waits"
+               (list "hello /slow" #t)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server slow-hello #:connections 1 #:async #t)))]
+                      [outcome (ticks-during (lambda ()
+                                               (response-text
+                                                (http-get (string-append "http://"
+                                                                         (server-address server)
+                                                                         "/slow")))))])
+                 (thread-join! running)
+                 (list (car outcome) (> (list-ref outcome 1) 10))))
+ (check-equal? "clients in fibers wait at the same time"
+               (list 3 #t)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server slow-hello #:connections 3 #:async #t)))]
+                      [started (current-milliseconds)]
+                      [replies (run-fibers
+                                (lambda ()
+                                  (define gets
+                                    (map (lambda (n)
+                                           (spawn-fiber
+                                            (lambda ()
+                                              (response-text (http-get (string-append
+                                                                        "http://"
+                                                                        (server-address server)
+                                                                        "/"))))))
+                                         (range 0 3)))
+                                  (map fiber-join gets)))])
+                 (list (length (filter (lambda (reply) (equal? reply "hello /")) replies))
+                       (begin
+                         (thread-join! running)
+                         (< (- (current-milliseconds) started) 550)))))
+ (check-equal? "a body read until close in a fiber"
+               (list "slow body" #t)
+               (let* ([listener (tcp-listen "127.0.0.1:0")]
+                      [answering
+                       (serving (lambda ()
+                                  (define stream (tcp-accept listener))
+                                  (define reader (tcp-stream-buffered-reader stream))
+                                  (define writer (tcp-stream-writer stream))
+                                  (read-wire-line reader)
+                                  (read-wire-headers reader)
+                                  (write-flushed "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nslow"
+                                                 writer)
+                                  (time/sleep-ms 100)
+                                  (write-flushed " body" writer)
+                                  (tcp-shutdown! stream)))]
+                      [outcome (ticks-during
+                                (lambda ()
+                                  (response-text (http-get (string-append
+                                                            "http://"
+                                                            (tcp-listener-local-addr listener)
+                                                            "/")))))])
+                 (thread-join! answering)
+                 (list (car outcome) (> (list-ref outcome 1) 5)))))
+
+
+;; A directory of files for the static file tests, under a fresh directory
+;; that also holds a file outside the served root
+(define *static-base*
+  (string-append "/tmp/steel-http-static-"
+                 (int->string (current-milliseconds))
+                 "-"
+                 (int->string (inexact->exact (floor (* 1000 (current-inexact-milliseconds)))))))
+
+(define *static-root* (string-append *static-base* "/root"))
+
+;; Bytes that differ from one position to the next, so a misplaced piece shows
+(define (patterned-bytes count)
+  (define made (make-bytes count 0))
+  (let loop ([at 0])
+    (when (< at count)
+      (bytes-set! made at (modulo (+ (* at 7) (quotient at 251)) 256))
+      (loop (+ at 1))))
+  made)
+
+(define *big-size* 200000)
+
+(define (write-file path contents)
+  (call-with-output-file path
+                         (lambda (port)
+                           (if (bytes? contents)
+                               (write-bytes contents port)
+                               (write-string contents port)))))
+
+(define (run-command name args)
+  (~> (command name args) spawn-process unwrap-ok wait))
+
+(define (make-static-fixture)
+  (create-directory! *static-base*)
+  (create-directory! *static-root*)
+  (create-directory! (string-append *static-root* "/posts"))
+  (create-directory! (string-append *static-root* "/empty"))
+  (write-file (string-append *static-base* "/outside.txt") "outside")
+  (write-file (string-append *static-root* "/index.html") "home")
+  (write-file (string-append *static-root* "/a.txt") "hello file")
+  (write-file (string-append *static-root* "/.secret") "hidden")
+  (write-file (string-append *static-root* "/big.bin") (patterned-bytes *big-size*))
+  (write-file (string-append *static-root* "/posts/index.html") "posts")
+  (write-file (string-append *static-root* "/posts/hello world.html") "spaced")
+  (run-command "ln" (list "-s" "../outside.txt" (string-append *static-root* "/escape.txt")))
+  (run-command "ln" (list "-s" "a.txt" (string-append *static-root* "/link.txt")))
+  (write-file (string-append *static-root* "/old.txt") "old file")
+  (run-command "touch" (list "-d" "@1000000000" (string-append *static-root* "/old.txt"))))
+
+(make-static-fixture)
+
+(define (static-get path #:headers [headers '()] #:method [method "GET"] #:handler [handler #f])
+  (round-trip (make-request method (string-append "http://x" path) #:headers headers)
+              (or handler (static-files *static-root*))))
+
+(define (static-status path . rest)
+  (response-status (apply static-get path rest)))
+
+;; The status line for a request written by hand, for paths a url would clean up
+(define (static-raw-status target)
+  (answer-status (string-append "GET " target " HTTP/1.1\r\nHost: x\r\n\r\n")
+                 (static-files *static-root*)))
+
+(define (big-slice start end)
+  (define all (patterned-bytes *big-size*))
+  (define part (make-bytes (- end start) 0))
+  (bytes-copy! part 0 all start end)
+  part)
+
+(test-module
+ "http-static-file-tests"
+ (check-equal? "a file is served with its type, length and validators"
+               (list 200 "hello file" "text/plain; charset=utf-8" "10" "bytes" #t #t)
+               (let ([received (static-get "/a.txt")])
+                 (list (response-status received)
+                       (response-text received)
+                       (response-header received "Content-Type")
+                       (response-header received "Content-Length")
+                       (response-header received "Accept-Ranges")
+                       (string? (response-header received "ETag"))
+                       (int? (parse-http-date (response-header received "Last-Modified" ""))))))
+ (check-equal? "the root serves its index" "home" (response-text (static-get "/")))
+ (check-equal? "a directory serves its index" "posts" (response-text (static-get "/posts/")))
+ (check-equal? "a directory without its slash is redirected"
+               (list 301 "/posts/" "/posts/?x=1")
+               (list (static-status "/posts")
+                     (response-header (static-get "/posts") "Location")
+                     (response-header (static-get "/posts?x=1") "Location")))
+ (check-equal? "a redirect names this host, whatever the request path started with"
+               (list #t #t)
+               (let ([text (lambda (target)
+                             (answer (string-append "GET " target " HTTP/1.1\r\nHost: x\r\n\r\n")
+                                     (static-files *static-root*)))])
+                 (list (string-contains? (text "//posts?x=1") "Location: /posts/?x=1\r\n")
+                       (string-contains? (text "/.//posts") "404"))))
+ (check-equal? "a directory with no index is not found" 404 (static-status "/empty/"))
+ (check-equal? "a missing file is not found" 404 (static-status "/missing.txt"))
+ (check-equal? "an escaped path is decoded"
+               "spaced"
+               (response-text (static-get "/posts/hello%20world.html")))
+ (check-equal? "dot segments are refused"
+               (list "HTTP/1.1 404 Not Found"
+                     "HTTP/1.1 404 Not Found"
+                     "HTTP/1.1 404 Not Found"
+                     "HTTP/1.1 404 Not Found")
+               (list (static-raw-status "/../outside.txt")
+                     (static-raw-status "/posts/../../outside.txt")
+                     (static-raw-status "/%2e%2e/outside.txt")
+                     (static-raw-status "/posts/..%2f..%2foutside.txt")))
+ (check-equal? "escapes that aren't utf8 are not found"
+               (list "HTTP/1.1 404 Not Found" "HTTP/1.1 404 Not Found")
+               (list (static-raw-status "/%ff") (static-raw-status "/posts/%c3%28")))
+ (check-equal? "a NUL or a backslash in a path is refused"
+               (list "HTTP/1.1 404 Not Found" "HTTP/1.1 404 Not Found")
+               (list (static-raw-status "/a.txt%00") (static-raw-status "/posts%5c..%5ca.txt")))
+ (check-equal? "dotfiles are hidden unless asked for"
+               (list 404 "hidden")
+               (list (static-status "/.secret")
+                     (response-text (static-get "/.secret"
+                                                #:handler (static-files *static-root* #:dotfiles #t)))))
+ (check-equal? "a link out of the root is refused, a link inside it is followed"
+               (list 404 "hello file")
+               (list (static-status "/escape.txt") (response-text (static-get "/link.txt"))))
+ (check-equal? "other methods are refused"
+               (list 405 "GET, HEAD")
+               (let ([received (static-get "/a.txt" #:method "POST")])
+                 (list (response-status received) (response-header received "Allow"))))
+ (check-equal? "the fallback answers what isn't a file"
+               (list "fallback /missing" "fallback /a.txt")
+               (let ([handler (static-files *static-root*
+                                            #:fallback (lambda (sent)
+                                                         (make-response 200
+                                                                        #:body (string-append
+                                                                                "fallback "
+                                                                                (request-target sent)))))])
+                 (list (response-text (static-get "/missing" #:handler handler))
+                       (response-text (static-get "/a.txt" #:method "POST" #:handler handler)))))
+ (check-equal? "HEAD has the length and no body"
+               (list 200 "10" 0)
+               (let ([received (static-get "/a.txt" #:method "HEAD")])
+                 (list (response-status received)
+                       (response-header received "Content-Length")
+                       (bytes-length (response-body received)))))
+ (check-equal? "cache-control is a value or a procedure of the path"
+               (list "max-age=60" "no-cache" #f)
+               (let ([by-type (static-files *static-root*
+                                            #:cache-control (lambda (path)
+                                                              (and (ends-with? path ".html") "no-cache")))])
+                 (list (response-header (static-get "/a.txt"
+                                                    #:handler (static-files *static-root*
+                                                                            #:cache-control "max-age=60"))
+                                        "Cache-Control")
+                       (response-header (static-get "/" #:handler by-type) "Cache-Control")
+                       (response-header (static-get "/a.txt" #:handler by-type) "Cache-Control"))))
+ (check-equal? "a matching entity tag or date is not modified"
+               (list 304 304 304 0)
+               (let* ([first (static-get "/a.txt")]
+                      [etag (response-header first "ETag")]
+                      [date (response-header first "Last-Modified")]
+                      [by-tag (static-get "/a.txt" #:headers (list (cons "If-None-Match" etag)))])
+                 (list (response-status by-tag)
+                       (static-status "/a.txt"
+                                      #:headers (list (cons "If-None-Match"
+                                                            (string-append "\"other\", W/" etag))))
+                       (static-status "/a.txt" #:headers (list (cons "If-Modified-Since" date)))
+                       (bytes-length (response-body by-tag)))))
+ (check-equal? "an old date or another entity tag sends the file"
+               (list 200 200 200)
+               (let ([date (response-header (static-get "/a.txt") "Last-Modified")])
+                 (list (static-status "/a.txt"
+                                      #:headers (list (cons "If-Modified-Since"
+                                                            "Thu, 01 Jan 1970 00:00:00 GMT")))
+                       (static-status "/a.txt" #:headers (list (cons "If-None-Match" "\"other\"")))
+                       ;; If-None-Match wins over a matching date
+                       (static-status "/a.txt"
+                                      #:headers (list (cons "If-None-Match" "\"other\"")
+                                                      (cons "If-Modified-Since" date))))))
+ (check-equal? "a byte range is partial content"
+               (list 206 "hello" "bytes 0-4/10" "5")
+               (let ([received (static-get "/a.txt" #:headers (list (cons "Range" "bytes=0-4")))])
+                 (list (response-status received)
+                       (response-text received)
+                       (response-header received "Content-Range")
+                       (response-header received "Content-Length"))))
+ (check-equal? "open and suffix ranges"
+               (list "file" "file" "hello file" "o")
+               (map (lambda (range)
+                      (response-text (static-get "/a.txt" #:headers (list (cons "Range" range)))))
+                    (list "bytes=6-" "bytes=-4" "bytes=-100" "bytes=4-4")))
+ (check-equal? "a range past the end is clipped to the file" "file"
+               (response-text (static-get "/a.txt" #:headers (list (cons "Range" "bytes=6-1000")))))
+ (check-equal? "a range starting past the end is not satisfiable"
+               (list 416 "bytes */10" 416)
+               (let ([received (static-get "/a.txt" #:headers (list (cons "Range" "bytes=10-")))])
+                 (list (response-status received)
+                       (response-header received "Content-Range")
+                       (static-status "/a.txt" #:headers (list (cons "Range" "bytes=-0"))))))
+ (check-equal? "several, malformed or other-unit ranges send the whole file"
+               (list 200 200 200 200 200)
+               (map (lambda (range) (static-status "/a.txt" #:headers (list (cons "Range" range))))
+                    (list "bytes=0-1,3-4" "bytes=4-2" "bytes=20-5" "bytes=x-" "lines=1-2")))
+ (check-equal? "If-Range sends the range only for this version"
+               (list 206 206 200 200)
+               (let* ([ranged (lambda (path condition)
+                                (static-status path
+                                               #:headers (list (cons "Range" "bytes=0-4")
+                                                               (cons "If-Range" condition))))]
+                      [date-of (lambda (path) (response-header (static-get path) "Last-Modified"))])
+                 (list (ranged "/a.txt" (response-header (static-get "/a.txt") "ETag"))
+                       (ranged "/old.txt" (date-of "/old.txt"))
+                       ;; a date less than a second old could name two versions
+                       (ranged "/a.txt" (date-of "/a.txt"))
+                       (ranged "/a.txt" "\"other\""))))
+ (check-equal? "a file replaced after it was looked up is sent as it was"
+               (list "old-content" "11")
+               (let* ([path (string-append *static-root* "/swap.txt")]
+                      [_ (write-file path "old-content")]
+                      [answered ((static-files *static-root*)
+                                 (http-read-request (open-input-string
+                                                     "GET /swap.txt HTTP/1.1\r\nHost: x\r\n\r\n")))]
+                      [writer (open-output-string)])
+                 (write-file (string-append *static-base* "/swap-new.txt") "new-content")
+                 (rename-file-or-directory! (string-append *static-base* "/swap-new.txt") path)
+                 (http-write-response! writer answered)
+                 (let ([text (get-output-string writer)])
+                   (list (last (split-many text "\r\n"))
+                         (response-header answered "Content-Length" (int->string (body-length (response-body answered))))))))
+ (check-equal? "changes of the same size within a second get new entity tags"
+               #f
+               (let* ([path (string-append *static-root* "/tag.txt")]
+                      [_ (write-file path "first")]
+                      [before (response-header (static-get "/tag.txt") "ETag")])
+                 (time/sleep-ms 20)
+                 (delete-file! path)
+                 (write-file path "other")
+                 (equal? before (response-header (static-get "/tag.txt") "ETag"))))
+ (check-equal? "a file larger than a piece arrives whole"
+               (list *big-size* #t "application/octet-stream")
+               (let ([received (static-get "/big.bin")])
+                 (list (bytes-length (response-body received))
+                       (equal? (response-body received) (patterned-bytes *big-size*))
+                       (response-header received "Content-Type"))))
+ (check-equal? "a range across a piece boundary"
+               (list 206 #t)
+               (let ([received (static-get "/big.bin"
+                                           #:headers (list (cons "Range" "bytes=65530-131080")))])
+                 (list (response-status received)
+                       (equal? (response-body received) (big-slice 65530 131081)))))
+ (check-equal? "the async server streams large files to several connections"
+               (list #t #t #t)
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+                      [running (serving (lambda ()
+                                          (http-serve server
+                                                      (static-files *static-root*)
+                                                      #:connections 3
+                                                      #:async #t)))]
+                      [expected (patterned-bytes *big-size*)]
+                      [connections (map (lambda (n) (send-get server "/big.bin" #:close #t))
+                                        (range 0 3))]
+                      [bodies (map (lambda (connection)
+                                     (response-body (http-read-response
+                                                     (transport-reader (connection-transport connection)))))
+                                   connections)])
+                 (thread-join! running)
+                 (map (lambda (body) (equal? body expected)) bodies))))
+
+(test-module
+ "http-static-helper-tests"
+ (check-equal? "http dates"
+               (list "Sun, 06 Nov 1994 08:49:37 GMT"
+                     "Thu, 01 Jan 1970 00:00:00 GMT"
+                     "Tue, 29 Feb 2000 00:00:00 GMT"
+                     "Fri, 31 Dec 2038 23:59:59 GMT")
+               (map http-date (list 784111777 0 951782400 2177452799)))
+ (check-equal? "http dates read back"
+               (list 784111777 0 951782400 2177452799)
+               (map parse-http-date
+                    (list "Sun, 06 Nov 1994 08:49:37 GMT"
+                          "Thu, 01 Jan 1970 00:00:00 GMT"
+                          "Tue, 29 Feb 2000 00:00:00 GMT"
+                          "Fri, 31 Dec 2038 23:59:59 GMT")))
+ (check-equal? "dates in other forms are not read"
+               (list #f #f #f)
+               (map parse-http-date
+                    (list "Sunday, 06-Nov-94 08:49:37 GMT" "Sun Nov  6 08:49:37 1994" "yesterday")))
+ (check-equal? "content types by extension"
+               (list "text/html; charset=utf-8"
+                     "application/gzip"
+                     "application/octet-stream"
+                     "application/octet-stream"
+                     "text/x-steel")
+               (list (content-type-for "/a/b/page.HTML")
+                     (content-type-for "pkg-1.0.tar.gz")
+                     (content-type-for "README")
+                     (content-type-for ".profile")
+                     (content-type-for "x.scm" (list (cons "scm" "text/x-steel")))))
+ (check-equal? "a file body is a slice of the file"
+               (list "lo f" 4 "hello file")
+               (let ([path (string-append *static-root* "/a.txt")])
+                 (list (response-text (make-response 200 #:body (file-body path #:start 3 #:length 4)))
+                       (body-length (file-body path #:start 3 #:length 4))
+                       (response-text (make-response 200 #:body (file-body path))))))
+ (check-equal? "a file body reads from an open port"
+               (list "lo f" 4)
+               (let ([body (file-body (open-input-file (string-append *static-root* "/a.txt"))
+                                      #:start 3
+                                      #:length 4)])
+                 (list (response-text (make-response 200 #:body body)) (body-length body))))
+ (check-equal? "a file body can't run past the file"
+               (list #t #t)
+               (let ([path (string-append *static-root* "/a.txt")])
+                 (list (with-handler (lambda (err) #t) (file-body path #:start 11) #f)
+                       (with-handler (lambda (err) #t) (file-body path #:start 5 #:length 6) #f)))))
+
+(run-command "rm" (list "-rf" *static-base*))

@@ -139,6 +139,7 @@ declare_builtins!(
     "steel/iterators" => "../scheme/modules/iterators.scm",
     "steel/async" => "../scheme/modules/async.scm",
     "steel/sync" => "../scheme/modules/sync.scm",
+    "steel/fibers" => "../scheme/modules/fibers.scm",
     "#%private/steel/contract" => "../scheme/modules/contracts.scm",
     "#%private/steel/print" => "../scheme/print.scm",
     "#%private/steel/ports" => "../scheme/modules/ports.scm",
@@ -4927,7 +4928,9 @@ impl<'a> ModuleBuilder<'a> {
 
         #[cfg(not(target_family = "wasm"))]
         let name = if let Some(p) = name {
-            std::fs::canonicalize(p)?
+            // Falls back to the path as given where canonicalize isn't
+            // available (Hermit's std doesn't implement it)
+            try_canonicalize(p)
         } else {
             std::env::current_dir()?
         };

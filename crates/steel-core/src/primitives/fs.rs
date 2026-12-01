@@ -401,10 +401,20 @@ pub fn fs_metadata_len(value: &SteelVal) -> Result<SteelVal> {
     Metadata::as_ref(value)?.len().into_steelval()
 }
 
-/// Access the file metadata for a given path
-#[steel_derive::function(name = "file-metadata", args(String))]
-pub fn file_metadata(path: &SteelString) -> Result<SteelVal> {
-    std::fs::metadata(path.as_str())?.into_steelval()
+/// Access the file metadata for a given path, or for the file open behind a
+/// file port. For a port, it describes the file that was opened, even if the
+/// path has since been replaced.
+///
+/// (file-metadata path-or-port) -> fs-metadata?
+///
+/// * path-or-port : (or/c string? port?)
+#[steel_derive::function(name = "file-metadata", args(Any))]
+pub fn file_metadata(value: &SteelVal) -> Result<SteelVal> {
+    match value {
+        SteelVal::StringV(path) => std::fs::metadata(path.as_str())?.into_steelval(),
+        SteelVal::PortV(port) => port.file_metadata()?.into_steelval(),
+        _ => stop!(TypeMismatch => "file-metadata expects a path or a file port, found: {}", value),
+    }
 }
 
 /// Deletes the directory

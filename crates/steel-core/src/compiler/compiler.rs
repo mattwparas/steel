@@ -438,6 +438,9 @@ pub struct Compiler {
     pub(crate) module_manager: ModuleManager,
     opt_level: OptLevel,
     pub(crate) kernel: Option<Kernel>,
+    // Whether the jit compiles this engine's functions. Off for the engines
+    // macros run in (`Engine::new_kernel`, `Kernel`).
+    pub(crate) jit: bool,
     // Compiler passes written in Steel, run in the kernel
     pub(crate) steel_passes: crate::compiler::passes::steel_passes::SteelPasses,
     mangled_identifiers: FxHashMap<InternedString, InternedString>,
@@ -765,6 +768,7 @@ impl Compiler {
             group_lengths: _,
             module_keeps: _,
             learned_constants: _,
+            jit: _,
             shadowed_variable_renamer,
             // The host's
             search_dirs: _,
@@ -1015,6 +1019,7 @@ impl Compiler {
             group_lengths: Vec::new(),
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
+            jit: true,
         }
     }
 
@@ -1055,6 +1060,7 @@ impl Compiler {
             group_lengths: Vec::new(),
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
+            jit: true,
         }
     }
 

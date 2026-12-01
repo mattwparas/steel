@@ -3099,6 +3099,17 @@ steel_parser::process_state! {
     static AWAITED: Mutex<Vec<AwaitedBatch>> = Mutex::new(Vec::new());
 }
 
+// Whether `AWAITED` and `ORPHANED_DROPS` may hold anything, so that the usual
+// case doesn't lock them. Changed only with the list locked.
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static ANY_AWAITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+}
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static ANY_ORPHANED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+}
+
 // Closes the requests whose threads have all checked in, and drops the
 // batches among them that this thread put aside.
 //
@@ -3108,6 +3119,10 @@ steel_parser::process_state! {
 // backlog instead of freeing it. `any` takes them regardless, for a
 // collection, since their thread may be gone.
 fn resolve_awaited(any: bool) {
+    if !ANY_AWAITED.load(Ordering::Acquire) {
+        return;
+    }
+
     let me = MY_RUNNING
         .try_with(|current| {
             let current = current.try_borrow().ok()?;
@@ -3138,6 +3153,9 @@ fn resolve_awaited(any: bool) {
                 index += 1;
             }
         }
+        if awaited.is_empty() {
+            ANY_AWAITED.store(false, Ordering::Release);
+        }
         ready
     };
 
@@ -3159,6 +3177,34 @@ steel_parser::process_state! {
 steel_parser::process_state! {
     #[state(Runtime)]
     static ORPHANED_DROPS: Mutex<Vec<(Option<usize>, Vec<Deferred>)>> = Mutex::new(Vec::new());
+}
+
+fn push_orphans(left: impl IntoIterator<Item = (Option<usize>, Vec<Deferred>)>) {
+    match ORPHANED_DROPS.lock() {
+        Ok(mut orphaned) => {
+            orphaned.extend(left);
+            ANY_ORPHANED.store(!orphaned.is_empty(), Ordering::Release);
+        }
+        // Leaking is the only safe thing left to do with them.
+        Err(_) => left.into_iter().for_each(core::mem::forget),
+    }
+}
+
+// The orphans of `family`, which its threads are now known not to be
+// reading. With no family, every thread was checked, so all of them.
+fn take_orphans(family: Option<usize>) -> Vec<(Option<usize>, Vec<Deferred>)> {
+    if !ANY_ORPHANED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let Ok(mut orphaned) = ORPHANED_DROPS.lock() else {
+        return Vec::new();
+    };
+    let (mine, others) = core::mem::take(&mut *orphaned)
+        .into_iter()
+        .partition(|(theirs, _)| family.is_none() || *theirs == family);
+    *orphaned = others;
+    ANY_ORPHANED.store(!orphaned.is_empty(), Ordering::Release);
+    mine
 }
 
 // How many values a thread puts aside between attempts to drop them.
@@ -3198,12 +3244,57 @@ impl Drop for DeferredDrops {
         if left.is_empty() {
             return;
         }
-        if let Ok(mut orphaned) = ORPHANED_DROPS.lock() {
-            orphaned.extend(left);
-        } else {
-            // Leaking is the only safe thing left to do with them.
-            core::mem::forget(left);
+        push_orphans(left);
+    }
+}
+
+/// The values this thread put aside most recently, all for the family it is
+/// in now. Jitted code pushes to it inline through `VmCore::recent_deferred`,
+/// so it has a fixed layout and no borrow flag. When it fills, or the thread
+/// moves to another family, the values move to `DEFERRED_DROPS`.
+#[repr(C)]
+pub(crate) struct RecentDeferred {
+    len: usize,
+    family: Option<usize>,
+    values: [core::mem::MaybeUninit<SteelVal>; DEFERRED_DROP_BATCH],
+}
+
+impl RecentDeferred {
+    pub(crate) const CAPACITY: usize = DEFERRED_DROP_BATCH;
+
+    pub(crate) const fn len_offset() -> usize {
+        core::mem::offset_of!(RecentDeferred, len)
+    }
+
+    pub(crate) const fn values_offset() -> usize {
+        core::mem::offset_of!(RecentDeferred, values)
+    }
+
+    // Whether it is now full.
+    #[inline(always)]
+    fn push(&mut self, value: SteelVal) -> bool {
+        self.values[self.len].write(value);
+        self.len += 1;
+        self.len == Self::CAPACITY
+    }
+
+    // Empties it. The values not yet taken from the iterator are leaked.
+    fn drain(&mut self) -> impl Iterator<Item = Deferred> + '_ {
+        let len = core::mem::replace(&mut self.len, 0);
+        self.values[..len]
+            .iter()
+            .map(|value| Deferred::Value(unsafe { value.assume_init_read() }))
+    }
+}
+
+impl Drop for RecentDeferred {
+    fn drop(&mut self) {
+        let left: Vec<_> = self.drain().collect();
+        if left.is_empty() {
+            return;
         }
+        // `DEFERRED_DROPS` may be gone already, so straight to the orphans
+        push_orphans([(self.family, left)]);
     }
 }
 
@@ -3222,6 +3313,105 @@ steel_parser::process_state! {
     thread_local! {
         static DEFERRED_DROPS: RefCell<DeferredDrops> = const { RefCell::new(DeferredDrops(Vec::new())) };
     }
+    #[state(Runtime)]
+    thread_local! {
+        static RECENT_DEFERRED: core::cell::UnsafeCell<RecentDeferred> = const {
+            core::cell::UnsafeCell::new(RecentDeferred {
+                len: 0,
+                family: None,
+                values: [const { core::mem::MaybeUninit::uninit() }; DEFERRED_DROP_BATCH],
+            })
+        };
+    }
+}
+
+// Stands in for the buffer of a thread that is tearing down. It is always
+// full, so jitted code never writes to it and takes the out of line path.
+struct AlwaysFull(RecentDeferred);
+unsafe impl Sync for AlwaysFull {}
+steel_parser::process_state! {
+    #[state(Constant)]
+    static ALWAYS_FULL: AlwaysFull = AlwaysFull(RecentDeferred {
+        len: DEFERRED_DROP_BATCH,
+        family: None,
+        values: [const { core::mem::MaybeUninit::uninit() }; DEFERRED_DROP_BATCH],
+    });
+}
+
+/// This thread's `RecentDeferred`, for jitted code to push to.
+pub(crate) fn recent_deferred() -> *mut RecentDeferred {
+    RECENT_DEFERRED
+        .try_with(|recent| recent.get())
+        .unwrap_or(&ALWAYS_FULL.0 as *const RecentDeferred as *mut RecentDeferred)
+}
+
+// Moves the recent values to the lists `drop_deferred` looks at, and makes
+// `family` the one later values are put aside for.
+fn flush_recent_deferred(family: Option<Option<usize>>) {
+    let _ = RECENT_DEFERRED.try_with(|recent| {
+        let recent = unsafe { &mut *recent.get() };
+        let old_family = recent.family;
+        if let Some(family) = family {
+            recent.family = family;
+        }
+        if recent.len == 0 {
+            return;
+        }
+
+        let moved = DEFERRED_DROPS
+            .try_with(|deferred| match deferred.try_borrow_mut() {
+                Ok(mut deferred) => {
+                    deferred.of(old_family).extend(recent.drain());
+                    true
+                }
+                Err(_) => false,
+            })
+            .unwrap_or(false);
+        if !moved {
+            push_orphans([(old_family, recent.drain().collect())]);
+        }
+    });
+}
+
+// The recent buffer is full. Usually every other thread is parked or has
+// been at a safepoint since, so the values are dropped where they are, with
+// whatever older ones were waiting. Otherwise they join the older ones.
+fn drop_full_recent() {
+    resolve_awaited(false);
+
+    let Ok(family) = RECENT_DEFERRED.try_with(|recent| unsafe { (*recent.get()).family }) else {
+        return;
+    };
+    if !others_at_safepoints(family) {
+        drop_deferred();
+        return;
+    }
+
+    let mut taken = [const { core::mem::MaybeUninit::<SteelVal>::uninit() }; DEFERRED_DROP_BATCH];
+    let len = RECENT_DEFERRED
+        .try_with(|recent| {
+            let recent = unsafe { &mut *recent.get() };
+            let len = core::mem::replace(&mut recent.len, 0);
+            unsafe {
+                core::ptr::copy_nonoverlapping(recent.values.as_ptr(), taken.as_mut_ptr(), len)
+            };
+            len
+        })
+        .unwrap_or(0);
+    let older = DEFERRED_DROPS
+        .try_with(|deferred| match deferred.try_borrow_mut() {
+            Ok(mut deferred) => core::mem::take(deferred.of(family)),
+            Err(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let orphaned = take_orphans(family);
+
+    // Outside the borrows, since dropping them can put more aside.
+    for value in &taken[..len] {
+        drop(unsafe { value.assume_init_read() });
+    }
+    drop(older);
+    drop(orphaned);
 }
 
 // The running count for a slot, adding the slot if it isn't known yet.
@@ -3265,6 +3455,11 @@ impl Drop for Running {
             self.state.thread.store(self.outer_thread, Ordering::SeqCst);
         }
         let outer = self.outer.take();
+        flush_recent_deferred(Some(
+            outer
+                .as_ref()
+                .map(|(_, state)| state.family.load(Ordering::SeqCst)),
+        ));
         MY_SAFEPOINT_SLOT.with(|mine| mine.set(outer.as_ref().map(|x| x.0).unwrap_or(0)));
         let _ = MY_RUNNING.try_with(|current| *current.borrow_mut() = outer);
     }
@@ -3298,6 +3493,7 @@ pub(crate) fn enter_mutator(
     let outer_thread = running.thread.swap(thread, Ordering::SeqCst);
     let family = unsafe { (*thread).heap.data_ptr() as usize };
     running.family.store(family, Ordering::SeqCst);
+    flush_recent_deferred(Some(Some(family)));
 
     // Counted even when alone, since another thread can start mid run
     running.running.fetch_add(1, Ordering::SeqCst);
@@ -3321,9 +3517,16 @@ pub(crate) fn enter_mutator(
 // reads next comes from the cell as it is now. The thread's own store on the
 // way out of a safepoint and this load are both sequentially consistent, so
 // one of them sees the other.
-fn others_at_safepoints() -> bool {
+//
+// That needs this thread's write to the cell to be visible before the slots
+// are loaded, or a thread could leave its safepoint after the load and still
+// read the old value. The write ends in a plain store (unlocking the cell),
+// and on x86 a later load can pass a plain store. What stops it is taking
+// `MUTATORS` below, a locked instruction that drains the store buffer first.
+// Reading the slots without that lock would need a fence in its place.
+fn others_at_safepoints(family: Option<usize>) -> bool {
     let mine = MY_SAFEPOINT_SLOT.with(|mine| mine.get());
-    let family = my_family();
+    // Also the fence described above.
     let Ok(mutators) = MUTATORS.lock() else {
         return false;
     };
@@ -3363,7 +3566,8 @@ fn threads_to_await() -> Vec<(Mutator, usize)> {
 }
 
 // Whether a thread has been somewhere it holds nothing unprotected since
-// its count was `seen`.
+// its count was `seen`. `seen` was read under `MUTATORS`, after the values
+// left their cells, see `others_at_safepoints`.
 fn has_passed(mutator: &Mutator, seen: usize) -> bool {
     match mutator.slot.upgrade() {
         None => true,
@@ -3388,6 +3592,7 @@ pub(crate) fn drop_deferred_at_collection() {
 }
 
 fn drop_deferred_from(collection: bool) {
+    flush_recent_deferred(None);
     resolve_awaited(collection);
 
     // Only look at what was deferred in the current family, since those are
@@ -3408,7 +3613,7 @@ fn drop_deferred_from(collection: bool) {
                     continue;
                 }
 
-                if *at_safepoints.get_or_insert_with(others_at_safepoints) {
+                if *at_safepoints.get_or_insert_with(|| others_at_safepoints(family)) {
                     ready.append(values);
                     continue;
                 }
@@ -3428,6 +3633,7 @@ fn drop_deferred_from(collection: bool) {
                     match AWAITED.lock() {
                         Ok(mut awaited) => {
                             awaited.push(batch);
+                            ANY_AWAITED.store(true, Ordering::Release);
                             drop(awaited);
                             // After the counts were read, so a check in that answers
                             // this is counted.
@@ -3448,16 +3654,7 @@ fn drop_deferred_from(collection: bool) {
 
     // What this thread just found is that the threads of its own family
     // are reading nothing. With no family, that was every thread.
-    let orphaned = ORPHANED_DROPS
-        .lock()
-        .map(|mut orphaned| {
-            let (mine, others) = core::mem::take(&mut *orphaned)
-                .into_iter()
-                .partition(|(theirs, _)| family.is_none() || *theirs == family);
-            *orphaned = others;
-            mine
-        })
-        .unwrap_or_else(|_| Vec::new());
+    let orphaned = take_orphans(family);
 
     // Outside the borrow, since dropping them can put more aside.
     drop(ready);
@@ -3489,6 +3686,40 @@ fn retire_swapped_slow(old: SteelVal) -> SteelVal {
 }
 
 fn defer(item: Deferred) {
+    let item = match item {
+        Deferred::Value(value) => {
+            let mut value = Some(value);
+            // Jitted code fills the buffer without emptying it, and comes here
+            // when it is full. Emptying it can drop values that put more
+            // aside, hence the second try.
+            for _ in 0..2 {
+                let pushed = RECENT_DEFERRED
+                    .try_with(|recent| {
+                        let recent = unsafe { &mut *recent.get() };
+                        if recent.len == RecentDeferred::CAPACITY {
+                            return None;
+                        }
+                        Some(recent.push(value.take().unwrap()))
+                    })
+                    .ok();
+                match pushed {
+                    Some(None) => drop_full_recent(),
+                    Some(Some(full)) => {
+                        if full {
+                            drop_full_recent();
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            // Only while this thread is tearing down. Leaked instead of
+            // dropped under a reader.
+            core::mem::forget(value);
+            return;
+        }
+        item => item,
+    };
     let mut item = Some(item);
     let due = DEFERRED_DROPS
         .try_with(|deferred| match deferred.try_borrow_mut() {

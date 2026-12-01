@@ -370,6 +370,13 @@ pub fn time_module() -> BuiltInModule {
         .register_native_fn_definition(DATE_DAY_DEFINITION)
         .register_native_fn_definition(NAIVE_CURRENT_DATE_DEFINITION);
 
+    // The `SystemTime` at 1970-01-01 00:00:00 UTC, so that
+    // `(system-time-duration-since t system-time/unix-epoch)` gives Unix time
+    module.register_value(
+        "system-time/unix-epoch",
+        crate::time::UNIX_EPOCH.into_steelval().unwrap(),
+    );
+
     module
 }
 

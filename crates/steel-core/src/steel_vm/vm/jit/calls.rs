@@ -19,13 +19,65 @@ fn closure_leaves_native(ctx: &mut VmCore, closure: &Gc<ByteCodeLambda>) -> bool
     !(closure.0.super_instructions().is_some() && should_trampoline(ctx))
 }
 
+/// The procedure a struct runs when it's called, which gets the same
+/// arguments: a parameter, say.
+#[inline(always)]
+fn struct_procedure(func: &SteelVal) -> Option<SteelVal> {
+    match func {
+        SteelVal::MutableStruct(s) => s.maybe_proc(),
+        SteelVal::CustomStruct(s) => s.maybe_proc().map(|procedure| match procedure {
+            SteelVal::HeapAllocated(h) => h.get(),
+            procedure => procedure.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// Whether calling `func` leaves compiled code. Everything that takes a frame
-/// does, except a jitted closure the trampoline can run from here.
+/// does, except a jitted closure the trampoline can run from here, called
+/// directly or as a struct's procedure.
 #[inline(always)]
 fn leaves_native(ctx: &mut VmCore, func: &SteelVal) -> bool {
     match func {
         SteelVal::Closure(c) => closure_leaves_native(ctx, c),
+        SteelVal::CustomStruct(_) | SteelVal::MutableStruct(_) => match struct_procedure(func) {
+            Some(SteelVal::Closure(c)) => closure_leaves_native(ctx, &c),
+            _ => true,
+        },
         _ => takes_frame(func),
+    }
+}
+
+/// Whether `f` is `call-with-exception-handler`, whose thunk compiled code can
+/// run itself (`run_pushed_thunk`).
+#[inline(always)]
+pub(super) fn is_exception_handler_call(f: BuiltInSignature) -> bool {
+    f as usize == crate::steel_vm::vm::call_with_exception_handler as BuiltInSignature as usize
+}
+
+/// After `call-with-exception-handler` has given its thunk a frame, with the
+/// handler on it, as it does for the interpreter. A compiled thunk runs on the
+/// trampoline from here, as `call_closure` runs a callee, and its value comes
+/// back, so the caller stays in compiled code. An error in the thunk still
+/// finds the handler on its frame. None leaves the frame to the interpreter.
+pub(super) fn run_pushed_thunk(ctx: &mut VmCore, frames_before: usize) -> Option<SteelVal> {
+    if ctx.thread.stack_frames.len() != frames_before + 1 || ctx.ip != 0 || !should_trampoline(ctx)
+    {
+        return None;
+    }
+    let entry = ctx.thread.stack_frames.last()?.function.super_instructions()?;
+
+    let pop_count = ctx.pop_count;
+    ctx.is_native = true;
+    let tramp = ctx.thread.trampoline;
+    let value = (tramp)(ctx, entry);
+
+    if ctx.is_native {
+        debug_assert_eq!(ctx.pop_count + 1, pop_count);
+        debug_assert_eq!(ctx.thread.stack_frames.len(), frames_before);
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -59,6 +111,8 @@ pub(super) fn call_native(
         SteelVal::FuncV(f) => ctx.thread.enter_safepoint_holding(args, |_| f(args)),
         SteelVal::BoxedFunction(f) => ctx.thread.enter_safepoint_holding(args, |_| f.func()(args)),
         SteelVal::MutFunc(f) => f(args),
+        // An async Rust function returns its future, as `call_future_func` does
+        SteelVal::FutureFunc(f) => f(args).map(|future| SteelVal::FutureV(Gc::new(future))),
         _ => return None,
     };
     Some(result.map_err(|e| e.set_span_if_none(ctx.current_span())))
@@ -124,8 +178,31 @@ pub(super) fn call_frame<const TAIL: bool, const CHECK_ARITY: bool>(
             Ok(SteelVal::Void)
         }
         SteelVal::BuiltIn(f) => {
+            let frames_before = ctx.thread.stack_frames.len();
             ctx.call_builtin_func(f, arity)?;
+            if !TAIL && is_exception_handler_call(f) {
+                if let Some(value) = run_pushed_thunk(ctx, frames_before) {
+                    return Ok(value);
+                }
+                ctx.is_native = false;
+            }
             Ok(SteelVal::Void)
+        }
+        // A struct whose procedure is a closure calls it as a closure, which
+        // a compiled closure runs without leaving compiled code. The arity is
+        // checked, as what the caller knew was about the struct.
+        SteelVal::CustomStruct(_) | SteelVal::MutableStruct(_) if !TAIL => {
+            match struct_procedure(&func) {
+                Some(SteelVal::Closure(closure)) => call_closure::<true>(ctx, closure, arity),
+                _ => {
+                    match &func {
+                        SteelVal::CustomStruct(s) => ctx.call_custom_struct(s, arity)?,
+                        SteelVal::MutableStruct(s) => ctx.call_mutable_struct(s, arity)?,
+                        _ => unreachable!(),
+                    }
+                    Ok(SteelVal::Void)
+                }
+            }
         }
         SteelVal::CustomStruct(s) => {
             ctx.call_custom_struct(&s, arity)?;
@@ -189,6 +266,10 @@ pub(super) fn call_spilled<const TAIL: bool>(
         SteelVal::MutFunc(func) => {
             let len = ctx.thread.stack.len();
             func(&mut ctx.thread.stack[len - arity..])
+        }
+        SteelVal::FutureFunc(func) => {
+            let len = ctx.thread.stack.len();
+            func(&ctx.thread.stack[len - arity..]).map(|future| SteelVal::FutureV(Gc::new(future)))
         }
         _ => return call_frame::<TAIL, true>(ctx, func, arity),
     };

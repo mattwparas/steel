@@ -1,4 +1,6 @@
 (provide dynamic-wind
+         ;; For steel/fibers, which gives each fiber its own
+         #%winders
          (for-syntax parameterize)
          call/cc
          call-with-current-continuation
@@ -175,6 +177,7 @@
 
 ; (define winders '())
 (define winders (make-tls '()))
+(define #%winders winders)
 
 ; (define list-tail drop)
 

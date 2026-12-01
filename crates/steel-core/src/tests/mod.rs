@@ -146,7 +146,9 @@ macro_rules! test_harness_failure {
 test_harness_success_sync! {
     native_threads,
     gc_deadlock,
-    strong_boxes
+    strong_boxes,
+    polling_streams,
+    fibers
 }
 
 test_harness_success! {
@@ -192,6 +194,8 @@ test_harness_success! {
     jit_frameless_self_calls,
     jit_background_stress,
     jit_helper_error_exits,
+    jit_exception_handler_calls,
+    read_line_limit,
     inline_mutated_parameter,
     case_eqv_and_builtin_tails,
     lift_arity_cap_group,

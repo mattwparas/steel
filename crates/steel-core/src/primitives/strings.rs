@@ -625,11 +625,7 @@ pub fn string_ci_equals(rest: RestArgsIter<&SteelString>) -> Result<SteelVal> {
     args(String, Number)
 )]
 pub fn string_ref(value: &SteelString, index: usize) -> Result<SteelVal> {
-    let res = if index < value.len() {
-        value.chars().nth(index)
-    } else {
-        None
-    };
+    let res = char_offset(value, index).and_then(|offset| value[offset..].chars().next());
 
     if let Some(ch) = res {
         Ok(SteelVal::CharV(ch))
@@ -1519,13 +1515,28 @@ pub fn string_to_vector(value: &SteelString, mut rest: RestArgsIter<isize>) -> R
     Ok(SteelVal::VectorV(Gc::new(chars).into()))
 }
 
+/// The byte offset of character `index` in `s`, or of its end when `index` is
+/// its length. When every byte before it is ASCII the two are the same, which
+/// is checked a word or more at a time instead of decoding each character.
+fn char_offset(s: &str, index: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if index <= bytes.len() && bytes[..index].is_ascii() {
+        return Some(index);
+    }
+    // `Chars::nth` skips characters faster than walking `char_indices`
+    let mut chars = s.chars();
+    if index > 0 {
+        chars.nth(index - 1)?;
+    }
+    Some(s.len() - chars.as_str().len())
+}
+
 fn bounds(
     s: &str,
     i: Option<isize>,
     j: Option<isize>,
     name: &str,
 ) -> Result<core::ops::Range<usize>> {
-    use core::iter::once;
 
     let i = i.unwrap_or(0);
 
@@ -1551,12 +1562,7 @@ fn bounds(
 
     let j = j.map(|j| j as usize);
 
-    let mut char_offsets = s
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .chain(once(s.len()));
-
-    let Some(start) = char_offsets.nth(i) else {
+    let Some(start) = char_offset(s, i) else {
         stop!(Generic => "{}: index out of bounds: left bound: {}", name, i);
     };
 
@@ -1564,13 +1570,11 @@ fn bounds(
         return Ok(start..s.len());
     };
 
-    let mut char_offsets = once(start).chain(char_offsets);
-
-    let Some(end) = char_offsets.nth(j - i) else {
+    let Some(end) = char_offset(&s[start..], j - i) else {
         stop!(Generic => "{}: index out of bounds: right bound: {}", name, j);
     };
 
-    Ok(start..end)
+    Ok(start..start + end)
 }
 
 /// Returns the upper case version of a character, if defined by Unicode,
@@ -2048,5 +2052,39 @@ mod string_operation_tests {
             .into(),
         );
         assert_eq!(res.unwrap(), expected);
+    }
+
+    // Character indexes against the characters themselves, for ASCII strings,
+    // strings with ASCII before a wider character, and wider characters only
+    const INDEXED: [&str; 7] = ["", "hello", "héllo", "abcé", "αβγ", "aé b", "日本語abc"];
+
+    #[test]
+    fn string_ref_by_characters() {
+        for s in INDEXED {
+            let chars: Vec<char> = s.chars().collect();
+            for i in 0..=chars.len() + 1 {
+                let got = string_ref(&s.into(), i).ok();
+                assert_eq!(got, chars.get(i).map(|c| SteelVal::CharV(*c)), "{s:?} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_by_characters() {
+        for s in INDEXED {
+            let chars: Vec<char> = s.chars().collect();
+            let n = chars.len();
+            for i in 0..=n + 1 {
+                let to_end = bounds(s, Some(i as isize), None, "test").ok();
+                let expected = (i <= n).then(|| chars[i..].iter().collect::<String>());
+                assert_eq!(to_end.map(|r| s[r].to_string()), expected, "{s:?} {i}..");
+                for j in 0..=n + 1 {
+                    let got = bounds(s, Some(i as isize), Some(j as isize), "test").ok();
+                    let expected =
+                        (i <= j && j <= n).then(|| chars[i..j].iter().collect::<String>());
+                    assert_eq!(got.map(|r| s[r].to_string()), expected, "{s:?} {i}..{j}");
+                }
+            }
+        }
     }
 }

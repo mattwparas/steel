@@ -268,6 +268,28 @@ impl<T> Peekable<T> {
         self.pos >= self.buf.len()
     }
 
+    // For a line of at most `max` bytes before its `\n`: how much of what's
+    // buffered to take as the line, None inside when it runs longer, and None
+    // when more has to be read to tell.
+    fn line_within(&self, max: usize) -> Option<Option<usize>> {
+        let pending = self.pending();
+        let window = &pending[..pending.len().min(max.saturating_add(1))];
+        match window.iter().position(|b| *b == b'\n') {
+            Some(pos) => Some(Some(pos + 1)),
+            None if pending.len() > max => Some(None),
+            None => None,
+        }
+    }
+
+    fn take_line_of(&mut self, amt: Option<usize>, buf: &mut String) -> MaybeBlocking<Option<usize>> {
+        if let Some(amt) = amt {
+            buf.push_str(&String::from_utf8_lossy(&self.pending()[..amt]));
+            self.consume(amt);
+        }
+
+        MaybeBlocking::Nonblocking(amt)
+    }
+
     pub fn consume(&mut self, amt: usize) {
         self.consumed_any |= amt > 0;
         self.suspended = None;
@@ -572,6 +594,29 @@ impl<R: Read> Peekable<R> {
         }
     }
 
+    // `read_line_pending_unbuffered` for a line of at most `max` bytes before its
+    // `\n`. A longer one is left unread, and gives None.
+    fn read_line_limited_pending_unbuffered(
+        &mut self,
+        max: usize,
+        buf: &mut String,
+    ) -> Result<MaybeBlocking<Option<usize>>> {
+        loop {
+            if let Some(found) = self.line_within(max) {
+                return Ok(self.take_line_of(found, buf));
+            }
+
+            match self.fill_chunk(MAX_STREAM_CHUNK)? {
+                MaybeBlocking::Nonblocking(0) => {
+                    let amt = self.pending().len();
+                    return Ok(self.take_line_of(Some(amt), buf));
+                }
+                MaybeBlocking::Nonblocking(_) => {}
+                MaybeBlocking::WouldBlock => return Ok(MaybeBlocking::WouldBlock),
+            }
+        }
+    }
+
     fn take_line(&mut self, amt: usize, buf: &mut String) -> MaybeBlocking<usize> {
         buf.push_str(&String::from_utf8_lossy(&self.pending()[..amt]));
         self.consume(amt);
@@ -627,7 +672,61 @@ impl<R: Read + Seek> Peekable<BufReader<R>> {
     }
 }
 
+// Moves what `src` has ready into `dest`, up to and including a `\n`, and at
+// most `want` bytes. 0 at the end of `src`.
+fn fill_line_from(src: &mut impl BufRead, dest: &mut Vec<u8>, want: usize) -> io::Result<usize> {
+    let available = src.fill_buf()?;
+    let window = &available[..available.len().min(want)];
+    let amt = window
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(window.len(), |pos| pos + 1);
+    dest.extend_from_slice(&available[..amt]);
+    src.consume(amt);
+    Ok(amt)
+}
+
+impl<R: Read> Peekable<R> {
+    // A line of at most `max` bytes before its `\n`, reading more with `fill`
+    // (see `fill_line_from`). A longer one is left unread, and gives None.
+    fn read_line_limited_with(
+        &mut self,
+        max: usize,
+        buf: &mut String,
+        mut fill: impl FnMut(&mut Self, usize) -> io::Result<usize>,
+    ) -> Result<MaybeBlocking<Option<usize>>> {
+        loop {
+            if let Some(found) = self.line_within(max) {
+                return Ok(self.take_line_of(found, buf));
+            }
+
+            // At most `max` are buffered, or the line would be too long
+            let want = max + 1 - self.pending().len();
+            match fill(self, want) {
+                Ok(0) => {
+                    let amt = self.pending().len();
+                    return Ok(self.take_line_of(Some(amt), buf));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if blocked(&err, self.deadline) => return Ok(MaybeBlocking::WouldBlock),
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
 impl<R: BufRead> Peekable<R> {
+    pub fn read_line_limited_pending(
+        &mut self,
+        max: usize,
+        buf: &mut String,
+    ) -> Result<MaybeBlocking<Option<usize>>> {
+        self.read_line_limited_with(max, buf, |this, want| {
+            fill_line_from(&mut this.inner, &mut this.buf, want)
+        })
+    }
+
     pub fn read_line_pending(&mut self, buf: &mut String) -> Result<MaybeBlocking<usize>> {
         if let Some(pos) = self.pending().iter().position(|b| *b == b'\n') {
             return Ok(self.take_line(pos + 1, buf));
@@ -646,6 +745,16 @@ impl<R: BufRead> Peekable<R> {
 }
 
 impl Peekable<Stdin> {
+    pub fn read_line_limited_pending_stdin(
+        &mut self,
+        max: usize,
+        buf: &mut String,
+    ) -> Result<MaybeBlocking<Option<usize>>> {
+        self.read_line_limited_with(max, buf, |this, want| {
+            fill_line_from(&mut this.inner.lock(), &mut this.buf, want)
+        })
+    }
+
     pub fn read_line_pending_stdin(&mut self, buf: &mut String) -> Result<MaybeBlocking<usize>> {
         if let Some(pos) = self.pending().iter().position(|b| *b == b'\n') {
             return Ok(self.take_line(pos + 1, buf));
@@ -924,6 +1033,28 @@ impl SteelPortRepr {
         }
     }
 
+    /// `read_line` for a line of at most `max` bytes before its `\n`. A longer
+    /// one is left unread, and gives None.
+    pub fn read_line_limited(&mut self, max: usize) -> Result<MaybeBlocking<Option<(usize, String)>>> {
+        let mut result = String::new();
+        let size = match self {
+            SteelPortRepr::FileInput(_, br) | SteelPortRepr::FileInputOutput(_, br) => {
+                br.read_line_limited_pending(max, &mut result)?
+            }
+            SteelPortRepr::StdInput(br) => br.read_line_limited_pending_stdin(max, &mut result)?,
+            SteelPortRepr::StringInput(s) => s.read_line_limited_pending(max, &mut result)?,
+            SteelPortRepr::ChildStdOutput(br) => br.read_line_limited_pending(max, &mut result)?,
+            SteelPortRepr::ChildStdError(br) => br.read_line_limited_pending(max, &mut result)?,
+            SteelPortRepr::DynReader(br) => br.read_line_limited_pending(max, &mut result)?,
+            SteelPortRepr::TcpStream(t) => {
+                t.read_line_limited_pending_unbuffered(max, &mut result)?
+            }
+            _ => stop!(ContractViolation => "expected input-port?, found {}", self),
+        };
+
+        Ok(size.map(|size| size.map(|size| (size, result))))
+    }
+
     pub fn flush(&mut self) -> Result<()> {
         match self {
             SteelPortRepr::FileOutput(_, s) => Ok(s.flush()?),
@@ -991,6 +1122,18 @@ impl SteelPortRepr {
             }
             SteelPortRepr::Closed => stop!(Io => "port is closed"),
             _ => stop!(ContractViolation => "this port cannot be positioned: {}", self),
+        }
+    }
+
+    /// The metadata of the open file behind a file port
+    pub fn file_metadata(&self) -> Result<std::fs::Metadata> {
+        match self {
+            SteelPortRepr::FileInput(_, br) | SteelPortRepr::FileInputOutput(_, br) => {
+                Ok(br.inner.get_ref().metadata()?)
+            }
+            SteelPortRepr::FileOutput(_, bw) => Ok(bw.get_ref().metadata()?),
+            SteelPortRepr::Closed => stop!(Io => "port is closed"),
+            _ => stop!(ContractViolation => "expected a file port, found {}", self),
         }
     }
 
@@ -1498,6 +1641,10 @@ impl SteelPort {
         self.port.write().read_line()
     }
 
+    pub fn read_line_limited(&self, max: usize) -> Result<MaybeBlocking<Option<(usize, String)>>> {
+        self.port.write().read_line_limited(max)
+    }
+
     // TODO: Implement the rest of the flush methods
     pub fn flush(&self) -> Result<()> {
         self.port.write().flush()
@@ -1509,6 +1656,10 @@ impl SteelPort {
 
     pub fn set_position(&self, from: io::SeekFrom) -> Result<u64> {
         self.port.write().set_position(from)
+    }
+
+    pub fn file_metadata(&self) -> Result<std::fs::Metadata> {
+        self.port.write().file_metadata()
     }
 
     pub fn truncate(&self, length: u64) -> Result<()> {
@@ -2372,6 +2523,92 @@ mod port_tests {
         let mut line = String::new();
         assert_eq!(ready(peekable.read_line_pending(&mut line)), 4);
         assert!(!peekable.at_source_start());
+    }
+
+    #[test]
+    fn read_line_limited_takes_a_line_up_to_the_limit() {
+        let mut peekable = Peekable::new(Cursor::new(b"abc\nabcd\nrest".to_vec()));
+
+        let mut out = String::new();
+        assert_eq!(ready(peekable.read_line_limited_pending(3, &mut out)), Some(4));
+        assert_eq!(out, "abc\n");
+
+        // One byte over, left where it was
+        let mut out = String::new();
+        assert_eq!(ready(peekable.read_line_limited_pending(3, &mut out)), None);
+        assert_eq!(out, "");
+        assert_eq!(peekable.pending(), b"abcd");
+
+        assert_eq!(ready(peekable.read_line_limited_pending(4, &mut out)), Some(5));
+        assert_eq!(out, "abcd\n");
+    }
+
+    #[test]
+    fn read_line_limited_reads_no_further_than_it_needs() {
+        let mut peekable = Peekable::new(BufReader::new(Cursor::new(vec![b'x'; 100_000])));
+
+        let mut out = String::new();
+        assert_eq!(ready(peekable.read_line_limited_pending(10, &mut out)), None);
+        assert_eq!(peekable.pending().len(), 11);
+    }
+
+    #[test]
+    fn read_line_limited_takes_a_last_line() {
+        let mut peekable = Peekable::new(Cursor::new(b"cd".to_vec()));
+
+        let mut out = String::new();
+        assert_eq!(ready(peekable.read_line_limited_pending(2, &mut out)), Some(2));
+        assert_eq!(out, "cd");
+        assert_eq!(ready(peekable.read_line_limited_pending(2, &mut out)), Some(0));
+    }
+
+    #[test]
+    fn read_line_limited_keeps_a_partial_line() {
+        let mut peekable = Peekable::new(BufReader::new(Stalls::new(&[
+            Some(b"half "),
+            None,
+            Some(b"a line\n"),
+        ])));
+
+        let mut line = String::new();
+        assert!(is_blocked(peekable.read_line_limited_pending(20, &mut line)));
+        assert_eq!(line, "");
+        assert_eq!(
+            ready(peekable.read_line_limited_pending(20, &mut line)),
+            Some("half a line\n".len())
+        );
+        assert_eq!(line, "half a line\n");
+    }
+
+    #[test]
+    fn read_line_limited_notices_a_long_line_across_stalls() {
+        let mut peekable = Peekable::new(BufReader::new(Stalls::new(&[
+            Some(b"0123"),
+            None,
+            Some(b"456789"),
+        ])));
+
+        let mut line = String::new();
+        assert!(is_blocked(peekable.read_line_limited_pending(6, &mut line)));
+        assert_eq!(ready(peekable.read_line_limited_pending(6, &mut line)), None);
+        assert_eq!(line, "");
+    }
+
+    #[test]
+    fn read_line_limited_unbuffered_matches() {
+        let mut peekable = Peekable::new(Stalls::new(&[Some(b"ab"), None, Some(b"c\nlong line\n")]));
+
+        let mut line = String::new();
+        assert!(is_blocked(peekable.read_line_limited_pending_unbuffered(4, &mut line)));
+        assert_eq!(
+            ready(peekable.read_line_limited_pending_unbuffered(4, &mut line)),
+            Some(4)
+        );
+        assert_eq!(line, "abc\n");
+
+        let mut line = String::new();
+        assert_eq!(ready(peekable.read_line_limited_pending_unbuffered(4, &mut line)), None);
+        assert_eq!(peekable.pending(), b"long line\n");
     }
 
     #[test]

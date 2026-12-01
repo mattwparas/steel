@@ -1,15 +1,19 @@
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 
 use steel_derive::function;
 
 use crate::gc::Gc;
-use crate::rvals::{AsRefSteelVal, Custom, IntoSteelVal, Result, SteelString, SteelVal};
+use crate::primitives::ports::byte_range;
+use crate::rvals::{
+    AsRefSteelVal, Custom, IntoSteelVal, RestArgsIter, Result, SteelByteVector, SteelString,
+    SteelVal,
+};
 use crate::steel_vm::builtin::BuiltInModule;
 use crate::stop;
 use crate::time::Duration;
 use crate::values::lists::Pair;
-use crate::values::port::{Peekable, SteelPort};
+use crate::values::port::{would_block, Peekable, SteelPort};
 use crate::values::SteelPortRepr;
 
 impl Custom for TcpStream {}
@@ -175,11 +179,26 @@ pub fn tcp_listener_local_addr(value: &SteelVal) -> Result<SteelVal> {
         .into_steelval()
 }
 
+// The next connection on a listener, or None when a non-blocking listener
+// has none waiting.
+fn accept_next(value: &SteelVal) -> Result<Option<(TcpStream, std::net::SocketAddr)>> {
+    let listener = TcpListener::as_ref(value)?;
+    loop {
+        match listener.accept() {
+            Ok(accepted) => return Ok(Some(accepted)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 /// Accept a new incoming connection from this listener.
 ///
 /// This function will block the calling thread until a new TCP connection
 /// is established. When established, the corresponding `TcpStream?` will be
-/// returned
+/// returned. On a non-blocking listener with no connection waiting, it
+/// returns a would-block object instead.
 ///
 /// # Examples
 ///
@@ -190,14 +209,18 @@ pub fn tcp_listener_local_addr(value: &SteelVal) -> Result<SteelVal> {
 /// ```
 #[function(name = "tcp-accept")]
 pub fn tcp_accept(value: &SteelVal) -> Result<SteelVal> {
-    TcpListener::as_ref(value)?.accept()?.0.into_steelval()
+    match accept_next(value)? {
+        Some((stream, _)) => stream.into_steelval(),
+        None => Ok(would_block()),
+    }
 }
 
 /// Accept a new incoming connection from this listener.
 ///
 /// This function will block the calling thread until a new TCP connection
 /// is established. When established, the corresponding `TcpStream?` will be
-/// returned with the remote address in a pair
+/// returned with the remote address in a pair. On a non-blocking listener
+/// with no connection waiting, it returns a would-block object instead.
 ///
 /// # Examples
 ///
@@ -208,7 +231,9 @@ pub fn tcp_accept(value: &SteelVal) -> Result<SteelVal> {
 /// ```
 #[function(name = "tcp-accept-with-addr", returns = Pair)]
 pub fn tcp_accept_addr(value: &SteelVal) -> Result<SteelVal> {
-    let res = TcpListener::as_ref(value)?.accept()?;
+    let Some(res) = accept_next(value)? else {
+        return Ok(would_block());
+    };
 
     Ok(SteelVal::Pair(Gc::new(Pair::cons(
         res.0.into_steelval()?,
@@ -216,27 +241,52 @@ pub fn tcp_accept_addr(value: &SteelVal) -> Result<SteelVal> {
     ))))
 }
 
+// The optional on? argument of the set-non-blocking functions
+fn non_blocking_flag(who: &str, mut rest: RestArgsIter<'_, &SteelVal>) -> Result<bool> {
+    let on = match rest.next().transpose()? {
+        None => true,
+        Some(SteelVal::BoolV(on)) => *on,
+        Some(other) => stop!(TypeMismatch => "{} expects #t or #f, found {}", who, other),
+    };
+    if let Some(extra) = rest.next() {
+        stop!(ArityMismatch => "{} expects at most 2 arguments, got an additional argument {}", who, extra?)
+    }
+    Ok(on)
+}
+
 /// Puts the given TCP listener into non-blocking mode. Once set, `tcp-accept`
-/// will return immediately rather than waiting when no connection is pending.
+/// will return a would-block object rather than waiting when no connection is
+/// pending. With `on?` as `#f`, puts it back into blocking mode.
 ///
-/// (tcp-listener-set-non-blocking! listener) -> void?
+/// (tcp-listener-set-non-blocking! listener [on?]) -> void?
 ///
 /// * listener : tcp-listener?
-#[function(name = "tcp-listener-set-non-blocking!", returns = Void)]
-pub fn tcp_listener_set_non_blocking(value: &SteelVal) -> Result<SteelVal> {
-    TcpListener::as_ref(value)?.set_nonblocking(true)?;
+/// * on? : bool? = #t
+#[function(name = "tcp-listener-set-non-blocking!", args(Any, rest = Any), returns = Void)]
+pub fn tcp_listener_set_non_blocking(
+    value: &SteelVal,
+    rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    let on = non_blocking_flag("tcp-listener-set-non-blocking!", rest)?;
+    TcpListener::as_ref(value)?.set_nonblocking(on)?;
     Ok(SteelVal::Void)
 }
 
 /// Puts the given TCP stream into non-blocking mode. Once set, reads and writes
 /// on the stream return immediately rather than waiting when they would block.
+/// With `on?` as `#f`, puts it back into blocking mode.
 ///
-/// (tcp-stream-set-non-blocking! stream) -> void?
+/// (tcp-stream-set-non-blocking! stream [on?]) -> void?
 ///
 /// * stream : tcp-stream?
-#[function(name = "tcp-stream-set-non-blocking!", returns = Void)]
-pub fn tcp_stream_set_non_blocking(value: &SteelVal) -> Result<SteelVal> {
-    TcpStream::as_ref(value)?.set_nonblocking(true)?;
+/// * on? : bool? = #t
+#[function(name = "tcp-stream-set-non-blocking!", args(Any, rest = Any), returns = Void)]
+pub fn tcp_stream_set_non_blocking(
+    value: &SteelVal,
+    rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    let on = non_blocking_flag("tcp-stream-set-non-blocking!", rest)?;
+    TcpStream::as_ref(value)?.set_nonblocking(on)?;
     Ok(SteelVal::Void)
 }
 
@@ -281,6 +331,49 @@ fn read_timeout(ms: &SteelVal) -> Result<Option<Duration>> {
     }
 }
 
+/// Writes the bytes of `buf` from `start` up to `end` to a tcp stream, as
+/// many as it takes in one go, and returns how many that was. On a
+/// non-blocking stream with no room for any, it returns a would-block object
+/// instead of waiting. Unlike writing to a port, nothing is held back: what
+/// was not taken is still to be written.
+///
+/// (tcp-write-some stream buf [start end]) -> (or/c int? would-block-object?)
+///
+/// * stream : tcp-stream?
+/// * buf : bytes?
+/// * start : int? = 0
+/// * end : int? = (bytes-length buf)
+///
+/// # Examples
+///
+/// ```scheme
+/// (define stream (tcp-connect "127.0.0.1:8080"))
+/// (tcp-stream-set-non-blocking! stream)
+/// (tcp-write-some stream (bytes 1 2 3)) ;; => 3, or a would-block object
+/// ```
+#[function(name = "tcp-write-some", args(Any, ByteVector, rest = Int))]
+pub fn tcp_write_some(
+    stream: &SteelVal,
+    bytes: &SteelByteVector,
+    mut rest: RestArgsIter<'_, isize>,
+) -> Result<SteelVal> {
+    let guard = bytes.vec.read();
+    let (start, end) = byte_range("tcp-write-some", 4, guard.len(), &mut rest)?;
+    if start == end {
+        return Ok(SteelVal::IntV(0));
+    }
+
+    let stream = TcpStream::as_ref(stream)?;
+    loop {
+        match (&*stream).write(&guard[start..end]) {
+            Ok(written) => return Ok(SteelVal::IntV(written as isize)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(would_block()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 pub fn tcp_module() -> BuiltInModule {
     let mut module = BuiltInModule::new("steel/tcp".to_string());
 
@@ -297,7 +390,8 @@ pub fn tcp_module() -> BuiltInModule {
         .register_native_fn_definition(TCP_LISTENER_SET_NON_BLOCKING_DEFINITION)
         .register_native_fn_definition(TCP_STREAM_SET_NON_BLOCKING_DEFINITION)
         .register_native_fn_definition(TCP_ABANDON_PORT_DEFINITION)
-        .register_native_fn_definition(TCP_STREAM_SET_READ_TIMEOUT_DEFINITION);
+        .register_native_fn_definition(TCP_STREAM_SET_READ_TIMEOUT_DEFINITION)
+        .register_native_fn_definition(TCP_WRITE_SOME_DEFINITION);
 
     module
 }

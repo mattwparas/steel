@@ -172,6 +172,10 @@ fn hot_stdlib_code_in_each_engine_uses_its_own_values() {
 
 #[test]
 fn engines_on_another_thread_know_the_prelude_modules() {
+    // Needs a boot image, which `STEEL_BOOT_IMAGE=0` turns off
+    if !crate::config::config().boot_image {
+        return;
+    }
     // The boot image is made on this thread. An engine made from it on another
     // thread gets what compiling the prelude left in the expander's per-thread
     // state, without compiling the prelude there.
@@ -192,4 +196,44 @@ fn engines_on_another_thread_know_the_prelude_modules() {
     })
     .join()
     .unwrap();
+}
+
+// The jit compiles the stdlib and prelude for each engine, from the boot image
+// or not, and leaves the engine macros run in alone
+#[cfg(feature = "jit2")]
+#[test]
+fn engines_compile_the_stdlib_and_kernels_do_not() {
+    if !crate::config::config().jit {
+        return;
+    }
+    let compiled = |value: SteelVal| match value {
+        SteelVal::Closure(closure) => closure.super_instructions().is_some(),
+        _ => false,
+    };
+
+    let mut engine = Engine::new();
+    last(&mut engine, "(map (lambda (x) x) (filter odd? (list 1 2 3)))");
+    last(&mut engine, "(#%jit-drain)");
+    for name in ["filter", "map", "foldl"] {
+        let value = last(&mut engine, name);
+        assert!(compiled(value), "{name} isn't compiled");
+    }
+
+    let compiler = engine.virtual_machine.compiler.read();
+    let kernel = &compiler.kernel.as_ref().unwrap().engine;
+    let names: Vec<_> = kernel
+        .virtual_machine
+        .compiler
+        .read()
+        .symbol_map
+        .values()
+        .iter()
+        .map(|name| name.resolve().to_string())
+        .collect();
+    assert!(names.iter().any(|name| name.ends_with("__filter")));
+    for name in names {
+        if let Ok(value) = kernel.extract_value(&name) {
+            assert!(!compiled(value), "the kernel's {name} is compiled");
+        }
+    }
 }

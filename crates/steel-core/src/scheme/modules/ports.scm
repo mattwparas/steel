@@ -337,13 +337,19 @@
   (input-port-case port (#%waiting-read port #%read-line #%read-line*)))
 
 ;;@doc
-;; Reads a line from an input port, without waiting.
+;; Reads a line from an input port, without waiting. With `max`, a line longer
+;; than `max` bytes, not counting the newline at its end, gives #false and is
+;; left unread.
 ;;
-;; (read-line* [port]) -> (or string? would-block-object?)
+;; (read-line* [port] [max]) -> (or string? eof-object? would-block-object? #false)
 ;;
 ;; * port : input-port? = (current-input-port)
+;; * max : (and/c int? (>=/c 0))
 (define read-line*
-  (input-port-case port (#%read-line* port)))
+  (case-lambda
+    [() (read-line* (current-input-port))]
+    [(port) (#%refilling port #%read-line*)]
+    [(port max) (#%refilling port (lambda (port) (#%read-line-limited* port max)))]))
 
 ;;@doc
 ;; Reads a single byte from an input port.

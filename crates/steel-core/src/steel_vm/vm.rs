@@ -1398,8 +1398,11 @@ impl SteelThread {
                 self.pending_roots.set_len(outer + held.len());
             }
 
+            // Release is enough: a thread that sees the context reads what
+            // this one wrote before it. The ordering that matters is on the
+            // way out, see `leave_safepoint`.
             let ptr = self as _;
-            self.synchronizer.ctx.store(ptr, AtomicOrdering::SeqCst);
+            self.synchronizer.ctx.store(ptr, AtomicOrdering::Release);
         }
 
         let res = finish(self);
@@ -1421,8 +1424,11 @@ impl SteelThread {
             && self.synchronizer.has_other_threads();
 
         if publish {
+            // Release is enough: a thread that sees the context reads what
+            // this one wrote before it. The ordering that matters is on the
+            // way out, see `leave_safepoint`.
             let ptr = self as _;
-            self.synchronizer.ctx.store(ptr, AtomicOrdering::SeqCst);
+            self.synchronizer.ctx.store(ptr, AtomicOrdering::Release);
         }
 
         let res = finish(self);
@@ -1443,8 +1449,11 @@ impl SteelThread {
             && self.synchronizer.has_other_threads();
 
         if publish {
+            // Release is enough: a thread that sees the context reads what
+            // this one wrote before it. The ordering that matters is on the
+            // way out, see `leave_safepoint`.
             let ptr = self as _;
-            self.synchronizer.ctx.store(ptr, AtomicOrdering::SeqCst);
+            self.synchronizer.ctx.store(ptr, AtomicOrdering::Release);
         }
 
         let res = finish(self);
@@ -1940,11 +1949,25 @@ pub enum ContinuationMark {
 
 impl ContinuationMark {
     pub fn close(&mut self, ctx: &VmCore<'_>) {
+        if let ContinuationMark::Open(_) = self {
+            self.close_with(ctx.new_closed_continuation_from_state());
+        }
+    }
+
+    /// `close` for a caller about to throw away the vm's frames and stack,
+    /// which moves them in instead of copying them.
+    fn close_taking(&mut self, ctx: &mut VmCore<'_>) {
+        if let ContinuationMark::Open(_) = self {
+            self.close_with(ctx.take_closed_continuation_from_state());
+        }
+    }
+
+    // Closes an open continuation with `continuation`, the vm's state where it
+    // was captured.
+    fn close_with(&mut self, mut continuation: ClosedContinuation) {
         match self {
             ContinuationMark::Closed(_) => {}
             ContinuationMark::Open(open) => {
-                let mut continuation = ctx.new_closed_continuation_from_state();
-
                 // continuation.stack.truncate(open.stack_frame_offset);
                 continuation.stack.truncate(open.sp);
                 continuation.stack.append(&mut open.current_stack_values);
@@ -2368,6 +2391,9 @@ pub struct VmCore<'a> {
     // that set up the frame of a compiled function instead of returning a
     // value: that function's entry, for the caller to tail call into.
     pub(crate) tail_target: usize,
+    // Where jitted code puts aside values it swaps out of shared cells. See
+    // `RecentDeferred`.
+    pub(crate) recent_deferred: *mut crate::values::closed::RecentDeferred,
 }
 
 impl<'a> VmCore<'a> {
@@ -2402,6 +2428,7 @@ impl<'a> VmCore<'a> {
             is_native: false,
             result: None,
             tail_target: 0,
+            recent_deferred: crate::values::closed::recent_deferred(),
         }
     }
 
@@ -2430,6 +2457,7 @@ impl<'a> VmCore<'a> {
             is_native: false,
             result: None,
             tail_target: 0,
+            recent_deferred: crate::values::closed::recent_deferred(),
         })
     }
 
@@ -2690,20 +2718,20 @@ impl<'a> VmCore<'a> {
         }
     }
 
-    // Grab the continuation - but this continuation can only be played once.
-    // The way this should probably be implemented is by checking that the continuation
-    // is open; In this scheme, it doesn't appear that we'll be able to continue computation
-    // correctly after this is created. We should leave it open - and then when closing the
-    // continuation, move the values in, rather than immediately closing it. This _might_ be
-    // how the existing call/cc implementation works already, which would be nice. However -
-    // when _replaying_ the continuation, we should also assume that it can only be replayed
-    // once to avoid copying the whole thing.
-    pub fn new_oneshot_continuation_from_state(&mut self) -> ClosedContinuation {
+    /// `new_closed_continuation_from_state`, taking the stack and frames out of
+    /// the vm instead of copying them, for a caller that is about to replace them.
+    fn take_closed_continuation_from_state(&mut self) -> ClosedContinuation {
+        let current_frame = self
+            .thread
+            .stack_frames
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.thread.current_frame.clone());
         ClosedContinuation {
             stack: core::mem::take(&mut self.thread.stack),
             instructions: self.instructions.clone(),
             root: self.thread.current_frame.function.clone(),
-            current_frame: self.thread.current_frame.clone(),
+            current_frame,
             stack_frames: core::mem::take(&mut self.thread.stack_frames),
             ip: self.ip,
             sp: self.sp,
@@ -2794,7 +2822,19 @@ impl<'a> VmCore<'a> {
 
                     self.instructions = frame.instructions.clone();
 
-                    self.close_continuation_marks(&frame);
+                    // The frames and stack go once the loop is done. When no
+                    // frame below has a continuation to close, nothing else
+                    // needs them, so this one takes them instead of copying.
+                    let last_to_close = !self.thread.stack_frames.iter().any(|below| {
+                        Continuation::mark_of(below).is_some_and(|mark| {
+                            !marks_still_open.contains(&(StandardShared::as_ptr(&mark) as usize))
+                        })
+                    });
+                    if last_to_close {
+                        cont_mark.write().close_taking(self);
+                    } else {
+                        self.close_continuation_marks(&frame);
+                    }
                     continue;
                 }
             }
@@ -6505,6 +6545,17 @@ pub fn call_with_exception_handler(
     }
 
     None
+}
+
+/// Identifies the run of the VM this call is in. A run starts again each time
+/// native code calls back into Steel, so two calls that see the same value
+/// have no native code between them. A continuation captured in a run can
+/// only be resumed while that run is still going.
+///
+/// (#%native-entry) -> int?
+#[steel_derive::context(name = "#%native-entry", arity = Exact(0))]
+pub fn native_entry(ctx: &mut VmCore, _args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    Some(Ok(SteelVal::IntV(ctx.thread.current_entry() as isize)))
 }
 
 #[steel_derive::context(name = "call/cc", arity = Exact(1), args(Procedure))]

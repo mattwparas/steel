@@ -920,6 +920,8 @@ impl Engine {
         #[cfg(feature = "profiling")]
         let mut total_time = crate::time::Instant::now();
         let mut vm = Self::builtins_only(sandbox);
+        // Macros run in this engine's copies, and the jit leaves them alone
+        vm.virtual_machine.compiler.write().jit = false;
 
         // Engines start from here and run the programs below again (`BootImage`)
         let builtins = vm.deep_clone();
@@ -1919,7 +1921,7 @@ impl Engine {
             Self::prepare_cached_pass_image(sandbox, kernel_sandbox);
             Self::from_boot_image(&image)
         } else {
-            Self::booting(sandbox, kernel_sandbox).0
+            Self::booting(sandbox, kernel_sandbox, true).0
         };
 
         #[cfg(feature = "profiling")]
@@ -1929,12 +1931,25 @@ impl Engine {
     }
 
     // An engine that compiles and runs the prelude itself, the program that is,
-    // and untouched copies of the functions its compile put in the constant map
+    // and untouched copies of the functions its compile put in the constant map.
+    // With `own_stdlib` it runs the kernel image's programs again instead of
+    // sharing that image's functions, which the jit leaves alone, so they're
+    // compiled for this engine.
     fn booting(
         sandbox: bool,
         kernel_sandbox: bool,
+        own_stdlib: bool,
     ) -> (Self, Executable, Vec<(usize, Gc<ByteCodeLambda>)>) {
         let mut engine = fresh_kernel_image(sandbox);
+        if own_stdlib {
+            let record = engine.boot.clone().expect("a kernel image keeps what it ran to boot");
+            let mut own = record.builtins.deep_clone();
+            let compiler = engine.virtual_machine.compiler.read().clone();
+            Self::replay_programs(&mut own, compiler, &record.closures, &record.programs);
+            own.boot = Some(record);
+            engine = own;
+        }
+        engine.virtual_machine.compiler.write().jit = true;
         engine.virtual_machine.compiler.write().kernel = Some(Kernel::with_sandbox(kernel_sandbox));
 
         let mut closures = Vec::new();
@@ -2066,7 +2081,7 @@ impl Engine {
 
         let foreign_before = ThreadExpanderState::foreign_expansions();
         let (booted, prelude, prelude_closures) =
-            crate::parser::kernel::recording_kernels(|| Self::booting(sandbox, kernel_sandbox));
+            crate::parser::kernel::recording_kernels(|| Self::booting(sandbox, kernel_sandbox, false));
         let kernel_steps = booted
             .virtual_machine
             .compiler
@@ -2235,12 +2250,7 @@ impl Engine {
         let mut engine = image.builtins.deep_clone();
 
         let mut compiler = image.booted.virtual_machine.compiler.read().clone();
-        compiler.builtin_modules = engine.modules.clone();
-        // Installed once the programs have run. Without a kernel the jit leaves
-        // functions alone, as it does while a kernel image boots: the compiler
-        // already counts the globals of every program as closed, which lets the jit
-        // bake in their values, and a slot a later program defines doesn't hold it
-        // yet. Functions are compiled when they're called after.
+        // Installed once the programs have run
         let kernel = match &image.delta {
             Some(delta) => {
                 let mut copy = compiler;
@@ -2252,39 +2262,10 @@ impl Engine {
             }
             None => compiler.kernel.take().map(|kernel| kernel.deep_clone()),
         };
-        compiler.constant_map = compiler.constant_map.deep_clone();
-        // Functions in the constant map are objects the jit compiles against one
-        // engine's globals, so each engine gets its own
-        for (index, closure) in &image.closures {
-            compiler
-                .constant_map
-                .replace(*index, SteelVal::Closure(Gc::new(closure.fresh_copy())));
-        }
-        let constants = compiler.constant_map.clone();
-        engine.virtual_machine.compiler = Arc::new(RwLock::new(compiler));
-
-        #[cfg(feature = "biased")]
-        QueueHandle::register_thread();
-
-        let mut results = Vec::new();
-        let mut run = |engine: &mut Engine, program: &Executable| {
-            // Constants the programs refer to are in the engine's copy of the map
-            let mut program = program.clone();
-            program.constant_map = constants.clone();
-
-            match engine.virtual_machine.run_executable(&program) {
-                Ok(values) => results = values,
-                Err(e) => {
-                    raise_error(&engine.virtual_machine.compiler.read().sources, e);
-                    panic!("Running the prelude again failed");
-                }
-            }
-        };
-        for program in &image.programs {
-            run(&mut engine, program);
-        }
-        drop(run);
+        let mut results =
+            Self::replay_programs(&mut engine, compiler, &image.closures, &image.programs);
         if !image.steps.is_empty() {
+            let constants = engine.virtual_machine.compiler.read().constant_map.clone();
             let steps: Vec<BootStep> = image
                 .steps
                 .iter()
@@ -2318,6 +2299,58 @@ impl Engine {
         (engine, results)
     }
 
+    // Runs `programs` again in `engine`, a copy of the builtins they were compiled
+    // over, with a copy of `compiler`, which compiled them, and fresh copies of
+    // the functions they put in the constant map. Returns what the last returned.
+    fn replay_programs(
+        engine: &mut Engine,
+        mut compiler: Compiler,
+        closures: &[(usize, Gc<ByteCodeLambda>)],
+        programs: &[Executable],
+    ) -> Vec<SteelVal> {
+        compiler.builtin_modules = engine.modules.clone();
+        compiler.constant_map = compiler.constant_map.deep_clone();
+        // Functions in the constant map are objects the jit compiles against one
+        // engine's globals, so each engine gets its own
+        for (index, closure) in closures {
+            compiler
+                .constant_map
+                .replace(*index, SteelVal::Closure(Gc::new(closure.fresh_copy())));
+        }
+        compiler.jit = true;
+        let constants = compiler.constant_map.clone();
+        // The compiler counts the globals of every program as closed, and the jit
+        // bakes in the values of closed globals. While a program runs, a slot a
+        // later one takes over still holds what it held before, so each program
+        // runs with the globals closed when it was compiled.
+        let closed = compiler.symbol_map.closed_globals.clone();
+        engine.virtual_machine.compiler = Arc::new(RwLock::new(compiler));
+
+        #[cfg(feature = "biased")]
+        QueueHandle::register_thread();
+
+        let mut results = Vec::new();
+        for program in programs {
+            if let Some(closed) = &program.closed_globals {
+                engine.virtual_machine.compiler.write().symbol_map.closed_globals =
+                    (**closed).clone();
+            }
+            // Constants the programs refer to are in the engine's copy of the map
+            let mut program = program.clone();
+            program.constant_map = constants.clone();
+
+            match engine.virtual_machine.run_executable(&program) {
+                Ok(values) => results = values,
+                Err(e) => {
+                    raise_error(&engine.virtual_machine.compiler.read().sources, e);
+                    panic!("Running the prelude again failed");
+                }
+            }
+        }
+        engine.virtual_machine.compiler.write().symbol_map.closed_globals = closed;
+        results
+    }
+
     // Compiles and runs a program like `compile_and_run_raw_program`, keeping it,
     // and adds to `closures` copies of the functions the compile put in the
     // constant map, taken before running the program can touch them
@@ -2344,8 +2377,16 @@ impl Engine {
             }
         }
 
-        let executable = self.raw_program_to_executable(program)?;
+        let mut executable = self.raw_program_to_executable(program)?;
         self.gc_shadowed_roots();
+        executable.closed_globals = Some(Arc::new(
+            self.virtual_machine
+                .compiler
+                .read()
+                .symbol_map
+                .closed_globals
+                .clone(),
+        ));
         self.virtual_machine.run_executable(&executable)?;
 
         Ok(executable)

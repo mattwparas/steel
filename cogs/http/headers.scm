@@ -6,6 +6,7 @@
          header-ref
          header-ref*
          header-tokens
+         header-parts
          header-contains?
          header-set
          header-add
@@ -77,23 +78,57 @@
 ;;@doc
 ;; Every value held under `name`
 (define (header-ref* headers name)
-  (map cdr (filter (lambda (entry) (header-name=? (car entry) name)) headers)))
+  (let loop ([rest headers]
+             [found '()])
+    (cond
+      [(empty? rest) (reverse found)]
+      [(header-name=? (car (car rest)) name) (loop (cdr rest) (cons (cdr (car rest)) found))]
+      [else (loop (cdr rest) found)])))
 
+;; The trimmed comma separated parts of `value` consed onto `parts`, last first
+(define (value-parts value parts)
+  (if (string-contains? value ",")
+      (foldl (lambda (part parts) (cons (trim part) parts)) parts (split-many value ","))
+      (cons (trim value) parts)))
+
+;; `header-parts`, last first
+(define (header-parts-reversed headers name)
+  (let loop ([rest headers]
+             [parts '()])
+    (cond
+      [(empty? rest) parts]
+      [(header-name=? (car (car rest)) name) (loop (cdr rest) (value-parts (cdr (car rest)) parts))]
+      [else (loop (cdr rest) parts)])))
+
+;;@doc
+;; The comma separated parts of every value held under `name`, trimmed
+(define (header-parts headers name)
+  (reverse (header-parts-reversed headers name)))
+
+;; Folding the reversed parts puts the tokens back in order
 (define (header-tokens headers name)
-  (filter (lambda (token) (not (equal? token "")))
-          (map (lambda (part) (string-downcase (trim part)))
-               (apply append
-                      (map (lambda (value) (split-many value ",")) (header-ref* headers name))))))
+  (foldl (lambda (part tokens)
+           (if (equal? part "")
+               tokens
+               (cons (string-downcase part) tokens)))
+         '()
+         (header-parts-reversed headers name)))
 
 ;;@doc
 ;; Whether `name` is present
 (define (header-contains? headers name)
-  (not (empty? (header-ref* headers name))))
+  (let loop ([rest headers])
+    (cond
+      [(empty? rest) #f]
+      [(header-name=? (car (car rest)) name) #t]
+      [else (loop (cdr rest))])))
 
 ;;@doc
 ;; Removes every value held under `name`.
 (define (header-remove headers name)
-  (filter (lambda (entry) (not (header-name=? (car entry) name))) headers))
+  (if (header-contains? headers name)
+      (filter (lambda (entry) (not (header-name=? (car entry) name))) headers)
+      headers))
 
 ;;@doc
 ;; Adds `name` at the end, keeping any value already there.
@@ -118,8 +153,7 @@
   (map car headers))
 
 (define (headers->string headers)
-  (apply string-append
-         (map (lambda (entry) (string-append (car entry) ": " (cdr entry) "\r\n")) headers)))
+  (string-join (map (lambda (entry) (string-append (car entry) ": " (cdr entry) "\r\n")) headers)))
 
 ;;@doc
 ;; Parses one header line into a trimmed `(name . value)` pair, or `#false`.

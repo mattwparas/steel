@@ -99,8 +99,8 @@ fn jit_compile_lambda_impl(
     maybe_index: Option<usize>,
     defer: bool,
 ) -> (ByteCodeLambda, Option<BackgroundJob>) {
-    // A function that builds a lambda with no captures stays interpreted
-    // unless `STEEL_JIT_PUREFUNC` is on.
+    // With `STEEL_JIT_PUREFUNC=0`, a function that builds a lambda with no
+    // captures stays interpreted.
     if !crate::config::config().jit_purefunc
         && func
             .body_exp
@@ -132,7 +132,7 @@ fn jit_compile_lambda_impl(
         );
     }
 
-    if ctx.thread.compiler.read().kernel.is_none() {
+    if !ctx.thread.compiler.read().jit {
         return (func, None);
     }
 
@@ -615,7 +615,7 @@ pub(crate) fn jit_compile_received(
     if !crate::config::config().jit
         || cfg!(all(target_os = "windows", target_arch = "aarch64"))
         || !jit_should_compile(lambda.id)
-        || ctx.thread.compiler.read().kernel.is_none()
+        || !ctx.thread.compiler.read().jit
     {
         return;
     }
@@ -821,6 +821,40 @@ pub(crate) fn jit_compile(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
     }
 }
 
+/// A copy of the value at `value`, read as its tag byte and its payload word.
+/// The jit and every returned `Result` write a value's tag and payload with
+/// separate stores, and a 16-byte load of the pair can't be forwarded from
+/// them, so a plain copy stalls until the stores reach the cache.
+///
+/// # Safety
+/// `value` points to a value the caller owns; the copy takes that ownership.
+#[inline(always)]
+pub(crate) unsafe fn copy_by_halves(value: *const SteelVal) -> SteelVal {
+    unsafe { core::mem::transmute::<[u64; 2], SteelVal>(value_halves(value)) }
+}
+
+/// The tag and payload words of the value at `value`, read as `copy_by_halves`
+/// reads them. A bool, char or ratio was written with narrower stores, so its
+/// payload is read at the width it was written and zero-extended.
+#[inline(always)]
+pub(crate) unsafe fn value_halves(value: *const SteelVal) -> [u64; 2] {
+    let tag = unsafe { (value as *const u8).read() };
+    let payload = unsafe { (value as *const u8).add(8) };
+    // Volatile, or the compiler hoists the full-width load above the match
+    let payload = unsafe {
+        match tag {
+            SteelVal::BOOL_TAG => payload.read_volatile() as u64,
+            SteelVal::CHAR_TAG => (payload as *const u32).read_volatile() as u64,
+            SteelVal::RATIO_TAG => {
+                let halves = payload as *const u32;
+                halves.read_volatile() as u64 | (halves.add(1).read_volatile() as u64) << 32
+            }
+            _ => (payload as *const u64).read_volatile(),
+        }
+    };
+    [tag as u64, payload]
+}
+
 /// A family of jit helpers that differ only in how many trailing `SteelVal`
 /// arguments they take. Generates `$defs`, whose `register` adds one function
 /// per arity to the jit's symbol map and whose `arity_to_name` finds it, and in
@@ -905,7 +939,10 @@ macro_rules! helper_family {
         #[steel_derive::cross_platform_fn]
         fn $f($($pre: $pre_ty,)* $($arg: SteelVal),*) -> $ret {
             #[allow(unused_mut)]
-            let mut $args: [SteelVal; $n] = [$($arg),*];
+            let mut $args: [SteelVal; $n] = [$({
+                let $arg = core::mem::ManuallyDrop::new($arg);
+                unsafe { $crate::steel_vm::vm::jit::copy_by_halves(&*$arg) }
+            }),*];
             $body
         }
     };

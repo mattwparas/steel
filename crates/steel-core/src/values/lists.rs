@@ -117,6 +117,55 @@ impl PointerFamily for GcPointerType {
     unsafe fn from_raw<T: 'static>(this: *const T) -> Self::Pointer<T> {
         Gc::from_raw(this)
     }
+
+    // Steel's lists are the cell type asked for first, so their empty cell is
+    // found without im-lists' lookup by type
+    fn empty_cell<C: 'static>(make: fn() -> Gc<C>) -> Gc<C> {
+        let first = EMPTY_CELL.try_with(|slot| {
+            let slot = slot.get_or_init(|| EmptyCell::new(make()));
+            (slot.ty == core::any::TypeId::of::<C>()).then(|| {
+                let cell = core::mem::ManuallyDrop::new(unsafe { Gc::from_raw(slot.cell as *const C) });
+                Gc::clone(&cell)
+            })
+        });
+        match first {
+            Ok(Some(cell)) => cell,
+            _ => im_lists::shared::default_empty_cell::<Self, C>(make),
+        }
+    }
+}
+
+/// The empty cell of the first cell type a thread asks for, with one count held.
+struct EmptyCell {
+    ty: core::any::TypeId,
+    cell: *const (),
+    release: unsafe fn(*const ()),
+}
+
+impl EmptyCell {
+    fn new<C: 'static>(cell: Gc<C>) -> Self {
+        unsafe fn release<C: 'static>(cell: *const ()) {
+            drop(unsafe { Gc::from_raw(cell as *const C) })
+        }
+        EmptyCell {
+            ty: core::any::TypeId::of::<C>(),
+            cell: Gc::into_raw(cell) as *const (),
+            release: release::<C>,
+        }
+    }
+}
+
+impl Drop for EmptyCell {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.cell) }
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static EMPTY_CELL: std::cell::OnceCell<EmptyCell> = const { std::cell::OnceCell::new() };
+    }
 }
 
 #[cfg(not(feature = "without-drop-protection"))]

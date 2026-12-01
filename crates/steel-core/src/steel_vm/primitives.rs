@@ -8,7 +8,7 @@ use super::{
         EVAL_DEFINITION, EVAL_FILE_DEFINITION, EVAL_STRING_DEFINITION,
         EXPAND_SYNTAX_CASE_DEFINITION, EXPAND_SYNTAX_OBJECTS_DEFINITION, INSPECT_DEFINITION,
         MACRO_CASE_BINDINGS_DEFINITION, MAKE_CALLSTACK_PROFILER_DEFINITION,
-        MATCH_SYNTAX_CASE_DEFINITION, SAMPLE_STACKS_DEFINITION,
+        MATCH_SYNTAX_CASE_DEFINITION, NATIVE_ENTRY_DEFINITION, SAMPLE_STACKS_DEFINITION,
     },
 };
 use crate::{
@@ -3502,6 +3502,7 @@ fn meta_module() -> BuiltInModule {
         .register_value("raise-error-with-span", error_from_error_with_span())
         .register_value("raise-error", raise_error_from_error())
         .register_native_fn_definition(CALL_CC_DEFINITION)
+        .register_native_fn_definition(NATIVE_ENTRY_DEFINITION)
         .register_native_fn_definition(EVAL_DEFINITION)
         .register_native_fn_definition(EVAL_FILE_DEFINITION)
         .register_native_fn_definition(DEBUG_GLOBALS_DEFINITION)

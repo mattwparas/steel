@@ -79,18 +79,16 @@ pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
 
 /// Runs `callback` on a thread of its own whenever the user presses Ctrl-C
 /// outside raw mode (SIGINT on unix, the console's Ctrl-C event on
-/// Windows). Calling it again replaces the callback. Fails with
-/// `Unsupported` where there are no such events, Hermit included.
+/// Windows). Calling it again replaces the callback. On Hermit nothing
+/// raises it by itself: the program running the REPL calls [`interrupt`].
 pub fn install_interrupt_handler(callback: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
     sys::install_interrupt_handler(Box::new(callback))
 }
 
 type Callback = Box<dyn Fn() + Send + Sync>;
 
-#[cfg(any(unix, windows))]
 static INTERRUPT_CALLBACK: std::sync::Mutex<Option<Callback>> = std::sync::Mutex::new(None);
 
-#[cfg(any(unix, windows))]
 fn run_interrupt_callback() {
     if let Some(callback) = INTERRUPT_CALLBACK.lock().unwrap().as_ref() {
         callback();
@@ -399,6 +397,23 @@ mod sys {
     }
 }
 
+/// Where the OS has no interrupt events of its own (Hermit), the program
+/// running the REPL connects Ctrl-C itself. `hook` is called when raw mode
+/// turns on (`true`) or off (`false`): Ctrl-C has to be an ordinary key while
+/// the line editor reads, and an interrupt while code runs.
+#[cfg(not(any(unix, windows)))]
+pub fn set_raw_mode_hook(hook: fn(bool)) {
+    sys::set_raw_mode_hook(hook)
+}
+
+/// Runs the callback given to [`install_interrupt_handler`], as Ctrl-C would
+/// on unix. For programs that deliver Ctrl-C themselves (see
+/// [`set_raw_mode_hook`]).
+#[cfg(not(any(unix, windows)))]
+pub fn interrupt() {
+    run_interrupt_callback()
+}
+
 #[cfg(not(any(unix, windows)))]
 mod sys {
     use super::Byte;
@@ -410,13 +425,28 @@ mod sys {
     // A serial console has no modes to switch, it's already raw
     static RAW: AtomicBool = AtomicBool::new(false);
 
+    /// Told when raw mode changes, see `super::set_raw_mode_hook`
+    static RAW_MODE_HOOK: std::sync::Mutex<Option<fn(bool)>> = std::sync::Mutex::new(None);
+
+    pub fn set_raw_mode_hook(hook: fn(bool)) {
+        *RAW_MODE_HOOK.lock().unwrap() = Some(hook);
+        hook(RAW.load(Ordering::Relaxed));
+    }
+
+    fn set_raw(raw: bool) {
+        RAW.store(raw, Ordering::Relaxed);
+        if let Some(hook) = *RAW_MODE_HOOK.lock().unwrap() {
+            hook(raw);
+        }
+    }
+
     pub fn enable_raw_mode() -> io::Result<()> {
-        RAW.store(true, Ordering::Relaxed);
+        set_raw(true);
         Ok(())
     }
 
     pub fn disable_raw_mode() -> io::Result<()> {
-        RAW.store(false, Ordering::Relaxed);
+        set_raw(false);
         Ok(())
     }
 
@@ -432,11 +462,11 @@ mod sys {
         None
     }
 
-    pub fn install_interrupt_handler(_callback: super::Callback) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no interrupt events on this platform",
-        ))
+    /// Nothing here raises interrupts by itself: the program running the
+    /// REPL calls `super::interrupt` (see `super::set_raw_mode_hook`)
+    pub fn install_interrupt_handler(callback: super::Callback) -> io::Result<()> {
+        *super::INTERRUPT_CALLBACK.lock().unwrap() = Some(callback);
+        Ok(())
     }
 }
 
