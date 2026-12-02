@@ -12,6 +12,9 @@ mod core_form_bindings;
 mod counted_loops;
 mod cross_module_macros;
 mod engine_isolation;
+mod global_slot_recycler;
+mod interned_functions;
+mod memory_census;
 #[cfg(feature = "sync")]
 mod engines_side_by_side;
 #[cfg(feature = "sync")]

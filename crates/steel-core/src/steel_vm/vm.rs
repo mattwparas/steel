@@ -539,6 +539,138 @@ pub struct FunctionInterner {
 
     #[cfg(feature = "jit2")]
     jit_funcs: rustc_hash::FxHashMap<u32, Gc<ByteCodeLambda>>,
+
+    // The bodies each interned function was made from. It is made again only
+    // by running one of them, so once they are all dead it can go.
+    parents: rustc_hash::FxHashMap<u32, Vec<usize>>,
+    // Interned functions there can be before the next prune
+    prune_at: usize,
+}
+
+impl FunctionInterner {
+    /// The first instance made of each closure, which later ones copy
+    pub(crate) fn closure_prototypes(&self) -> impl Iterator<Item = &ByteCodeLambda> {
+        self.closure_interner.values()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn census(&self) -> (usize, usize, usize) {
+        (
+            self.closure_interner.len(),
+            self.pure_function_interner.len(),
+            self.spans.len(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interned_count(&self) -> usize {
+        self.closure_interner.len() + self.pure_function_interner.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_interned(&self, closure_id: u32) -> bool {
+        self.closure_interner.contains_key(&closure_id)
+            || self.pure_function_interner.contains_key(&closure_id)
+    }
+
+    fn note_parent(&mut self, closure_id: u32, parent: &[DenseInstruction]) {
+        let parent = crate::values::functions::body_key(parent);
+        let parents = self.parents.entry(closure_id).or_default();
+        if !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
+
+    fn prune_if_due(&mut self) {
+        if self.closure_interner.len() + self.pure_function_interner.len() >= self.prune_at.max(256)
+        {
+            self.prune();
+        }
+    }
+
+    pub(crate) fn intern_closure(
+        &mut self,
+        closure_id: u32,
+        prototype: ByteCodeLambda,
+        parent: &[DenseInstruction],
+    ) {
+        self.closure_interner.insert(closure_id, prototype);
+        self.note_parent(closure_id, parent);
+        self.prune_if_due();
+    }
+
+    pub(crate) fn intern_pure_function(
+        &mut self,
+        closure_id: u32,
+        function: Gc<ByteCodeLambda>,
+        parent: &[DenseInstruction],
+    ) {
+        self.pure_function_interner.insert(closure_id, function);
+        self.note_parent(closure_id, parent);
+        self.prune_if_due();
+    }
+
+    /// Drops the interned functions that nothing uses and that can't be made
+    /// again, since every body they were made from is dead
+    pub(crate) fn prune(&mut self) {
+        use crate::values::functions::{body_holders, body_key};
+
+        let FunctionInterner {
+            closure_interner,
+            pure_function_interner,
+            spans,
+            parents,
+            ..
+        } = self;
+
+        // Dropping one can kill the body of a function made inside it
+        loop {
+            let holders = body_holders();
+            let can_be_made = |id: &u32| {
+                parents.get(id).is_some_and(|bodies| {
+                    bodies
+                        .iter()
+                        .any(|body| holders.get(body).is_some_and(|count| *count > 0))
+                })
+            };
+
+            let mut dropped = Vec::new();
+            closure_interner.retain(|id, prototype| {
+                // The prototype is one of the body's holders
+                let others = match holders.get(&body_key(&prototype.body_exp)) {
+                    Some(count) => count.saturating_sub(1),
+                    None => InstructionPointer::strong_count(&prototype.body_exp).saturating_sub(1),
+                };
+                let keep = others > 0 || can_be_made(id);
+                if !keep {
+                    dropped.push(*id);
+                }
+                keep
+            });
+            pure_function_interner.retain(|id, function| {
+                let keep = Gc::strong_count(function) > 1 || can_be_made(id);
+                if !keep {
+                    dropped.push(*id);
+                }
+                keep
+            });
+
+            if dropped.is_empty() {
+                break;
+            }
+
+            for id in dropped {
+                spans.remove(&id);
+                parents.remove(&id);
+            }
+        }
+
+        #[cfg(feature = "jit2")]
+        self.jit_funcs
+            .retain(|_, function| Gc::strong_count(function) > 1);
+
+        self.prune_at = (self.closure_interner.len() + self.pure_function_interner.len()) * 2;
+    }
 }
 
 // What a thread has been asked to do, as bits, since more than one can be
@@ -1592,6 +1724,8 @@ impl SteelThread {
                     .collect::<Vec<_>>();
 
                 let this_thread = self as *mut SteelThread;
+                let _environment =
+                    crate::values::functions::EnvironmentScope::enter(self.global_env.id);
                 let _running =
                     crate::values::closed::enter_mutator(&self.synchronizer.ctx, this_thread);
                 self.synchronizer.state.entered(&_running, this_thread);
@@ -1653,6 +1787,8 @@ impl SteelThread {
             }
             SteelVal::ContinuationFunction(c) => {
                 let this_thread = self as *mut SteelThread;
+                let _environment =
+                    crate::values::functions::EnvironmentScope::enter(self.global_env.id);
                 let _running =
                     crate::values::closed::enter_mutator(&self.synchronizer.ctx, this_thread);
                 self.synchronizer.state.entered(&_running, this_thread);
@@ -1674,6 +1810,8 @@ impl SteelThread {
                     .collect::<Vec<_>>();
 
                 let this_thread = self as *mut SteelThread;
+                let _environment =
+                    crate::values::functions::EnvironmentScope::enter(self.global_env.id);
                 let _running =
                     crate::values::closed::enter_mutator(&self.synchronizer.ctx, this_thread);
                 self.synchronizer.state.entered(&_running, this_thread);
@@ -1706,6 +1844,7 @@ impl SteelThread {
 
         let keep_alive = instructions.clone();
 
+        let _environment = crate::values::functions::EnvironmentScope::enter(self.global_env.id);
         self.current_frame
             .set_function(Gc::new(ByteCodeLambda::rooted(keep_alive.clone())));
 
@@ -5261,10 +5400,11 @@ impl<'a> VmCore<'a> {
                 #[cfg(not(feature = "jit2"))]
                 let constructed_lambda = Gc::new(constructed_lambda);
 
-                self.thread
-                    .function_interner
-                    .pure_function_interner
-                    .insert(closure_id, Gc::clone(&constructed_lambda));
+                self.thread.function_interner.intern_pure_function(
+                    closure_id,
+                    Gc::clone(&constructed_lambda),
+                    &self.instructions,
+                );
 
                 constructed_lambda
             }
@@ -5492,10 +5632,11 @@ impl<'a> VmCore<'a> {
                     constructed_lambda
                 };
 
-                self.thread
-                    .function_interner
-                    .closure_interner
-                    .insert(closure_id, constructed_lambda.clone());
+                self.thread.function_interner.intern_closure(
+                    closure_id,
+                    constructed_lambda.clone(),
+                    &self.instructions,
+                );
 
                 // Put the spans into the interner
                 self.thread

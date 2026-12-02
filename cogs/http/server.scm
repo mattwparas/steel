@@ -4,6 +4,7 @@
 (require "url.scm")
 (require "headers.scm")
 (require "message.scm")
+(require "dates.scm")
 
 (provide *server-name*
          *max-body-bytes*
@@ -25,18 +26,33 @@
 ;; The largest request body this server reads
 (define *max-body-bytes* 8388608)
 
-(struct server (listener address read-timeout) #:transparent)
+(struct server (listener address read-timeout write-timeout) #:transparent)
 
 ;; TODO: hacking around a bug where re-raising inside handler panics
 (struct problem-report (status text) #:transparent)
 
 ;;@doc
 ;; Binds a listener. A port of `0` takes a free port from the os.
-(define (http-listen address #:read-timeout [read-timeout #f])
+;;
+;; A read timeout ends a connection whose client sends nothing for that long,
+;; and a write timeout ends one whose client reads nothing for that long, such
+;; as one that asked for a large file and stopped reading it. A client that is
+;; slow but keeps up is not cut off. Without them, such a client holds its
+;; connection, and with threads its thread, until it goes away.
+;;
+;; (http-listen address [#:read-timeout read-timeout]
+;;              [#:write-timeout write-timeout]) -> server?
+;;
+;; * address : string?
+;; * read-timeout : (or/c int? #f) = #f - milliseconds
+;; * write-timeout : (or/c int? #f) = #f - milliseconds
+(define (http-listen address #:read-timeout [read-timeout #f] #:write-timeout [write-timeout #f])
   (unless (or (not read-timeout) (and (int? read-timeout) (> read-timeout 0)))
     (error "http: a read timeout is a positive number of milliseconds or #false, got:" read-timeout))
+  (unless (or (not write-timeout) (and (int? write-timeout) (> write-timeout 0)))
+    (error "http: a write timeout is a positive number of milliseconds or #false, got:" write-timeout))
   (define listener (tcp-listen address))
-  (server listener (tcp-listener-local-addr listener) read-timeout))
+  (server listener (tcp-listener-local-addr listener) read-timeout write-timeout))
 
 (define (request-line-parts line)
   (define parts (split-many line " "))
@@ -181,10 +197,13 @@
                       (list (cons "Content-Length" (int->string (body-length body)))))]
            [added (if (header-contains? headers "Connection")
                       added
-                      (cons (cons "Connection" (if keep-alive? "keep-alive" "close")) added))])
-      (if (header-contains? headers "Server")
+                      (cons (cons "Connection" (if keep-alive? "keep-alive" "close")) added))]
+           [added (if (header-contains? headers "Server")
+                      added
+                      (cons (cons "Server" *server-name*) added))])
+      (if (header-contains? headers "Date")
           added
-          (cons (cons "Server" *server-name*) added))))
+          (cons (cons "Date" (current-http-date)) added))))
   (define kept
     (if bodyless?
         (header-remove headers "Content-Length")
@@ -327,6 +346,8 @@
 (define (connection-ports server stream)
   (when (server-read-timeout server)
     (tcp-stream-set-read-timeout! stream (server-read-timeout server)))
+  (when (server-write-timeout server)
+    (tcp-stream-set-write-timeout! stream (server-write-timeout server)))
   (cons (tcp-stream-buffered-reader stream) (tcp-stream-writer stream)))
 
 ;; Serves a connection with `ports`, a reader and writer pair, and closes it
@@ -346,7 +367,8 @@
 ;; Serves a connection in a fiber, which waits for the stream instead of
 ;; blocking the thread
 (define (serve-stream-async server stream handler keep-alive limit)
-  (define ports (waiting-stream-ports stream (server-read-timeout server)))
+  (define ports
+    (waiting-stream-ports stream (server-read-timeout server) (server-write-timeout server)))
   ;; Kept on the poller while it's served, so each wait on it only re-arms it
   (watch-source stream)
   (dynamic-wind (lambda () void)

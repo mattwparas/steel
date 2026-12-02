@@ -8,6 +8,7 @@
 (require "message.scm")
 (require "server.scm")
 (require "static.scm")
+(require "dates.scm")
 (require-builtin steel/filesystem)
 (require "steel/result")
 (require "steel/tests/unit-test.scm"
@@ -732,8 +733,18 @@
                            #:limit limit))
   (cons served (get-output-string writer)))
 
+;; The text of a response, without its Date header so it can be compared whole
 (define (answer text handler)
-  (cdr (over-ports text handler)))
+  (without-date (cdr (over-ports text handler))))
+
+(define (without-date text)
+  (let loop ([lines (split-many text "\r\n")]
+             [kept '()])
+    (cond
+      [(null? lines) (string-join (reverse kept) "\r\n")]
+      [(starts-with? (car lines) "Date: ") (string-join (append (reverse kept) (cdr lines)) "\r\n")]
+      [(equal? (car lines) "") (string-join (append (reverse kept) lines) "\r\n")]
+      [else (loop (cdr lines) (cons (car lines) kept))])))
 
 (define (answer-status text handler)
   (car (split-many (answer text handler) "\r\n")))
@@ -865,6 +876,18 @@
                               "\r\n"
                               "hello /a")
                (answer *get* hello))
+ (check-equal? "every response has the current Date"
+               #t
+               (let ([date (response-header (round-trip (make-request "GET" "http://x/a") hello) "Date")])
+                 (<= (abs (- (parse-http-date date) (current-second))) 1)))
+ (check-equal? "a handler's Date is kept"
+               "Sun, 06 Nov 1994 08:49:37 GMT"
+               (response-header (round-trip (make-request "GET" "http://x/a")
+                                            (lambda (sent)
+                                              (make-response 200
+                                                             #:headers (list (cons "Date"
+                                                                                   "Sun, 06 Nov 1994 08:49:37 GMT")))))
+                                "Date"))
  (check-equal? "default reason phrase"
                "HTTP/1.1 404 Not Found"
                (answer-status *get* (lambda (sent) (make-response 404))))
@@ -1544,7 +1567,8 @@
 ;; A directory of files for the static file tests, under a fresh directory
 ;; that also holds a file outside the served root
 (define *static-base*
-  (string-append "/tmp/steel-http-static-"
+  (string-append (with-handler (lambda (err) "/tmp") (env-var "TMPDIR"))
+                 "/steel-http-static-"
                  (int->string (current-milliseconds))
                  "-"
                  (int->string (inexact->exact (floor (* 1000 (current-inexact-milliseconds)))))))
@@ -1570,7 +1594,9 @@
                                (write-string contents port)))))
 
 (define (run-command name args)
-  (~> (command name args) spawn-process unwrap-ok wait))
+  (define status (unwrap-ok (~> (command name args) spawn-process unwrap-ok wait)))
+  (unless (equal? status 0)
+    (error "test fixture:" name args "exited with" status)))
 
 (define (make-static-fixture)
   (create-directory! *static-base*)
@@ -1587,7 +1613,37 @@
   (run-command "ln" (list "-s" "../outside.txt" (string-append *static-root* "/escape.txt")))
   (run-command "ln" (list "-s" "a.txt" (string-append *static-root* "/link.txt")))
   (write-file (string-append *static-root* "/old.txt") "old file")
-  (run-command "touch" (list "-d" "@1000000000" (string-append *static-root* "/old.txt"))))
+  (run-command "touch" (list "-d" "@1000000000" (string-append *static-root* "/old.txt")))
+  ;; larger than the socket buffers between two ends on one machine, so a
+  ;; client that reads none of it holds up the server's writes
+  (run-command "truncate" (list "-s" "64M" (string-append *static-root* "/huge.bin")))
+  (create-directory! (string-append *static-root* "/.git"))
+  (write-file (string-append *static-root* "/.git/config") "secret config")
+  (run-command "ln" (list "-s" ".git" (string-append *static-root* "/gitlink")))
+  (write-file (string-append *static-root* "/future.txt") "from the future")
+  (run-command "touch" (list "-d" "@4102444800" (string-append *static-root* "/future.txt"))))
+
+;; Whether a server with a write timeout lets go of a client that asks for a
+;; huge file and reads none of it, by itself and within a few seconds. The
+;; client is closed after that either way, so a server that misses the
+;; timeout still ends and the test doesn't hang.
+(define (stalled-download-dropped? async)
+  (define server (http-listen "127.0.0.1:0" #:write-timeout 200))
+  (define done (box #f))
+  (define running
+    (serving (lambda ()
+               (http-serve server (static-files *static-root*) #:connections 1 #:async async)
+               (set-box! done #t))))
+  (define connection (send-get server "/huge.bin"))
+  (define started (current-milliseconds))
+  (let wait ()
+    (unless (or (unbox done) (> (- (current-milliseconds) started) 5000))
+      (time/sleep-ms 20)
+      (wait)))
+  (define dropped? (unbox done))
+  (http-close! connection)
+  (thread-join! running)
+  dropped?)
 
 (make-static-fixture)
 
@@ -1694,6 +1750,24 @@
                                         "Cache-Control")
                        (response-header (static-get "/" #:handler by-type) "Cache-Control")
                        (response-header (static-get "/a.txt" #:handler by-type) "Cache-Control"))))
+ (check-equal? "a link to a dotfile is hidden unless dotfiles are asked for"
+               (list 404 "secret config")
+               (list (static-status "/gitlink/config")
+                     (response-text (static-get "/gitlink/config"
+                                                #:handler (static-files *static-root* #:dotfiles #t)))))
+ (check-equal? "a 304 carries the entity tag but not the date"
+               (list #t #f)
+               (let* ([etag (response-header (static-get "/a.txt") "ETag")]
+                      [fresh (static-get "/a.txt" #:headers (list (cons "If-None-Match" etag)))])
+                 (list (equal? (response-header fresh "ETag") etag)
+                       (response-header fresh "Last-Modified"))))
+ (check-equal? "files are sent with nosniff"
+               "nosniff"
+               (response-header (static-get "/a.txt") "X-Content-Type-Options"))
+ (check-equal? "a modification date in the future is sent as now"
+               #t
+               (<= (parse-http-date (response-header (static-get "/future.txt") "Last-Modified"))
+                   (current-second)))
  (check-equal? "a matching entity tag or date is not modified"
                (list 304 304 304 0)
                (let* ([first (static-get "/a.txt")]
@@ -1788,9 +1862,12 @@
                                            #:headers (list (cons "Range" "bytes=65530-131080")))])
                  (list (response-status received)
                        (equal? (response-body received) (big-slice 65530 131081)))))
+ (check-equal? "a client that stops reading is dropped after the write timeout"
+               (list #t #t)
+               (list (stalled-download-dropped? #f) (stalled-download-dropped? #t)))
  (check-equal? "the async server streams large files to several connections"
                (list #t #t #t)
-               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000)]
+               (let* ([server (http-listen "127.0.0.1:0" #:read-timeout 5000 #:write-timeout 2000)]
                       [running (serving (lambda ()
                                           (http-serve server
                                                       (static-files *static-root*)
@@ -1821,10 +1898,26 @@
                           "Thu, 01 Jan 1970 00:00:00 GMT"
                           "Tue, 29 Feb 2000 00:00:00 GMT"
                           "Fri, 31 Dec 2038 23:59:59 GMT")))
- (check-equal? "dates in other forms are not read"
-               (list #f #f #f)
+ (check-equal? "the two older date forms are read"
+               (list 784111777 784111777 784111777)
                (map parse-http-date
-                    (list "Sunday, 06-Nov-94 08:49:37 GMT" "Sun Nov  6 08:49:37 1994" "yesterday")))
+                    (list "Sunday, 06-Nov-94 08:49:37 GMT"
+                          "Sun Nov  6 08:49:37 1994"
+                          "Sun Nov 06 08:49:37 1994")))
+ (check-equal? "dates that don't exist or are malformed are not read"
+               (list #f #f #f #f #f #f #f)
+               (map parse-http-date
+                    (list "Tue, 31 Feb 2025 00:00:00 GMT"
+                          "Thu, 29 Feb 2001 00:00:00 GMT"
+                          "Sun 06 Nov 1994 08:49:37 GMT"
+                          "Sum, 06 Nov 1994 08:49:37 GMT"
+                          "Sun, 06 Nov 1994 24:00:00 GMT"
+                          "Sun, 06 Nov 1994 08:49:37 UTC"
+                          "yesterday")))
+ (check-equal? "a leap day is read" 951782400 (parse-http-date "Tue, 29 Feb 2000 00:00:00 GMT"))
+ (check-equal? "the current date is now"
+               #t
+               (<= (abs (- (parse-http-date (current-http-date)) (current-second))) 1))
  (check-equal? "content types by extension"
                (list "text/html; charset=utf-8"
                      "application/gzip"

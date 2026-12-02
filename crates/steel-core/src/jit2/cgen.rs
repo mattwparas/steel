@@ -605,10 +605,10 @@ impl Default for JIT {
             // address space. `region` commits it all on windows, so stay small there.
             .unwrap_or(if cfg!(windows) { 256 } else { 1024 })
             .min(2047);
-        builder.memory_provider(Box::new(
+        builder.memory_provider(Box::new(super::memory::CountedArena::new(
             ArenaMemoryProvider::new_with_size(arena_mib << 20)
                 .expect("failed to reserve JIT code arena"),
-        ));
+        )));
         // `STEEL_JIT_NAMED_ADDRESSES`: `addr:<hex>` is that address
         builder.symbol_lookup_fn(Box::new(|name| {
             let address = u64::from_str_radix(name.strip_prefix("addr:")?, 16).ok()?;
@@ -2230,6 +2230,8 @@ impl JIT {
         let timing = crate::config::config()
             .jit_log_time
             .then(|| (std::time::Instant::now(), name.clone(), code.len()));
+        #[cfg(test)]
+        let pages_before = super::memory::code_pages();
         let res = unsafe {
             compile_bytecode(
                 self,
@@ -2251,8 +2253,22 @@ impl JIT {
                 res.is_ok()
             );
         }
+        #[cfg(test)]
+        COMPILES.lock().unwrap().push((
+            crate::values::functions::body_key(code),
+            super::memory::code_pages() - pages_before,
+        ));
         res
     }
+}
+
+#[cfg(test)]
+steel_parser::process_state! {
+    #[state(Runtime)]
+    // Each compile's body and the pages it was given, for tests to see what
+    // code is dead
+    pub(crate) static COMPILES: std::sync::Mutex<Vec<(usize, usize)>> =
+        std::sync::Mutex::new(Vec::new());
 }
 
 impl JIT {

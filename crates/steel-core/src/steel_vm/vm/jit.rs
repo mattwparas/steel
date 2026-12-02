@@ -175,6 +175,7 @@ fn jit_compile_lambda_impl(
     // later.
     func.header = Some(instructions[0].op_code);
     func.body_exp = InstructionPointer::from(instructions);
+    crate::values::functions::register_body(&func.body_exp);
 
     if let Some(self_slot) = self_slot.as_mut() {
         unsafe {
@@ -729,6 +730,7 @@ pub(crate) fn jit_compile_two(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Res
                     instructions[0].op_code = OpCode::DynSuperInstruction;
 
                     func.body_exp = InstructionPointer::from(instructions);
+                    crate::values::functions::register_body(&func.body_exp);
 
                     let return_func = Gc::new(func);
                     ctx.thread
@@ -806,6 +808,7 @@ pub(crate) fn jit_compile(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
         instructions[0].op_code = OpCode::DynSuperInstruction;
 
         func.body_exp = InstructionPointer::from(instructions);
+        crate::values::functions::register_body(&func.body_exp);
 
         let return_func = Gc::new(func);
         ctx.thread

@@ -99,10 +99,11 @@ fn handle_pure_function(ctx: *mut VmCore, ip: usize, offset: usize) -> SteelVal 
                 jit::submit_background_job(job, &constructed_lambda);
             }
 
-            ctx.thread
-                .function_interner
-                .pure_function_interner
-                .insert(closure_id, Gc::clone(&constructed_lambda));
+            ctx.thread.function_interner.intern_pure_function(
+                closure_id,
+                Gc::clone(&constructed_lambda),
+                &ctx.instructions,
+            );
 
             constructed_lambda
         }
@@ -148,10 +149,11 @@ fn handle_new_start_closure(ctx: *mut VmCore, ip: usize, offset: usize) -> Steel
                 constructed_lambda
             };
 
-            ctx.thread
-                .function_interner
-                .closure_interner
-                .insert(closure_id, constructed_lambda.clone());
+            ctx.thread.function_interner.intern_closure(
+                closure_id,
+                constructed_lambda.clone(),
+                &ctx.instructions,
+            );
 
             constructed_lambda.set_captures(captures);
 

@@ -532,6 +532,163 @@ impl core::ops::Deref for RootedInstructions {
     }
 }
 
+/// Every body a function has been given, so the global slot recycler can tell
+/// which globals code that can still run refers to. Function instances share
+/// their prototype's body, so this only grows when a body is first made.
+struct BodyRegistry {
+    bodies: HashMap<usize, Registered>,
+    // Each copied environment, with the one it was copied from, whose
+    // functions it then holds
+    parents: HashMap<u64, u64>,
+    // Size at which dead bodies are next dropped, so the registry doesn't keep
+    // them alive when the recycler never runs.
+    prune_at: usize,
+}
+
+struct Registered {
+    body: InstructionPointer<[DenseInstruction]>,
+    // The environments whose globals the body's instructions name, or none
+    // for a body made outside of any, which could be run in each.
+    environments: Option<Vec<u64>>,
+}
+
+impl BodyRegistry {
+    // A body only the registry holds can't run again
+    fn prune(&mut self) {
+        self.bodies
+            .retain(|_, entry| InstructionPointer::strong_count(&entry.body) > 1);
+        self.prune_at = (self.bodies.len() * 2).max(1024);
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static BODIES: std::sync::LazyLock<std::sync::Mutex<BodyRegistry>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Mutex::new(BodyRegistry {
+                bodies: HashMap::new(),
+                parents: HashMap::new(),
+                prune_at: 1024,
+            })
+        });
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // The environment of the code running on this thread
+        static CURRENT_ENVIRONMENT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+}
+
+/// While this is held, bodies made on this thread belong to `environment`
+pub(crate) struct EnvironmentScope(Option<u64>);
+
+impl EnvironmentScope {
+    pub(crate) fn enter(environment: u64) -> Self {
+        Self(CURRENT_ENVIRONMENT.with(|current| current.replace(Some(environment))))
+    }
+}
+
+impl Drop for EnvironmentScope {
+    fn drop(&mut self) {
+        CURRENT_ENVIRONMENT.with(|current| current.set(self.0));
+    }
+}
+
+pub(crate) fn body_key(body: &[DenseInstruction]) -> usize {
+    body.as_ptr() as usize
+}
+
+fn register(body: &InstructionPointer<[DenseInstruction]>, environment: Option<u64>) {
+    if body.is_empty() {
+        return;
+    }
+
+    let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = registry
+        .bodies
+        .entry(body_key(body))
+        .or_insert_with(|| Registered {
+            body: InstructionPointer::clone(body),
+            environments: Some(Vec::new()),
+        });
+
+    match (environment, &mut entry.environments) {
+        (Some(environment), Some(environments)) => {
+            if !environments.contains(&environment) {
+                environments.push(environment);
+            }
+        }
+        (None, environments) => *environments = None,
+        (Some(_), None) => {}
+    }
+
+    if registry.bodies.len() >= registry.prune_at {
+        registry.prune();
+    }
+}
+
+/// Registers a new body, as belonging to the environment of the code running
+pub(crate) fn register_body(body: &InstructionPointer<[DenseInstruction]>) {
+    register(body, CURRENT_ENVIRONMENT.with(|current| current.get()));
+}
+
+/// Registers a body that can be run in any environment
+pub(crate) fn register_body_anywhere(body: &InstructionPointer<[DenseInstruction]>) {
+    register(body, None);
+}
+
+/// `copy` holds the functions `original` did
+pub(crate) fn environment_copied(original: u64, copy: u64) {
+    BODIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .parents
+        .insert(copy, original);
+}
+
+/// How many references each registered body has, the registry's not counted.
+/// They can read high, never low.
+pub(crate) fn body_holders() -> HashMap<usize, usize> {
+    let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    registry.prune();
+    registry
+        .bodies
+        .iter()
+        .map(|(key, entry)| (*key, InstructionPointer::strong_count(&entry.body) - 1))
+        .collect()
+}
+
+/// Calls `f` with each body that something besides the registry holds and
+/// that can name `environment`'s globals, and how many references it has,
+/// the registry's not counted. Counts can read high, never low, so a dead
+/// body may be given but a live one always is.
+pub(crate) fn for_each_held_body(environment: u64, mut f: impl FnMut(&[DenseInstruction], usize)) {
+    let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    registry.prune();
+
+    let mut lineage = vec![environment];
+    while let Some(parent) = registry.parents.get(lineage.last().unwrap()) {
+        if lineage.contains(parent) {
+            break;
+        }
+        lineage.push(*parent);
+    }
+
+    for entry in registry.bodies.values() {
+        let named = entry
+            .environments
+            .as_ref()
+            .map_or(true, |environments| {
+                environments.iter().any(|e| lineage.contains(e))
+            });
+        if named {
+            f(&entry.body, InstructionPointer::strong_count(&entry.body) - 1);
+        }
+    }
+}
+
 impl ByteCodeLambda {
     /// The compiled entry point for this function, if it has one.
     #[cfg(feature = "jit2")]
@@ -562,6 +719,9 @@ impl ByteCodeLambda {
         is_multi_arity: bool,
         captures: CaptureVec,
     ) -> ByteCodeLambda {
+        #[cfg(not(feature = "dynamic"))]
+        register_body(&body_exp);
+
         ByteCodeLambda {
             id,
 
@@ -605,6 +765,9 @@ impl ByteCodeLambda {
             self.captures.clone(),
         );
         copy.header = self.header;
+        // Copies go to other engines
+        #[cfg(not(feature = "dynamic"))]
+        register_body_anywhere(&copy.body_exp);
         copy
     }
 

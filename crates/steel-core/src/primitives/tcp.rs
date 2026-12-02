@@ -310,23 +310,38 @@ pub fn tcp_stream_set_non_blocking(
 /// ```
 #[function(name = "tcp-stream-set-read-timeout!")]
 pub fn tcp_stream_set_read_timeout(value: &SteelVal, ms: &SteelVal) -> Result<SteelVal> {
-    TcpStream::as_ref(value)?.set_read_timeout(read_timeout(ms)?)?;
+    TcpStream::as_ref(value)?.set_read_timeout(timeout("tcp-stream-set-read-timeout!", ms)?)?;
     Ok(SteelVal::Void)
 }
 
-fn read_timeout(ms: &SteelVal) -> Result<Option<Duration>> {
+/// Sets how long a write on the given TCP stream will wait for the peer to
+/// take bytes before giving up. A write that reaches the deadline is an error,
+/// and some of its bytes may already have been sent. The deadline is for each
+/// wait, not the whole write, so a slow peer that keeps taking bytes is fine.
+///
+/// (tcp-stream-set-write-timeout! stream ms) -> void?
+///
+/// * stream : tcp-stream?
+/// * ms : (or/c int? #f) - milliseconds to wait, or `#f` to wait forever
+#[function(name = "tcp-stream-set-write-timeout!")]
+pub fn tcp_stream_set_write_timeout(value: &SteelVal, ms: &SteelVal) -> Result<SteelVal> {
+    TcpStream::as_ref(value)?.set_write_timeout(timeout("tcp-stream-set-write-timeout!", ms)?)?;
+    Ok(SteelVal::Void)
+}
+
+fn timeout(who: &str, ms: &SteelVal) -> Result<Option<Duration>> {
     match ms {
         SteelVal::BoolV(false) => Ok(None),
         // zero here means no timeout at all
         SteelVal::IntV(0) => {
-            stop!(Generic => "tcp-stream-set-read-timeout!: a timeout of zero is not a timeout - use tcp-stream-set-non-blocking! to stop waiting entirely")
+            stop!(Generic => "{}: a timeout of zero is not a timeout - use tcp-stream-set-non-blocking! to stop waiting entirely", who)
         }
         SteelVal::IntV(ms) if *ms > 0 => Ok(Some(Duration::from_millis(*ms as u64))),
         SteelVal::IntV(ms) => {
-            stop!(Generic => "tcp-stream-set-read-timeout!: expected a positive number of milliseconds, found {}", ms)
+            stop!(Generic => "{}: expected a positive number of milliseconds, found {}", who, ms)
         }
         other => {
-            stop!(TypeMismatch => "tcp-stream-set-read-timeout! expects an integer number of milliseconds or #f, found {}", other)
+            stop!(TypeMismatch => "{} expects an integer number of milliseconds or #f, found {}", who, other)
         }
     }
 }
@@ -391,6 +406,7 @@ pub fn tcp_module() -> BuiltInModule {
         .register_native_fn_definition(TCP_STREAM_SET_NON_BLOCKING_DEFINITION)
         .register_native_fn_definition(TCP_ABANDON_PORT_DEFINITION)
         .register_native_fn_definition(TCP_STREAM_SET_READ_TIMEOUT_DEFINITION)
+        .register_native_fn_definition(TCP_STREAM_SET_WRITE_TIMEOUT_DEFINITION)
         .register_native_fn_definition(TCP_WRITE_SOME_DEFINITION);
 
     module
@@ -442,6 +458,24 @@ mod tcp_tests {
         for ms in [SteelVal::BoolV(true), SteelVal::StringV("250".into())] {
             assert!(tcp_stream_set_read_timeout(&stream, &ms).is_err());
         }
+    }
+
+    #[test]
+    fn write_timeout_is_set_and_cleared() {
+        let (stream, _client) = connected();
+
+        tcp_stream_set_write_timeout(&stream, &SteelVal::IntV(250)).unwrap();
+        assert_eq!(
+            TcpStream::as_ref(&stream).unwrap().write_timeout().unwrap(),
+            Some(Duration::from_millis(250))
+        );
+
+        tcp_stream_set_write_timeout(&stream, &SteelVal::BoolV(false)).unwrap();
+        assert_eq!(
+            TcpStream::as_ref(&stream).unwrap().write_timeout().unwrap(),
+            None
+        );
+        assert!(tcp_stream_set_write_timeout(&stream, &SteelVal::IntV(0)).is_err());
     }
 
     #[test]

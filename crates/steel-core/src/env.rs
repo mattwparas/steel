@@ -120,9 +120,11 @@ impl Clone for Env {
 impl Clone for Env {
     fn clone(&self) -> Self {
         // A copy of the bindings
+        let id = fresh_env_id();
+        crate::values::functions::environment_copied(self.id, id);
         Self {
             bindings_vec: self.bindings_vec.clone(),
-            id: fresh_env_id(),
+            id,
         }
     }
 }
@@ -247,11 +249,13 @@ impl Env {
     }
 
     pub fn deep_clone(&self) -> Self {
+        let id = fresh_env_id();
+        crate::values::functions::environment_copied(self.id, id);
         Self {
             bindings: SharedVectorWrapper(
                 self.bindings.clone().0.into_unique().into_shared_atomic(),
             ),
-            id: fresh_env_id(),
+            id,
         }
     }
 

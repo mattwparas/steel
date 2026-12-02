@@ -1,7 +1,7 @@
 use crate::steel_vm::vm::SteelThread;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "sync")]
 use std::{sync::Arc, thread::JoinHandle};
@@ -50,6 +50,8 @@ use once_cell::sync::Lazy;
 
 use steel_gen::OpCode;
 
+use crate::core::instructions::DenseInstruction;
+
 use crate::{
     gc::{unsafe_erased_pointers::OpaqueReference, Gc},
     rvals::{
@@ -58,7 +60,7 @@ use crate::{
         SteelString, Syntax,
     },
     steel_vm::vm::BuiltInSignature,
-    values::functions::ByteCodeLambda,
+    values::functions::{body_key, for_each_held_body, ByteCodeLambda, Operand},
     SteelVal,
 };
 
@@ -75,91 +77,92 @@ use super::{
 #[cfg(feature = "sync")]
 use super::Vector;
 
-#[derive(Default)]
+/// Frees the global slots of shadowed definitions that no code can refer to
+/// any more. A global is only read or written by instructions naming its
+/// slot, so a slot is live while the body of something that can still run
+/// names it. Bodies are counted rather than traced to, so a function anything
+/// holds, the host or another thread or a continuation, keeps its globals.
 pub struct GlobalSlotRecycler {
-    // Use a hashset to check for free slots.
-    // The idea here is that a collection will traverse
-    // all active values (excluding roots with this index)
-    // and we'll check to make sure these are reachable.
-    //
-    // If the values are eventually reachable, then we can keep
-    // iterating until this is completely drained.
-    //
-    // If we reach the end of our iteration and this isn't
-    // drained, whatever is left is now freeable, and we can make
-    // this as free in the symbol map
-    slots: HashSet<usize>,
-
-    queue: Vec<SteelVal>,
-
-    // Slots taken out of `slots` whose values have yet to be visited.
+    // Slots that nothing has been found naming yet
+    candidates: HashSet<usize>,
+    // Bodies looked through already
+    scanned: HashSet<usize>,
+    // Candidates found named, whose values have yet to be looked at
     reached: Vec<usize>,
 }
 
 impl GlobalSlotRecycler {
-    pub fn free_shadowed_rooted_values(
+    /// `pending` is a program compiled but not yet run. `prototypes` and
+    /// `pure_functions` are the interned functions, which keep nothing alive
+    /// by themselves: a closure is only made again by running the body it was
+    /// made from, and that names everything it does.
+    pub fn free_shadowed_rooted_values<'a>(
+        environment: u64,
         roots: &mut [SteelVal],
         symbol_map: &mut SymbolMap,
-        heap: &mut Heap,
+        prototypes: impl Iterator<Item = &'a ByteCodeLambda>,
+        pure_functions: impl Iterator<Item = &'a Gc<ByteCodeLambda>>,
+        pending: &[crate::steel_vm::vm::InstructionPointer<[DenseInstruction]>],
     ) {
-        let mut recycler = GlobalSlotRecycler::default();
-
-        recycler.recycle(roots, symbol_map, heap);
-    }
-
-    // TODO:
-    // Take the global roots, without the shadowed values, and iterate over them,
-    // push the values back, visit, mark visited, move on.
-    pub fn recycle(&mut self, roots: &mut [SteelVal], symbol_map: &mut SymbolMap, heap: &mut Heap) {
-        self.slots.clear();
-
-        // TODO: Right now, after one pass, we'll ignore it forever.
-        // we should move it to another stage that we check later.
-        for slot in symbol_map
+        let candidates: HashSet<usize> = symbol_map
             .free_list
             .shadowed_slots
             .drain(..)
             .chain(symbol_map.free_list.lambda_lifted.drain(..))
-        {
-            self.slots.insert(slot);
+            .filter(|slot| *slot < roots.len())
+            .collect();
+
+        if candidates.is_empty() {
+            return;
         }
 
-        for (index, root) in roots.iter().enumerate() {
-            if !self.slots.contains(&index) {
-                self.push_back(root.clone());
+        // References to a body that don't keep it alive
+        let mut weak_references: HashMap<usize, usize> = HashMap::new();
+        for prototype in prototypes {
+            *weak_references
+                .entry(body_key(&prototype.body_exp))
+                .or_default() += 1;
+        }
+
+        // A function that only a candidate slot holds is live only if the
+        // slot is
+        let interned: HashSet<usize> = pure_functions.map(|f| f.as_ptr() as usize).collect();
+        for slot in &candidates {
+            if let SteelVal::Closure(function) = &roots[*slot] {
+                let in_interner = interned.contains(&(function.as_ptr() as usize)) as usize;
+                if Gc::strong_count(function) == 1 + in_interner {
+                    *weak_references
+                        .entry(body_key(&function.body_exp))
+                        .or_default() += 1;
+                }
             }
         }
 
-        // Mark all unreachable for the purposes of the global
-        // collection.
-        heap.memory_free_list.mark_all_unreachable();
-        heap.vector_free_list.mark_all_unreachable();
-        heap.mutable_structs.mark_all_unreachable();
+        let mut recycler = GlobalSlotRecycler {
+            candidates,
+            scanned: HashSet::new(),
+            reached: Vec::new(),
+        };
 
-        // Actually walk the tree, looking for unreachable stuff
-        self.visit();
-        while let Some(slot) = self.reached.pop() {
-            if let Some(root) = roots.get(slot) {
-                self.push_back(root.clone());
-                self.visit();
+        for_each_held_body(environment, |body, references| {
+            if references > weak_references.get(&body_key(body)).copied().unwrap_or(0) {
+                recycler.scan(body);
             }
+        });
+
+        for body in pending {
+            recycler.scan(body);
         }
 
-        heap.memory_free_list.recount();
-        heap.vector_free_list.recount();
-
-        // TODO: Check this stuff!
-        // put them back as unreachable
-
-        // heap.memory.iter().for_each(|x| x.write().reset());
-        // heap.vectors.iter().for_each(|x| x.write().reset());
-
-        // Anything that is still remaining will require
-        // getting added to the free list that is left.
+        while let Some(slot) = recycler.reached.pop() {
+            if let SteelVal::Closure(function) = &roots[slot] {
+                recycler.scan(&function.body_exp);
+            }
+        }
 
         // In order, so slots are reused the same way in every process: the set's order isn't,
         // and a boot image's check compares slots. The lowest is reused first.
-        let mut freed: Vec<usize> = self.slots.drain().filter(|x| *x < roots.len()).collect();
+        let mut freed: Vec<usize> = recycler.candidates.into_iter().collect();
         freed.sort_unstable_by(|a, b| b.cmp(a));
         for index in freed {
             symbol_map.free_list.free_list.push(index);
@@ -167,349 +170,27 @@ impl GlobalSlotRecycler {
             roots[index] = crate::env::undefined_global();
         }
     }
-}
 
-impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
-    type Output = ();
-
-    fn default_output(&mut self) -> Self::Output {}
-
-    fn pop_front(&mut self) -> Option<SteelVal> {
-        self.queue.pop()
-    }
-
-    fn visit(&mut self) -> Self::Output {
-        use SteelVal::*;
-
-        while let Some(value) = self.pop_front() {
-            if self.slots.is_empty() {
-                return;
-            }
-
-            match value {
-                Closure(c) => self.visit_closure(c),
-                BoolV(b) => self.visit_bool(b),
-                NumV(n) => self.visit_float(n),
-                IntV(i) => self.visit_int(i),
-                Rational(x) => self.visit_rational(x),
-                BigRational(x) => self.visit_bigrational(x),
-                BigNum(b) => self.visit_bignum(b),
-                Complex(x) => self.visit_complex(x),
-                CharV(c) => self.visit_char(c),
-                VectorV(v) => self.visit_immutable_vector(v),
-                // A flat vector is plain reference counted with no cycle to detect,
-                // so walk what it holds
-                FlatVector(v) => {
-                    for value in v.iter() {
-                        self.push_back(value.clone());
-                    }
-                    self.default_output()
-                }
-                Void => self.visit_void(),
-                StringV(s) => self.visit_string(s),
-                FuncV(f) => self.visit_function_pointer(f),
-                SymbolV(s) => self.visit_symbol(s),
-                KeywordV(s) => self.visit_symbol(s),
-                SteelVal::Custom(c) => self.visit_custom_type(c),
-                HashMapV(h) => self.visit_hash_map(h),
-                HashSetV(s) => self.visit_hash_set(s),
-                CustomStruct(c) => self.visit_steel_struct(c),
-                MutableStruct(c) => self.visit_mutable_struct(c),
-                PortV(p) => self.visit_port(p),
-                IterV(t) => self.visit_transducer(t),
-                ReducerV(r) => self.visit_reducer(r),
-                FutureFunc(f) => self.visit_future_function(f),
-                FutureV(f) => self.visit_future(f),
-                BoxedFunction(b) => self.visit_boxed_function(b),
-                ContinuationFunction(c) => self.visit_continuation(c),
-                ListV(l) => self.visit_list(l),
-                MutFunc(m) => self.visit_mutable_function(m),
-                BuiltIn(b) => self.visit_builtin_function(b),
-                MutableVector(b) => self.visit_mutable_vector(b),
-                BoxedIterator(b) => self.visit_boxed_iterator(b),
-                SteelVal::SyntaxObject(s) => self.visit_syntax_object(s),
-                Boxed(b) => self.visit_boxed_value(b),
-                Reference(r) => self.visit_reference_value(r),
-                HeapAllocated(b) => self.visit_heap_allocated(b),
-                Pair(p) => self.visit_pair(p),
-                ByteVector(b) => self.visit_bytevector(b),
-            };
-        }
-    }
-
-    fn push_back(&mut self, value: SteelVal) {
-        // TODO: Determine if all numbers should push back.
-        match &value {
-            SteelVal::BoolV(_)
-            | SteelVal::NumV(_)
-            | SteelVal::IntV(_)
-            | SteelVal::CharV(_)
-            | SteelVal::Void
-            | SteelVal::StringV(_)
-            | SteelVal::FuncV(_)
-            | SteelVal::SymbolV(_)
-            | SteelVal::KeywordV(_)
-            | SteelVal::FutureFunc(_)
-            | SteelVal::BoxedFunction(_)
-            | SteelVal::MutFunc(_)
-            | SteelVal::BuiltIn(_)
-            | SteelVal::ByteVector(_)
-            | SteelVal::BigNum(_) => {}
-            _ => {
-                self.queue.push(value);
-            }
-        }
-    }
-
-    fn visit_bytevector(&mut self, _bytevector: crate::rvals::SteelByteVector) -> Self::Output {}
-    fn visit_bignum(&mut self, _: Gc<BigInt>) -> Self::Output {}
-    fn visit_complex(&mut self, _: Gc<SteelComplex>) -> Self::Output {}
-    fn visit_bool(&mut self, _boolean: bool) -> Self::Output {}
-    fn visit_boxed_function(&mut self, _function: Gc<BoxedDynFunction>) -> Self::Output {}
-    // TODO: Revisit this when the boxed iterator is cleaned up
-    fn visit_boxed_iterator(&mut self, iterator: GcMut<OpaqueIterator>) -> Self::Output {
-        self.push_back(iterator.read().root.clone());
-    }
-    fn visit_boxed_value(&mut self, boxed_value: crate::rvals::StrongBox) -> Self::Output {
-        self.push_back(boxed_value.read().clone());
-    }
-
-    fn visit_builtin_function(&mut self, _function: BuiltInSignature) -> Self::Output {}
-
-    fn visit_char(&mut self, _c: char) -> Self::Output {}
-    fn visit_closure(&mut self, closure: Gc<ByteCodeLambda>) -> Self::Output {
-        // for heap_ref in closure.heap_allocated.borrow().iter() {
-        // todo!()
-        // self.mark_heap_reference(&heap_ref.strong_ptr())
-        // }
-
-        for capture in closure.captures() {
-            self.push_back(capture.clone());
-        }
-
-        if let Some(contract) = closure.get_contract_information().as_ref() {
-            self.push_back(contract.clone());
-        }
-
-        for instruction in closure.body_exp.iter() {
-            match instruction.op_code {
-                // If this instruction touches this global variable,
-                // then we want to mark it as possibly referenced here.
-                OpCode::CALLGLOBAL
-                | OpCode::CALLPRIMITIVE
-                | OpCode::PUSH
-                | OpCode::SET
-                | OpCode::CALLGLOBALTAIL
-                | OpCode::CALLGLOBALNOARITY
-                | OpCode::CALLGLOBALTAILNOARITY => {
-                    let slot = instruction.payload_size.to_usize();
-                    if self.slots.remove(&slot) {
-                        self.reached.push(slot);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    fn visit_continuation(&mut self, continuation: Continuation) -> Self::Output {
-        let continuation = (*continuation.inner.read()).clone();
-
-        match continuation {
-            ContinuationMark::Closed(continuation) => {
-                for value in &continuation.stack {
-                    self.push_back(value.clone());
-                }
-
-                for value in &continuation.current_frame.function.captures {
-                    self.push_back(value.clone());
-                }
-
-                for frame in &continuation.stack_frames {
-                    for value in &frame.function.captures {
-                        self.push_back(value.clone());
-                    }
-
-                    // if let Some(handler) = &frame.handler {
-                    //     self.push_back((*handler.as_ref()).clone());
-                    // }
-
-                    if let Some(handler) =
-                        frame.attachments.as_ref().and_then(|x| x.handler.clone())
-                    {
-                        self.push_back(handler);
-                    }
-                }
-            }
-
-            ContinuationMark::Open(continuation) => {
-                for value in &continuation.current_stack_values {
-                    self.push_back(value.clone());
-                }
-
-                for value in &continuation.current_frame.function.captures {
-                    self.push_back(value.clone());
-                }
-            }
-        }
-    }
-    // TODO: Come back to this
-    fn visit_custom_type(&mut self, custom_type: GcMut<Box<dyn CustomType>>) -> Self::Output {
-        let mut queue = MarkAndSweepContext {
-            queue: &mut self.queue,
-            stats: MarkAndSweepStats::default(),
-            #[cfg(feature = "sync")]
-            watched: None,
-        };
-
-        visit_custom_children(&custom_type, &mut queue);
-    }
-
-    fn visit_float(&mut self, _float: f64) -> Self::Output {}
-
-    fn visit_function_pointer(&mut self, _ptr: FunctionSignature) -> Self::Output {}
-
-    // What it finished with, or its completer holds
-    fn visit_future(&mut self, future: Gc<FutureResult>) -> Self::Output {
-        if let Some(value) = future.values_for_collector() {
-            self.push_back(value);
-        }
-    }
-
-    fn visit_future_function(&mut self, _function: BoxedAsyncFunctionSignature) -> Self::Output {}
-
-    fn visit_hash_map(&mut self, hashmap: SteelHashMap) -> Self::Output {
-        for (key, value) in hashmap.iter() {
-            self.push_back(key.clone());
-            self.push_back(value.clone());
-        }
-    }
-
-    fn visit_hash_set(&mut self, hashset: SteelHashSet) -> Self::Output {
-        for value in hashset.iter() {
-            self.push_back(value.clone());
-        }
-    }
-
-    fn visit_heap_allocated(&mut self, heap_ref: HeapRef<SteelVal>) -> Self::Output {
-        let mut queue = MarkAndSweepContext {
-            queue: &mut self.queue,
-            stats: MarkAndSweepStats::default(),
-            #[cfg(feature = "sync")]
-            watched: None,
-        };
-
-        queue.mark_heap_reference(&heap_ref.strong_ptr());
-    }
-
-    fn visit_immutable_vector(&mut self, vector: SteelVector) -> Self::Output {
-        for value in vector.iter() {
-            self.push_back(value.clone());
-        }
-    }
-    fn visit_int(&mut self, _int: isize) -> Self::Output {}
-    fn visit_rational(&mut self, _: Rational32) -> Self::Output {}
-    fn visit_bigrational(&mut self, _: Gc<BigRational>) -> Self::Output {}
-
-    fn visit_list(&mut self, list: List<SteelVal>) -> Self::Output {
-        for value in list {
-            self.push_back(value);
-        }
-    }
-
-    fn visit_mutable_function(&mut self, _function: MutFunctionSignature) -> Self::Output {}
-
-    fn visit_mutable_vector(&mut self, vector: HeapRef<HeapVec>) -> Self::Output {
-        let mut queue = MarkAndSweepContext {
-            queue: &mut self.queue,
-            stats: MarkAndSweepStats::default(),
-            #[cfg(feature = "sync")]
-            watched: None,
-        };
-
-        queue.mark_heap_vector(&vector.strong_ptr())
-    }
-
-    // A port made from Steel procedures holds them
-    fn visit_port(&mut self, port: SteelPort) -> Self::Output {
-        if let Some(custom) = &port.port.custom {
-            for value in custom.values() {
-                self.push_back(value);
-            }
-        }
-    }
-
-    fn visit_reducer(&mut self, reducer: Gc<Reducer>) -> Self::Output {
-        match reducer.as_ref().clone() {
-            Reducer::ForEach(f) => self.push_back(f),
-            Reducer::Generic(rf) => {
-                self.push_back(rf.initial_value);
-                self.push_back(rf.function);
-            }
-            _ => {}
-        }
-    }
-
-    // TODO: Revisit this
-    fn visit_reference_value(&mut self, _reference: Gc<OpaqueReference<'static>>) -> Self::Output {}
-
-    fn visit_steel_struct(&mut self, steel_struct: StructRef) -> Self::Output {
-        for field in steel_struct.fields().iter() {
-            self.push_back(field.clone());
-        }
-    }
-
-    // The reachable flag keeps a struct from being walked twice, which is
-    // also what ends the walk on a cycle.
-    fn visit_mutable_struct(&mut self, steel_struct: MutableStructRef) -> Self::Output {
-        let cell = steel_struct.cell();
-        if cell.mark_reachable_was_set() {
+    fn scan(&mut self, body: &[DenseInstruction]) {
+        if self.candidates.is_empty() || !self.scanned.insert(body_key(body)) {
             return;
         }
 
-        for field in unsafe { cell.fields_unlocked() } {
-            self.push_back(field.clone());
-        }
-    }
+        for instruction in body {
+            let names_global = match Operand::of(instruction.op_code) {
+                Operand::Global => true,
+                // The jit puts this over a body's first instruction, which can
+                // name a global
+                _ => instruction.op_code == OpCode::DynSuperInstruction,
+            };
 
-    fn visit_string(&mut self, _string: SteelString) -> Self::Output {}
-
-    fn visit_symbol(&mut self, _symbol: SteelString) -> Self::Output {}
-
-    fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) -> Self::Output {
-        if let Some(raw) = syntax_object.raw.clone() {
-            self.push_back(raw);
-        }
-
-        self.push_back(syntax_object.syntax.clone());
-    }
-
-    fn visit_transducer(&mut self, transducer: Gc<Transducer>) -> Self::Output {
-        for transducer in transducer.ops.iter() {
-            match transducer.clone() {
-                crate::values::transducers::Transducers::Map(m) => self.push_back(m),
-                crate::values::transducers::Transducers::Filter(v) => self.push_back(v),
-                crate::values::transducers::Transducers::Take(t) => self.push_back(t),
-                crate::values::transducers::Transducers::Drop(d) => self.push_back(d),
-                crate::values::transducers::Transducers::FlatMap(fm) => self.push_back(fm),
-                crate::values::transducers::Transducers::Flatten => {}
-                crate::values::transducers::Transducers::Window(w) => self.push_back(w),
-                crate::values::transducers::Transducers::TakeWhile(tw) => self.push_back(tw),
-                crate::values::transducers::Transducers::DropWhile(dw) => self.push_back(dw),
-                crate::values::transducers::Transducers::Extend(e) => self.push_back(e),
-                crate::values::transducers::Transducers::Cycle => {}
-                crate::values::transducers::Transducers::Enumerating => {}
-                crate::values::transducers::Transducers::Zipping(z) => self.push_back(z),
-                crate::values::transducers::Transducers::Interleaving(i) => self.push_back(i),
-                crate::values::transducers::Transducers::MapPair(i) => self.push_back(i),
+            if names_global {
+                let slot = instruction.payload_size.to_usize();
+                if self.candidates.remove(&slot) {
+                    self.reached.push(slot);
+                }
             }
         }
-    }
-
-    fn visit_void(&mut self) -> Self::Output {}
-
-    fn visit_pair(&mut self, pair: Gc<super::lists::Pair>) -> Self::Output {
-        self.push_back(pair.car());
-        self.push_back(pair.cdr());
     }
 }
 
