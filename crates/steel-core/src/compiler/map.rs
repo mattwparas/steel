@@ -4,8 +4,6 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-const USE_LIFTED_LAMBDAS_AS_ROOTS: bool = false;
-
 /// At the REPL or within an application, a script might be repeatedly
 /// loaded. In this situation, the behavior that Steel picks is that
 /// values that are shadowed are still there. Right now - we just leave
@@ -30,6 +28,10 @@ pub struct FreeList {
 
     // Slots which represent lambda lifted functions.
     pub(crate) lambda_lifted: Vec<usize>,
+
+    // Candidates a collection found still in use, looked at again by the next
+    #[serde(default)]
+    pub(crate) survivors: Vec<usize>,
 
     // Once the above slots have been deemed definitely unreachable,
     // we put them here. This is now the candidate set of variables
@@ -66,8 +68,9 @@ impl FreeList {
         self.shadowed_slots.len()
     }
 
+    // Counts the candidates made since the last collection
     pub fn should_collect(&self) -> bool {
-        self.shadowed_count() > self.threshold
+        self.shadowed_count() + self.lambda_lifted.len() > self.threshold
     }
 
     pub fn increment_generation(&mut self) {
@@ -172,6 +175,8 @@ impl SymbolMap {
         for value in self.values.drain(index..) {
             self.map.remove(&value);
         }
+        self.free_list.lambda_lifted.retain(|x| *x < index);
+        self.free_list.shadowed_slots.retain(|x| *x < index);
 
         // A name the failed compile defined again means what it meant before
         while let Some((idx, name, prev)) = self.replaced.last().copied() {
@@ -184,6 +189,15 @@ impl SymbolMap {
             if prev < index {
                 self.map.insert(name, prev);
                 self.free_list.shadowed_slots.retain(|x| *x != prev);
+            }
+        }
+    }
+
+    // A freed slot's name, if it still names it, is no longer defined
+    pub(crate) fn forget_slot(&mut self, slot: usize) {
+        if let Some(name) = self.values.get(slot) {
+            if self.map.get(name) == Some(&slot) {
+                self.map.remove(name);
             }
         }
     }
@@ -224,14 +238,10 @@ impl SymbolMap {
         self.closed_globals.remove(&idx);
         self.defined_by_code.remove(&idx);
 
-        if USE_LIFTED_LAMBDAS_AS_ROOTS {
-            let resolved = ident.resolve();
-
-            if resolved.starts_with("##__lifted_pure_function")
-                || resolved.starts_with("##lambda-lifting")
-            {
-                self.free_list.lambda_lifted.push(idx);
-            }
+        // Only the compile that made it names one, so it can go once nothing
+        // that compile made can run
+        if crate::compiler::program::is_lifted_name(ident.resolve()) {
+            self.free_list.lambda_lifted.push(idx);
         }
 
         let prev = self.map.insert(*ident, idx);

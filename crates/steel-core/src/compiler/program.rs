@@ -1288,7 +1288,13 @@ impl Executable {
 pub(crate) fn is_closed_global(name: &str) -> bool {
     name.starts_with("#%prim.")
         || name.contains(crate::compiler::modules::MANGLER_SEPARATOR)
-        || name.starts_with("##__lifted_pure_function")
+        || is_lifted_name(name)
+}
+
+/// A global the compiler lifted a function to, which only the compile that
+/// made it names
+pub(crate) fn is_lifted_name(name: &str) -> bool {
+    name.starts_with("##__lifted_pure_function")
         || name.starts_with("##lambda-lifting")
         || (name.starts_with("##") && name.contains("-closure-lifting-"))
 }

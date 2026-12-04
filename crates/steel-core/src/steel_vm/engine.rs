@@ -2863,43 +2863,7 @@ impl Engine {
     // Frees the slots of shadowed globals that no code that can still run
     // names. `pending` is the program about to run.
     fn gc_shadowed_roots(&mut self, pending: &[crate::steel_vm::vm::InstructionPointer<[DenseInstruction]>]) {
-        if !self
-            .virtual_machine
-            .compiler
-            .read()
-            .symbol_map
-            .free_list
-            .should_collect()
-        {
-            return;
-        }
-
-        let _heap_lock = self
-            .virtual_machine
-            .enter_safepoint(|thread| thread.heap.lock_arc());
-
-        #[cfg(feature = "sync")]
-        self.virtual_machine
-            .with_locked_env_holding_heap(|ctx, env| {
-                recycle_shadowed_slots(
-                    ctx.global_env.id,
-                    env.0.as_mut_slice(),
-                    &mut ctx.function_interner,
-                    &mut ctx.compiler.write(),
-                    pending,
-                )
-            });
-
-        #[cfg(not(feature = "sync"))]
-        self.virtual_machine.with_locked_env(|ctx| {
-            recycle_shadowed_slots(
-                ctx.global_env.id,
-                &mut ctx.global_env.bindings_vec,
-                &mut ctx.function_interner,
-                &mut ctx.compiler.write(),
-                pending,
-            )
-        });
+        self.virtual_machine.recycle_global_slots(pending);
     }
 
     pub fn run_executable(&mut self, executable: &Executable) -> Result<Vec<SteelVal>> {
@@ -4200,25 +4164,66 @@ mod kernel_replay_check {
     }
 }
 
-fn recycle_shadowed_slots(
+pub(crate) fn recycle_shadowed_slots(
     environment: u64,
     roots: &mut [SteelVal],
     interner: &mut crate::steel_vm::vm::FunctionInterner,
     compiler: &mut Compiler,
     pending: &[crate::steel_vm::vm::InstructionPointer<[DenseInstruction]>],
+    #[cfg(feature = "jit2")] native_stack_anchor: usize,
 ) {
+    // Collections for new code don't move when the next one for candidates is
+    let candidates_due = compiler.symbol_map.free_list.should_collect();
+
     // Interned functions that can't be used again, before and after their
     // globals go
     interner.prune();
-    GlobalSlotRecycler::free_shadowed_rooted_values(
-        environment,
-        roots,
-        &mut compiler.symbol_map,
-        interner.closure_prototypes(),
-        interner.pure_function_interner.values(),
-        pending,
-    );
-    interner.prune();
 
-    compiler.symbol_map.free_list.increment_generation();
+    #[cfg(feature = "jit2")]
+    let retired = {
+        let config = crate::config::config();
+        // Profiles name code by address, which freed code's could be again
+        let free_code = config.jit_free_code && !config.jit_perf_map && !config.jit_dump;
+        let (liveness, retired) = crate::jit2::units::with_units(|units| {
+            let liveness = GlobalSlotRecycler::collect(
+                environment,
+                roots,
+                &mut compiler.symbol_map,
+                &interner.interned_functions(),
+                free_code.then_some(&*units),
+                pending,
+            );
+            if cfg!(test) || config.jit_verify_free {
+                units.verify_unused(&liveness.dead_units, native_stack_anchor);
+            }
+            let retired = units.retire(&liveness.dead_units);
+            (liveness, retired)
+        });
+        interner.drop_dead(&liveness.live_bodies);
+        crate::steel_vm::vm::jit::forget_background_entries(&retired);
+        crate::jit2::memory::collected();
+        crate::jit2::units::collected();
+        retired
+    };
+
+    #[cfg(not(feature = "jit2"))]
+    {
+        let liveness = GlobalSlotRecycler::collect(
+            environment,
+            roots,
+            &mut compiler.symbol_map,
+            &interner.interned_functions(),
+            pending,
+        );
+        interner.drop_dead(&liveness.live_bodies);
+    }
+
+    interner.prune();
+    if candidates_due {
+        compiler.symbol_map.free_list.increment_generation();
+    }
+
+    // What freed code held goes last, nothing locked
+    #[cfg(feature = "jit2")]
+    drop(retired);
 }

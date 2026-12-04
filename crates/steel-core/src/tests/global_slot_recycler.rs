@@ -210,3 +210,110 @@ fn a_strong_box_cycle_does_not_stop_a_collection() {
     shadow_and_collect(&mut engine);
     assert!(is_free(&engine, hv));
 }
+
+// The compiler lifts a lambda without captures to a global of its own
+
+fn globals(engine: &Engine) -> usize {
+    engine.virtual_machine.compiler.read().symbol_map.len()
+}
+
+fn lifted_names(engine: &Engine) -> std::collections::HashSet<String> {
+    engine
+        .virtual_machine
+        .compiler
+        .read()
+        .symbol_map
+        .map()
+        .keys()
+        .map(|name| name.resolve().to_string())
+        .filter(|name| name.starts_with("##__lifted_pure_function"))
+        .collect()
+}
+
+#[test]
+fn lifted_globals_of_replaced_code_are_reused() {
+    let mut engine = Engine::new();
+    run(&mut engine, "(#%jit-drain)");
+    let before = globals(&engine);
+    for round in 0..400 {
+        run(
+            &mut engine,
+            &format!("(define (draw items) (map (lambda (x) (+ x {round})) items))"),
+        );
+    }
+    assert!(globals(&engine) < before + 250, "{} globals", globals(&engine) - before);
+    assert_eq!(
+        run(&mut engine, "(draw (list 1))"),
+        run(&mut engine, "(list 400)")
+    );
+}
+
+#[test]
+fn eval_reuses_lifted_globals() {
+    let mut engine = Engine::new();
+    run(&mut engine, "(#%jit-drain)");
+    let before = globals(&engine);
+    run(
+        &mut engine,
+        "(let loop ([i 0])
+           (when (< i 400)
+             (eval `(define (g items) (map (lambda (x) (+ x ,i)) items)))
+             (loop (+ i 1))))",
+    );
+    assert!(globals(&engine) < before + 250, "{} globals", globals(&engine) - before);
+    assert_eq!(run(&mut engine, "(g (list 1))"), run(&mut engine, "(list 400)"));
+}
+
+#[test]
+fn forms_yet_to_run_keep_their_lifted_globals() {
+    let mut engine = Engine::new();
+    run(&mut engine, "(#%jit-drain)");
+    // The evals collect while the definition of `show`, which names a lifted
+    // global, has yet to run
+    let result = run(
+        &mut engine,
+        "(let loop ([i 0])
+           (when (< i 400)
+             (eval `(define (g items) (map (lambda (x) (+ x ,i)) items)))
+             (loop (+ i 1))))
+         (define show (let ([n (eval 1)]) (lambda () (map (lambda (y) (+ y 7)) (list n)))))
+         (show)",
+    );
+    assert_eq!(result, run(&mut engine, "(list 8)"));
+}
+
+#[test]
+fn a_lifted_global_found_live_is_freed_once_dead() {
+    let mut engine = Engine::new();
+    let before = lifted_names(&engine);
+    run(&mut engine, "(define (f items) (map (lambda (x) (+ x 1)) items))");
+    let mine: Vec<String> = lifted_names(&engine).difference(&before).cloned().collect();
+    assert!(!mine.is_empty());
+
+    shadow_and_collect(&mut engine);
+    assert!(lifted_names(&engine).is_superset(&mine.iter().cloned().collect()));
+    assert_eq!(run(&mut engine, "(f (list 1))"), run(&mut engine, "(list 2)"));
+
+    run(&mut engine, "(define (f items) items)");
+    shadow_and_collect(&mut engine);
+    let left = lifted_names(&engine);
+    assert!(mine.iter().all(|name| !left.contains(name)), "{mine:?} still defined");
+}
+
+#[test]
+fn a_failed_compile_leaves_no_lifted_candidates() {
+    let mut engine = Engine::new();
+    assert!(engine
+        .compile_and_run_raw_program(
+            "(define (f items) (map (lambda (x) (+ x 1)) items)) (not-defined-anywhere)".to_string()
+        )
+        .is_err());
+    let compiler = engine.virtual_machine.compiler.read();
+    let len = compiler.symbol_map.len();
+    assert!(compiler
+        .symbol_map
+        .free_list
+        .lambda_lifted
+        .iter()
+        .all(|slot| *slot < len));
+}

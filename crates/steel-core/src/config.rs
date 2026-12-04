@@ -241,6 +241,15 @@ steel_config! {
     jit_inline_setbox: bool = true, "STEEL_JIT_INLINE_SETBOX";
     /// Inline heap reference clones instead of calling `clone_one`.
     jit_inline_weak_clone: bool = true, "STEEL_JIT_INLINE_WEAK_CLONE";
+    /// Free the compiled code of functions that can't run any more.
+    jit_free_code: bool = true, "STEEL_JIT_FREE_CODE";
+    /// Before freeing compiled code, check the collecting thread's native
+    /// stack for return addresses into it, and abort if there are any. Always
+    /// on in tests.
+    jit_verify_free: bool = false, "STEEL_JIT_VERIFY_FREE";
+    /// Collect once compiled code has grown by this many MiB since the last
+    /// collection.
+    jit_code_collect_mib: usize = 32, "STEEL_JIT_CODE_COLLECT_MIB";
     /// Leave values read out of containers borrowed until a consumer needs
     /// them owned.
     jit_borrow: bool = true, "STEEL_JIT_BORROW";

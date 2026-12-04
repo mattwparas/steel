@@ -14,6 +14,8 @@ mod cross_module_macros;
 mod engine_isolation;
 mod global_slot_recycler;
 mod interned_functions;
+#[cfg(feature = "jit2")]
+mod code_units;
 mod memory_census;
 #[cfg(feature = "sync")]
 mod engines_side_by_side;

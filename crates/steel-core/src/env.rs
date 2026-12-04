@@ -95,6 +95,16 @@ pub struct Env {
     // Unique to these bindings: a copy of them gets its own. The jit keys compiled
     // code by it, since code is compiled against one environment's globals.
     pub(crate) id: u64,
+    // Shared like the bindings, so a weak handle on it says whether anything
+    // still has them (`Env::alive`)
+    alive: std::sync::Arc<()>,
+}
+
+impl Env {
+    /// Gone once nothing has these bindings any more
+    pub(crate) fn alive(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.alive)
+    }
 }
 
 fn fresh_env_id() -> u64 {
@@ -112,6 +122,7 @@ impl Clone for Env {
         Self {
             bindings: self.bindings.clone(),
             id: self.id,
+            alive: self.alive.clone(),
         }
     }
 }
@@ -125,6 +136,7 @@ impl Clone for Env {
         Self {
             bindings_vec: self.bindings_vec.clone(),
             id,
+            alive: Default::default(),
         }
     }
 }
@@ -147,6 +159,7 @@ impl Env {
         Env {
             bindings_vec: Vec::with_capacity(1024),
             id: fresh_env_id(),
+            alive: Default::default(),
         }
     }
 
@@ -245,6 +258,7 @@ impl Env {
         Env {
             bindings: SharedVectorWrapper(AtomicSharedVector::with_capacity(1024)),
             id: fresh_env_id(),
+            alive: Default::default(),
         }
     }
 
@@ -256,6 +270,7 @@ impl Env {
                 self.bindings.clone().0.into_unique().into_shared_atomic(),
             ),
             id,
+            alive: Default::default(),
         }
     }
 

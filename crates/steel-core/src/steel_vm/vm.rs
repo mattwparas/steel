@@ -581,6 +581,61 @@ impl FunctionInterner {
         }
     }
 
+    /// What a collection needs to know of the interned functions
+    pub(crate) fn interned_functions(&self) -> crate::values::closed::InternedFunctions<'_> {
+        let parents = |id: &u32| self.parents.get(id).map_or(&[][..], |bodies| &bodies[..]);
+        crate::values::closed::InternedFunctions {
+            prototypes: self
+                .closure_interner
+                .iter()
+                .map(|(id, prototype)| (prototype, parents(id)))
+                .collect(),
+            pure_functions: self
+                .pure_function_interner
+                .iter()
+                .map(|(id, function)| (function, parents(id)))
+                .collect(),
+            #[cfg(feature = "jit2")]
+            compiled: self.jit_funcs.values().collect(),
+            #[cfg(not(feature = "jit2"))]
+            compiled: Vec::new(),
+        }
+    }
+
+    /// Drops the interned functions whose bodies a collection found dead
+    pub(crate) fn drop_dead(&mut self, live_bodies: &std::collections::HashSet<usize>) {
+        use crate::values::functions::body_key;
+
+        let mut dropped = Vec::new();
+        self.closure_interner.retain(|id, prototype| {
+            let keep = live_bodies.contains(&body_key(&prototype.body_exp));
+            if !keep {
+                dropped.push(*id);
+            }
+            keep
+        });
+        self.pure_function_interner.retain(|id, function| {
+            let keep = live_bodies.contains(&body_key(&function.body_exp));
+            if !keep {
+                dropped.push(*id);
+            }
+            keep
+        });
+        #[cfg(feature = "jit2")]
+        self.jit_funcs
+            .retain(|_, function| live_bodies.contains(&body_key(&function.body_exp)));
+        for id in dropped {
+            self.spans.remove(&id);
+            self.parents.remove(&id);
+        }
+    }
+
+    /// Spans for a function nothing interns, kept while its body lives
+    pub(crate) fn add_spans(&mut self, id: u32, spans: Shared<[Span]>, body: &[DenseInstruction]) {
+        self.spans.insert(id, spans);
+        self.note_parent(id, body);
+    }
+
     fn prune_if_due(&mut self) {
         if self.closure_interner.len() + self.pure_function_interner.len() >= self.prune_at.max(256)
         {
@@ -664,6 +719,20 @@ impl FunctionInterner {
                 parents.remove(&id);
             }
         }
+
+        // Spans of functions nothing interns, like an `eval`'s program
+        let holders = body_holders();
+        parents.retain(|id, bodies| {
+            let keep = closure_interner.contains_key(id)
+                || pure_function_interner.contains_key(id)
+                || bodies
+                    .iter()
+                    .any(|body| holders.get(body).is_some_and(|count| *count > 0));
+            if !keep {
+                spans.remove(id);
+            }
+            keep
+        });
 
         #[cfg(feature = "jit2")]
         self.jit_funcs
@@ -1628,6 +1697,55 @@ impl SteelThread {
     }
 
     // Run the executable
+    // Frees the slots of shadowed and lifted globals that no code that can
+    // still run names, once enough have been made. `pending` is a program
+    // about to run.
+    pub(crate) fn recycle_global_slots(&mut self, pending: &[InstructionPointer<[DenseInstruction]>]) {
+        #[cfg(feature = "jit2")]
+        let code_grew = crate::jit2::units::collection_due();
+        #[cfg(not(feature = "jit2"))]
+        let code_grew = false;
+        if !code_grew && !self.compiler.read().symbol_map.free_list.should_collect() {
+            return;
+        }
+
+        // A finished compile job holds its function until it is dropped here
+        #[cfg(feature = "jit2")]
+        jit::drop_returned_background_jobs();
+        // Counts are read below, and other threads' decrements wait in a queue
+        // until this one merges them
+        #[cfg(feature = "biased")]
+        steel_rc::QueueHandle::run_explicit_merge();
+
+        let _heap_lock = self.enter_safepoint(|thread| thread.heap.lock_arc());
+
+        #[cfg(feature = "sync")]
+        self.with_locked_env_holding_heap(|ctx, env| {
+            crate::steel_vm::engine::recycle_shadowed_slots(
+                ctx.global_env.id,
+                env.0.as_mut_slice(),
+                &mut ctx.function_interner,
+                &mut ctx.compiler.write(),
+                pending,
+                #[cfg(feature = "jit2")]
+                ctx.native_stack_anchor,
+            )
+        });
+
+        #[cfg(not(feature = "sync"))]
+        self.with_locked_env(|ctx| {
+            crate::steel_vm::engine::recycle_shadowed_slots(
+                ctx.global_env.id,
+                &mut ctx.global_env.bindings_vec,
+                &mut ctx.function_interner,
+                &mut ctx.compiler.write(),
+                pending,
+                #[cfg(feature = "jit2")]
+                ctx.native_stack_anchor,
+            )
+        });
+    }
+
     pub fn run_executable(&mut self, program: &Executable) -> Result<Vec<SteelVal>> {
         let Executable {
             instructions,
@@ -1635,6 +1753,16 @@ impl SteelThread {
             spans,
             ..
         } = program;
+
+        // The forms yet to run name globals too, for a collection an `eval`
+        // starts part way through
+        {
+            let _environment =
+                crate::values::functions::EnvironmentScope::enter(self.global_env.id);
+            for form in instructions {
+                crate::values::functions::register_body(form);
+            }
+        }
 
         self.constant_map = constant_map.clone();
 
@@ -6857,6 +6985,9 @@ fn eval_impl(ctx: &mut crate::steel_vm::vm::VmCore, args: &[SteelVal]) -> Result
 }
 
 fn eval_program(program: crate::compiler::program::Executable, ctx: &mut VmCore) -> Result<()> {
+    // A program that evaluates forever makes globals with each one
+    ctx.thread.recycle_global_slots(&program.instructions);
+
     let current_instruction = ctx.instructions[ctx.ip - 1];
 
     let tail_call = matches!(
@@ -7006,10 +7137,11 @@ fn eval_program(program: crate::compiler::program::Executable, ctx: &mut VmCore)
         false,
         CaptureVec::new(),
     ));
-    ctx.thread
-        .function_interner
-        .spans
-        .insert(function_id as _, Shared::from(new_spans));
+    ctx.thread.function_interner.add_spans(
+        function_id as _,
+        Shared::from(new_spans),
+        &function.body_exp,
+    );
 
     if tail_call {
         ctx.new_handle_tail_call_closure(function, 0).unwrap();

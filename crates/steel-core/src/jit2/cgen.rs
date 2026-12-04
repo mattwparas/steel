@@ -10,7 +10,7 @@ use cranelift::{
     frontend::Switch,
     prelude::{isa::CallConv, *},
 };
-use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
+use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::HashSet;
 use std::{collections::HashMap, mem::ManuallyDrop};
@@ -138,6 +138,14 @@ pub struct JIT {
     // By function and environment: engines made from one image share ids, and
     // what a function returns can depend on the globals baked into it
     function_return_types: HashMap<(u32, u64), HashSet<InferredType>>,
+
+    // Tells this jit's units from other jits' (`units::CodeUnit::jit`)
+    id: u64,
+    // Names freed code had, with how many times. Cranelift can't define a
+    // name twice, so the next compile takes the name with this added.
+    generations: HashMap<String, u32>,
+    // What this jit's arena hands out, for its units
+    segments: super::memory::Segments,
 
     /// Whether the next `translate` may walk lists as cursors. Set around the
     /// specialized-copy compile only, and cleared again when that translation
@@ -605,10 +613,10 @@ impl Default for JIT {
             // address space. `region` commits it all on windows, so stay small there.
             .unwrap_or(if cfg!(windows) { 256 } else { 1024 })
             .min(2047);
-        builder.memory_provider(Box::new(super::memory::CountedArena::new(
-            ArenaMemoryProvider::new_with_size(arena_mib << 20)
-                .expect("failed to reserve JIT code arena"),
-        )));
+        let arena = super::memory::CodeArena::new(arena_mib << 20)
+            .expect("failed to reserve JIT code arena");
+        let segments = arena.segments();
+        builder.memory_provider(Box::new(arena));
         // `STEEL_JIT_NAMED_ADDRESSES`: `addr:<hex>` is that address
         builder.symbol_lookup_fn(Box::new(|name| {
             let address = u64::from_str_radix(name.strip_prefix("addr:")?, 16).ok()?;
@@ -691,6 +699,9 @@ impl Default for JIT {
             current_env: 0,
             defined: Default::default(),
             function_return_types: Default::default(),
+            id: super::units::new_jit_id(),
+            generations: Default::default(),
+            segments,
             #[cfg(target_os = "linux")]
             jitdump,
         }
@@ -1961,16 +1972,30 @@ pub(crate) fn take_deferred_leaks() -> Vec<DeferredLeak> {
 /// shared count, and once the owner's count drains the object merges and every
 /// later clone and drop of it is atomic. The compile job keeps `value` alive
 /// until the owner has paid.
+///
+/// The reference is kept by the compile's unit (`units::held`), and what is
+/// returned is a copy without a count of its own.
 pub(crate) fn jit_leak<T: Clone + 'static>(value: &T) -> T {
+    let held = super::units::held();
     DEFERRED_LEAKS.with(|leaks| match leaks.borrow_mut().as_mut() {
         Some(leaks) => {
             let copy = core::mem::ManuallyDrop::new(unsafe { core::ptr::read(value) });
             leaks.push(DeferredLeak(Box::new(move || {
-                core::mem::forget(T::clone(&copy));
+                let reference = T::clone(&copy);
+                match held {
+                    Some(held) => super::units::hold(&held, reference),
+                    None => core::mem::forget(reference),
+                }
             })));
             unsafe { core::ptr::read(value) }
         }
-        None => value.clone(),
+        None => match held {
+            Some(held) => {
+                super::units::hold(&held, value.clone());
+                unsafe { core::ptr::read(value) }
+            }
+            None => value.clone(),
+        },
     })
 }
 
@@ -2002,7 +2027,7 @@ fn define_function_cached(
         .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner))?
         .1;
     let compiled = ctx.compiled_code().unwrap();
-    let alignment = compiled.buffer.alignment as u64;
+    let alignment = compiled.buffer.min_alignment as u64;
     let relocs: Vec<_> = compiled
         .buffer
         .relocs()
@@ -2232,6 +2257,10 @@ impl JIT {
             .then(|| (std::time::Instant::now(), name.clone(), code.len()));
         #[cfg(test)]
         let pages_before = super::memory::code_pages();
+        self.forget_retired();
+        // Left over from a compile that never got to `units::end`
+        super::memory::take_segments(&self.segments);
+        super::units::begin(code, parse_jit_name(&name), self.id);
         let res = unsafe {
             compile_bytecode(
                 self,
@@ -2246,6 +2275,7 @@ impl JIT {
                 closed_globals,
             )
         };
+        super::units::end(super::memory::take_segments(&self.segments));
         if let Some((start, name, len)) = timing {
             eprintln!(
                 "jit-time: id {name} instrs {len} us {} ok {}",
@@ -2254,11 +2284,61 @@ impl JIT {
             );
         }
         #[cfg(test)]
-        COMPILES.lock().unwrap().push((
+        // Another thread can give pages back meanwhile
+        COMPILES.lock().unwrap_or_else(|e| e.into_inner()).push((
             crate::values::functions::body_key(code),
-            super::memory::code_pages() - pages_before,
+            super::memory::code_pages().saturating_sub(pages_before),
         ));
         res
+    }
+}
+
+impl JIT {
+    /// How many units there are, of every jit, and what they hold
+    pub(crate) fn unit_census(&self) -> super::units::UnitCensus {
+        super::units::with_units(|units| units.census())
+    }
+
+    /// Forgets the functions of this jit's units that were freed. Their names
+    /// can't be defined again, so the next compile of one takes a new name.
+    fn forget_retired(&mut self) {
+        for unit in super::units::take_retirements(self.id) {
+            for name in &unit.names {
+                self.defined.remove(name);
+            }
+            if let Some(entry) = unit.entry {
+                if self.entry_names.get(&entry) == unit.names.first() {
+                    self.entry_names.remove(&entry);
+                }
+            }
+            self.function_return_types.remove(&unit.id);
+            // The inner function comes first
+            let Some(inner) = unit.names.first() else {
+                continue;
+            };
+            // A name can have `~` in it, so only a suffix this added counts
+            let base = match inner.rsplit_once('~') {
+                Some((base, generation))
+                    if self.generations.contains_key(base)
+                        && generation.parse::<u32>().is_ok() =>
+                {
+                    base
+                }
+                _ => inner.as_str(),
+            };
+            let generation = self.generations.entry(base.to_string()).or_insert(0);
+            *generation += 1;
+            let next = format!("{base}~{generation}");
+            if self.names.get(&unit.id) == Some(inner) {
+                self.names.insert(unit.id, next);
+            }
+        }
+    }
+}
+
+impl Drop for JIT {
+    fn drop(&mut self) {
+        super::units::jit_dropped(self.id);
     }
 }
 
@@ -2393,6 +2473,10 @@ impl JIT {
             // Store the name
             format!("{}_inner", name)
         };
+        let inner_name = match self.generations.get(&inner_name) {
+            Some(generation) => format!("{inner_name}~{generation}"),
+            None => inner_name,
+        };
 
         self.names.insert((id, env), inner_name.clone());
 
@@ -2417,6 +2501,7 @@ impl JIT {
             .module
             .declare_function(&inner_name, Linkage::Export, &self.ctx.func.signature)
             .map_err(|e| e.to_string())?;
+        super::units::defines(&inner_name);
 
         // Loop specialization. Declared up front because the generic copy tail
         // calls it. It is always defined once the generic copy is (see
@@ -2446,6 +2531,7 @@ impl JIT {
                 .module
                 .declare_function(&spec_name, Linkage::Local, &self.ctx.func.signature)
                 .map_err(|e| e.to_string())?;
+            super::units::defines(&spec_name);
             Some((spec_id, spec_name))
         };
         // The specialized copy is compiled first, because the generic copy only
@@ -2471,6 +2557,7 @@ impl JIT {
                     .module
                     .declare_function(&frameless_name, Linkage::Local, &sig)
                     .map_err(|e| e.to_string())?;
+                super::units::defines(&frameless_name);
                 let compiled = self.compile_frameless(
                     id,
                     frameless_id,
@@ -2646,6 +2733,7 @@ impl JIT {
 
         let code = self.module.get_finalized_function(inner_id);
         self.entry_names.insert(code as usize, inner_name.clone());
+        super::units::entry(code);
 
         // Lets figure out... what we need here
         write_perf_map_entry(code, code_size, &inner_name);
@@ -5910,7 +5998,7 @@ impl FunctionTranslator<'_> {
                 // the id of the instruction.
                 let super_instruction = ctx.builder.ins().load(
                     types::I64,
-                    MemFlagsData::trusted().with_readonly(),
+                    MemFlagsData::trusted().with_readonly(true),
                     closure,
                     // Offset for the RC payload
                     closure_field_offset(offset_of!(ByteCodeLambda, super_instructions)),
@@ -5949,14 +6037,14 @@ impl FunctionTranslator<'_> {
 
                         let rcbox_ptr = ctx.builder.ins().load(
                             types::I64,
-                            MemFlagsData::trusted().with_readonly(),
+                            MemFlagsData::trusted().with_readonly(true),
                             closure,
                             body_exp_offset,
                         );
 
                         let len = ctx.builder.ins().load(
                             types::I64,
-                            MemFlagsData::trusted().with_readonly(),
+                            MemFlagsData::trusted().with_readonly(true),
                             closure,
                             body_exp_offset + 8,
                         );
@@ -7920,7 +8008,7 @@ impl FunctionTranslator<'_> {
     fn inline_pair_car_unboxed(&mut self, value: Value) -> Value {
         self.builder.ins().load(
             types::I128,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             value,
             pair_field_offset(offset_of!(crate::values::lists::Pair, car)),
         )
@@ -7930,7 +8018,7 @@ impl FunctionTranslator<'_> {
         let value = self.unbox_value_to_pointer(value);
         self.builder.ins().load(
             types::I128,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             value,
             pair_field_offset(offset_of!(crate::values::lists::Pair, car)),
         )
@@ -9367,7 +9455,7 @@ impl FunctionTranslator<'_> {
         // pointer; a stale None only misses the JIT fast path).
         let super_instruction = self.builder.ins().load(
             types::I64,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             closure,
             // Offset for the RC payload
             closure_field_offset(offset_of!(ByteCodeLambda, super_instructions)),
@@ -9399,14 +9487,14 @@ impl FunctionTranslator<'_> {
                 // length are immutable after the lambda is constructed.
                 let rcbox_ptr = ctx.builder.ins().load(
                     types::I64,
-                    MemFlagsData::trusted().with_readonly(),
+                    MemFlagsData::trusted().with_readonly(true),
                     closure,
                     body_exp_offset,
                 );
 
                 let len = ctx.builder.ins().load(
                     types::I64,
-                    MemFlagsData::trusted().with_readonly(),
+                    MemFlagsData::trusted().with_readonly(true),
                     closure,
                     body_exp_offset + 8,
                 );
@@ -12533,7 +12621,7 @@ impl FunctionTranslator<'_> {
     fn closure_accepts_arity(&mut self, closure: Value, arity: usize) -> Value {
         let multi = self.builder.ins().load(
             types::I8,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             closure,
             closure_field_offset(offset_of!(ByteCodeLambda, is_multi_arity)),
         );
@@ -12541,7 +12629,7 @@ impl FunctionTranslator<'_> {
 
         let declared = self.builder.ins().load(
             types::I16,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             closure,
             closure_field_offset(offset_of!(ByteCodeLambda, arity)),
         );
@@ -13668,7 +13756,7 @@ impl FunctionTranslator<'_> {
 
         self.builder.ins().load(
             types::I64,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             function,
             closure_field_offset(offset_of!(ByteCodeLambda, captures)),
         )
@@ -13682,7 +13770,7 @@ impl FunctionTranslator<'_> {
 
         let value = self.builder.ins().load(
             types::I128,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted().with_readonly(true),
             capture_pointer,
             index as i32 * std::mem::size_of::<SteelVal>() as i32,
         );
@@ -14056,6 +14144,7 @@ impl FunctionTranslator<'_> {
         let name = name
             .or_else(|| self.names.get(&(id, self.env)).cloned())
             .unwrap_or_else(|| format!("{}_inner", jit_name(id, self.env)));
+        super::units::calls(&name);
 
         let callee = self
             .module

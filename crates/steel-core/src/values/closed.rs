@@ -60,7 +60,7 @@ use crate::{
         SteelString, Syntax,
     },
     steel_vm::vm::BuiltInSignature,
-    values::functions::{body_key, for_each_held_body, ByteCodeLambda, Operand},
+    values::functions::{body_key, with_registry as for_registry, ByteCodeLambda, Operand},
     SteelVal,
 };
 
@@ -77,102 +77,248 @@ use super::{
 #[cfg(feature = "sync")]
 use super::Vector;
 
-/// Frees the global slots of shadowed definitions that no code can refer to
-/// any more. A global is only read or written by instructions naming its
-/// slot, so a slot is live while the body of something that can still run
-/// names it. Bodies are counted rather than traced to, so a function anything
-/// holds, the host or another thread or a continuation, keeps its globals.
+/// Functions an engine interns, which keep nothing alive by themselves: one
+/// is only made again by running a body it was made from (its parents), and
+/// that body names everything it does.
+pub(crate) struct InternedFunctions<'a> {
+    /// Closure prototypes, with the bodies of their parents
+    pub(crate) prototypes: Vec<(&'a ByteCodeLambda, &'a [usize])>,
+    /// Functions without captures, with the bodies of their parents
+    pub(crate) pure_functions: Vec<(&'a Gc<ByteCodeLambda>, &'a [usize])>,
+    /// Functions kept for an explicit compile
+    pub(crate) compiled: Vec<&'a Gc<ByteCodeLambda>>,
+}
+
+/// What a collection found can still run
+pub(crate) struct Liveness {
+    pub(crate) live_bodies: HashSet<usize>,
+    /// Units of compiled code that nothing can run
+    pub(crate) dead_units: HashSet<usize>,
+}
+
+/// Finds the code that can still run, and frees the global slots of shadowed
+/// and lifted definitions that none of it names. A global is only read or
+/// written by instructions naming its slot.
+///
+/// Bodies are counted rather than traced to, so a function anything holds,
+/// the host or another thread or a continuation, is live with everything it
+/// names. References that keep nothing alive by themselves don't count: the
+/// interned functions', the candidate slots', and compiled code's (units).
+/// Liveness then flows from live bodies to the slots they name, the functions
+/// made inside them, and the code compiled for them and everything that code
+/// holds and calls.
 pub struct GlobalSlotRecycler {
     // Slots that nothing has been found naming yet
     candidates: HashSet<usize>,
-    // Bodies looked through already
-    scanned: HashSet<usize>,
     // Candidates found named, whose values have yet to be looked at
     reached: Vec<usize>,
+    // Every candidate found named
+    found: Vec<usize>,
 }
 
 impl GlobalSlotRecycler {
-    /// `pending` is a program compiled but not yet run. `prototypes` and
-    /// `pure_functions` are the interned functions, which keep nothing alive
-    /// by themselves: a closure is only made again by running the body it was
-    /// made from, and that names everything it does.
-    pub fn free_shadowed_rooted_values<'a>(
+    /// `pending` is a program compiled but not yet run
+    pub(crate) fn collect(
         environment: u64,
         roots: &mut [SteelVal],
         symbol_map: &mut SymbolMap,
-        prototypes: impl Iterator<Item = &'a ByteCodeLambda>,
-        pure_functions: impl Iterator<Item = &'a Gc<ByteCodeLambda>>,
+        interned: &InternedFunctions,
+        #[cfg(feature = "jit2")] units: Option<&crate::jit2::units::Units>,
         pending: &[crate::steel_vm::vm::InstructionPointer<[DenseInstruction]>],
-    ) {
-        let candidates: HashSet<usize> = symbol_map
-            .free_list
+    ) -> Liveness {
+        let free_list = &mut symbol_map.free_list;
+        let mut candidates = HashSet::new();
+        let mut survivors = Vec::new();
+        for slot in free_list
             .shadowed_slots
             .drain(..)
-            .chain(symbol_map.free_list.lambda_lifted.drain(..))
-            .filter(|slot| *slot < roots.len())
-            .collect();
-
-        if candidates.is_empty() {
-            return;
+            .chain(free_list.lambda_lifted.drain(..))
+            .chain(free_list.survivors.drain(..))
+        {
+            // Defined by a program that hasn't run yet
+            if slot >= roots.len() {
+                survivors.push(slot);
+            } else {
+                candidates.insert(slot);
+            }
         }
 
-        // References to a body that don't keep it alive
-        let mut weak_references: HashMap<usize, usize> = HashMap::new();
-        for prototype in prototypes {
-            *weak_references
-                .entry(body_key(&prototype.body_exp))
-                .or_default() += 1;
+        // References that keep a function alive only if something else does,
+        // by function: how many, its count, and its body
+        let mut weak_functions: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+        let mut weakly = |function: &Gc<ByteCodeLambda>| {
+            weak_functions
+                .entry(function.as_ptr() as usize)
+                .or_insert((0, Gc::strong_count(function), body_key(&function.body_exp)))
+                .0 += 1;
+        };
+        for (function, _) in &interned.pure_functions {
+            weakly(function);
         }
-
-        // A function that only a candidate slot holds is live only if the
-        // slot is
-        let interned: HashSet<usize> = pure_functions.map(|f| f.as_ptr() as usize).collect();
+        for function in &interned.compiled {
+            weakly(function);
+        }
         for slot in &candidates {
             if let SteelVal::Closure(function) = &roots[*slot] {
-                let in_interner = interned.contains(&(function.as_ptr() as usize)) as usize;
-                if Gc::strong_count(function) == 1 + in_interner {
-                    *weak_references
-                        .entry(body_key(&function.body_exp))
-                        .or_default() += 1;
+                weakly(function);
+            }
+        }
+
+        // Each body made inside another, by the other's
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut weak_references: HashMap<usize, usize> = HashMap::new();
+        for (prototype, parents) in &interned.prototypes {
+            let body = body_key(&prototype.body_exp);
+            *weak_references.entry(body).or_default() += 1;
+            for parent in *parents {
+                children.entry(*parent).or_default().push(body);
+            }
+        }
+        for (function, parents) in &interned.pure_functions {
+            for parent in *parents {
+                children
+                    .entry(*parent)
+                    .or_default()
+                    .push(body_key(&function.body_exp));
+            }
+        }
+
+        // The units of compiled code, by the bodies whose entries are in them,
+        // with the bodies of the functions each holds
+        #[cfg(feature = "jit2")]
+        let mut units_by_body: HashMap<usize, Vec<(usize, u64)>> = HashMap::new();
+        #[cfg(feature = "jit2")]
+        let mut held_bodies: HashMap<usize, Vec<usize>> = HashMap::new();
+        #[cfg(feature = "jit2")]
+        if let Some(units) = units {
+            for (index, unit) in units.iter() {
+                for body in &unit.bodies {
+                    units_by_body
+                        .entry(body.key)
+                        .or_default()
+                        .push((index, body.serial));
                 }
+                let held = held_bodies.entry(index).or_default();
+                unit.for_each_held_function(|function| {
+                    held.push(body_key(&function.body_exp));
+                    weakly(function);
+                });
+            }
+        }
+
+        for (count, strong, body) in weak_functions.values() {
+            if count >= strong {
+                *weak_references.entry(*body).or_default() += 1;
             }
         }
 
         let mut recycler = GlobalSlotRecycler {
             candidates,
-            scanned: HashSet::new(),
             reached: Vec::new(),
+            found: Vec::new(),
         };
 
-        for_each_held_body(environment, |body, references| {
-            if references > weak_references.get(&body_key(body)).copied().unwrap_or(0) {
+        let mut live_bodies: HashSet<usize> = HashSet::new();
+        #[cfg(feature = "jit2")]
+        let mut live_units: HashSet<usize> = HashSet::new();
+
+        for_registry(environment, |view| {
+            let mut bodies: Vec<usize> = view
+                .iter()
+                .filter(|(key, body)| {
+                    body.holders > weak_references.get(key).copied().unwrap_or(0)
+                })
+                .map(|(key, _)| key)
+                .collect();
+
+            for body in pending {
                 recycler.scan(body);
+                bodies.push(body_key(body));
+            }
+
+            #[cfg(feature = "jit2")]
+            let mut units_to_mark: Vec<usize> = Vec::new();
+
+            loop {
+                if let Some(key) = bodies.pop() {
+                    if !live_bodies.insert(key) {
+                        continue;
+                    }
+                    if let Some(registered) = view.get(key) {
+                        if registered.names_environment {
+                            recycler.scan(registered.body);
+                        }
+                        #[cfg(feature = "jit2")]
+                        for (unit, serial) in units_by_body.get(&key).into_iter().flatten() {
+                            if *serial == registered.serial {
+                                units_to_mark.push(*unit);
+                            }
+                        }
+                    }
+                    bodies.extend(children.get(&key).into_iter().flatten());
+                    continue;
+                }
+
+                if let Some(slot) = recycler.reached.pop() {
+                    if let SteelVal::Closure(function) = &roots[slot] {
+                        let key = body_key(&function.body_exp);
+                        if view.get(key).is_none() {
+                            recycler.scan(&function.body_exp);
+                        }
+                        bodies.push(key);
+                    }
+                    continue;
+                }
+
+                #[cfg(feature = "jit2")]
+                if let Some(unit) = units_to_mark.pop() {
+                    if live_units.insert(unit) {
+                        bodies.extend(held_bodies.get(&unit).into_iter().flatten());
+                        if let Some(units) = units {
+                            units_to_mark.extend(units.callees(unit));
+                        }
+                    }
+                    continue;
+                }
+
+                break;
             }
         });
 
-        for body in pending {
-            recycler.scan(body);
-        }
-
-        while let Some(slot) = recycler.reached.pop() {
-            if let SteelVal::Closure(function) = &roots[slot] {
-                recycler.scan(&function.body_exp);
-            }
-        }
+        // Looked at again next time, since what names them can die
+        survivors.extend(recycler.found);
+        survivors.sort_unstable();
+        symbol_map.free_list.survivors = survivors;
 
         // In order, so slots are reused the same way in every process: the set's order isn't,
         // and a boot image's check compares slots. The lowest is reused first.
         let mut freed: Vec<usize> = recycler.candidates.into_iter().collect();
         freed.sort_unstable_by(|a, b| b.cmp(a));
         for index in freed {
+            symbol_map.forget_slot(index);
             symbol_map.free_list.free_list.push(index);
             // Free, until something is defined there again
             roots[index] = crate::env::undefined_global();
         }
+
+        #[cfg(feature = "jit2")]
+        let dead_units = units
+            .into_iter()
+            .flat_map(|units| units.iter())
+            .map(|(index, _)| index)
+            .filter(|index| !live_units.contains(index))
+            .collect();
+        #[cfg(not(feature = "jit2"))]
+        let dead_units = HashSet::new();
+
+        Liveness {
+            live_bodies,
+            dead_units,
+        }
     }
 
     fn scan(&mut self, body: &[DenseInstruction]) {
-        if self.candidates.is_empty() || !self.scanned.insert(body_key(body)) {
+        if self.candidates.is_empty() {
             return;
         }
 
@@ -188,6 +334,7 @@ impl GlobalSlotRecycler {
                 let slot = instruction.payload_size.to_usize();
                 if self.candidates.remove(&slot) {
                     self.reached.push(slot);
+                    self.found.push(slot);
                 }
             }
         }

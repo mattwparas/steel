@@ -194,8 +194,6 @@ fn jit_compile_lambda_impl(
             .copied()
     });
 
-    let closed_globals = closed_globals(ctx);
-
     // For background compilation, capture everything the compile reads from the
     // VM now, when a synchronous compile would read it, so both make the same
     // decisions. The function's own global is still unbound here, which the self
@@ -208,12 +206,15 @@ fn jit_compile_lambda_impl(
             fn_ptr_name,
             globals: sparse_globals_snapshot(ctx, &func.body_exp, maybe_index),
             constants: ctx.thread.constant_map.clone(),
-            closed_globals,
-            jit: Arc::clone(&ctx.thread.jit),
+            closed_globals: sparse_closed_globals(ctx, &func.body_exp, maybe_index),
+            jit: Arc::downgrade(&ctx.thread.jit),
+            environment: ctx.thread.global_env.alive(),
             self_slot: self_slot.is_some(),
         };
         return (func, Some(job));
     }
+
+    let closed_globals = closed_globals(ctx);
 
     // The jit is shared by every engine in the process, so recover the lock if a
     // panic in cranelift poisoned it, otherwise one failed compile breaks every
@@ -268,10 +269,15 @@ pub(crate) struct BackgroundJob {
     arity: u16,
     maybe_index: Option<usize>,
     fn_ptr_name: Option<steel_parser::interner::InternedString>,
-    globals: Vec<SteelVal>,
+    // Only what the body refers to. Thousands of compiles can be queued (each
+    // `Engine::new` queues its stdlib), so a job must not copy whole tables.
+    globals: SparseGlobals,
     constants: crate::compiler::constants::ConstantMap,
     closed_globals: std::collections::HashSet<usize>,
-    jit: Arc<std::sync::Mutex<crate::jit2::cgen::JIT>>,
+    // Engines made from one image share their jit
+    jit: std::sync::Weak<std::sync::Mutex<crate::jit2::cgen::JIT>>,
+    // Gone once the engine that queued it is dropped, and then so is the job
+    environment: std::sync::Weak<()>,
     // Whether the lambda this compiles into is also the target of its self
     // calls (a pure function's slot). False for a closure prototype.
     self_slot: bool,
@@ -328,7 +334,7 @@ fn settle_returned_job(mut queued: QueuedJob) {
 }
 
 /// Drop the finished jobs this thread queued, on this thread.
-fn drop_returned_background_jobs() {
+pub(crate) fn drop_returned_background_jobs() {
     let _ = BACKGROUND_RETURNS.try_with(|(_, receiver)| {
         while let Ok(queued) = receiver.try_recv() {
             settle_returned_job(queued);
@@ -385,13 +391,30 @@ fn is_struct_descriptor(value: &SteelVal) -> bool {
     crate::values::structs::StructTypeDescriptor::from_steelval(value).is_ok()
 }
 
+// The globals a body refers to, out of how many there were
+pub(crate) struct SparseGlobals {
+    len: usize,
+    values: Vec<(usize, SteelVal)>,
+}
+
+impl SparseGlobals {
+    // Every global, `Void` where the body doesn't refer to it
+    fn expand(&self) -> Vec<SteelVal> {
+        let mut globals = vec![SteelVal::Void; self.len];
+        for (index, value) in &self.values {
+            globals[*index] = value.clone();
+        }
+        globals
+    }
+}
+
 fn sparse_globals_snapshot(
     ctx: &VmCore,
     body: &[crate::core::instructions::DenseInstruction],
     own_index: Option<usize>,
-) -> Vec<SteelVal> {
+) -> SparseGlobals {
     let roots = ctx.thread.global_env.roots();
-    let mut globals = vec![SteelVal::Void; roots.len()];
+    let mut values: Vec<(usize, SteelVal)> = Vec::new();
     let mut copy = |index: usize| {
         if let Some(value) = roots.get(index) {
             // A struct type descriptor too, which a mutable struct constructor
@@ -409,8 +432,8 @@ fn sparse_globals_snapshot(
                 SteelVal::Custom(_) => is_struct_descriptor(value),
                 _ => false,
             };
-            if wanted {
-                globals[index] = value.clone();
+            if wanted && !values.iter().any(|(at, _)| *at == index) {
+                values.push((index, value.clone()));
             }
         }
     };
@@ -420,7 +443,25 @@ fn sparse_globals_snapshot(
     if let Some(index) = own_index {
         copy(index);
     }
-    globals
+    SparseGlobals {
+        len: roots.len(),
+        values,
+    }
+}
+
+// The closed globals among those a body refers to
+fn sparse_closed_globals(
+    ctx: &VmCore,
+    body: &[crate::core::instructions::DenseInstruction],
+    own_index: Option<usize>,
+) -> std::collections::HashSet<usize> {
+    let compiler = ctx.thread.compiler.read();
+    let closed = &compiler.symbol_map.closed_globals;
+    body.iter()
+        .map(|instruction| instruction.payload_size.to_usize())
+        .chain(own_index)
+        .filter(|index| closed.contains(index))
+        .collect()
 }
 
 // Entry points installed in the background, keyed by body address, which a
@@ -433,6 +474,20 @@ steel_parser::process_state! {
     static BACKGROUND_ENTRIES: std::sync::LazyLock<
         std::sync::RwLock<rustc_hash::FxHashMap<usize, usize>>,
     > = std::sync::LazyLock::new(Default::default);
+}
+
+/// Forgets the entries of freed code, so a later body at the same address
+/// isn't given one
+pub(crate) fn forget_background_entries(retired: &[crate::jit2::units::CodeUnit]) {
+    let entries: std::collections::HashSet<usize> =
+        retired.iter().filter_map(|unit| unit.entry).collect();
+    if entries.is_empty() {
+        return;
+    }
+    BACKGROUND_ENTRIES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, entry| !entries.contains(entry));
 }
 
 /// The entry point for a lambda whose body was patched to enter native code
@@ -470,7 +525,7 @@ steel_parser::process_state! {
     static INTERPRETER_WAITING_ON_JIT: AtomicUsize = AtomicUsize::new(0);
 }
 
-fn lock_jit_for_interpreter(
+pub(crate) fn lock_jit_for_interpreter(
     jit: &std::sync::Mutex<crate::jit2::cgen::JIT>,
 ) -> std::sync::MutexGuard<'_, crate::jit2::cgen::JIT> {
     INTERPRETER_WAITING_ON_JIT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -539,14 +594,40 @@ pub(crate) fn submit_background_job(job: BackgroundJob, lambda: &Gc<ByteCodeLamb
     }
 }
 
+/// Compiles waiting for the background worker
+pub(crate) fn queued_background_jobs() -> usize {
+    BACKGROUND_QUEUE.get().map_or(0, |queue| queue.len())
+}
+
+#[cfg(test)]
+steel_parser::process_state! {
+    #[state(Runtime)]
+    // Compiles the worker skipped, for tests
+    pub(crate) static SKIPPED_BACKGROUND_JOBS: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+}
+
 fn run_background_job(queued: &mut QueuedJob) {
     let QueuedJob { job, lambda, .. } = queued;
+
+    // Nothing else can call it, like the functions of an engine dropped
+    // while its compiles were queued. A count read here can be high, never low.
+    if Gc::strong_count(lambda) == 1 || job.environment.strong_count() == 0 {
+        #[cfg(test)]
+        SKIPPED_BACKGROUND_JOBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
 
     while INTERPRETER_WAITING_ON_JIT.load(core::sync::atomic::Ordering::Acquire) != 0 {
         std::thread::yield_now();
     }
 
-    let jit = Arc::clone(&job.jit);
+    // Its engine is gone
+    let Some(jit) = job.jit.upgrade() else {
+        #[cfg(test)]
+        SKIPPED_BACKGROUND_JOBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    };
     let guard = jit.lock().unwrap_or_else(|e| e.into_inner());
     compile_and_install(job, lambda, guard);
 }
@@ -561,7 +642,7 @@ fn compile_and_install(
         core::mem::take(&mut job.name),
         job.arity,
         &lambda.body_exp,
-        &job.globals,
+        &job.globals.expand(),
         &job.constants,
         job.maybe_index,
         job.self_slot.then_some(&*lambda),
@@ -649,8 +730,9 @@ pub(crate) fn jit_compile_received(
         // The compiler's map is where the constants were added. The thread's
         // belongs to the running program.
         constants: ctx.thread.compiler.read().constant_map.clone(),
-        closed_globals: closed_globals(ctx),
-        jit: Arc::clone(&ctx.thread.jit),
+        closed_globals: sparse_closed_globals(ctx, &lambda.body_exp, own_index),
+        jit: Arc::downgrade(&ctx.thread.jit),
+        environment: ctx.thread.global_env.alive(),
         self_slot: own_index.is_some(),
     };
 
@@ -731,6 +813,8 @@ pub(crate) fn jit_compile_two(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Res
 
                     func.body_exp = InstructionPointer::from(instructions);
                     crate::values::functions::register_body(&func.body_exp);
+                    // The entry went in with the body before this one
+                    crate::jit2::units::entry_installed(fn_pointer, &func.body_exp);
 
                     let return_func = Gc::new(func);
                     ctx.thread
@@ -809,6 +893,8 @@ pub(crate) fn jit_compile(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
 
         func.body_exp = InstructionPointer::from(instructions);
         crate::values::functions::register_body(&func.body_exp);
+        // The entry went in with the body before this one
+        crate::jit2::units::entry_installed(fn_pointer, &func.body_exp);
 
         let return_func = Gc::new(func);
         ctx.thread

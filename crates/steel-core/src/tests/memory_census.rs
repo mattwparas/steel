@@ -3,6 +3,10 @@
 //
 //   cargo nextest run -p steel-core --lib --features ... memory_census \
 //       --run-ignored only --no-capture
+//
+// `census_fresh_engines` makes `CENSUS_ENGINES` engines (200), reporting every
+// `CENSUS_EVERY`. A report waits for the background compiler, so reporting
+// often hides a queue that falls behind.
 
 use crate::rvals::SteelVal;
 use crate::steel_vm::engine::Engine;
@@ -22,7 +26,22 @@ fn rss_kib() -> usize {
         .map_or(0, |pages| pages * 4)
 }
 
+// Resident memory once the allocator has returned what it can
+fn trimmed_rss_kib() -> usize {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    rss_kib()
+}
+
 fn report(engine: &mut Engine, label: &str, round: usize) {
+    eprintln!(
+        "QUEUE {label:>10} round {round:>5} | queued {:>6} skipped {:>6} | rss MiB {:>5}",
+        crate::steel_vm::vm::jit::queued_background_jobs(),
+        crate::steel_vm::vm::jit::SKIPPED_BACKGROUND_JOBS.load(core::sync::atomic::Ordering::Relaxed),
+        rss_kib() / 1024,
+    );
     let _ = engine.compile_and_run_raw_program("(#%jit-drain)".to_string());
     let holders = crate::values::functions::body_holders();
     let live_bodies = holders.values().filter(|count| **count > 0).count();
@@ -36,10 +55,16 @@ fn report(engine: &mut Engine, label: &str, round: usize) {
     let compiler = engine.virtual_machine.compiler.read();
     let free_list = &compiler.symbol_map.free_list;
     let (closures, pure, spans) = engine.virtual_machine.function_interner.census();
+    let units = engine
+        .virtual_machine
+        .jit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unit_census();
     eprintln!(
         "CENSUS {label:>10} round {round:>5} | globals {:>6} free {:>4} pending {:>5} | \
          closures {:>5} pure {:>5} spans {:>5} | bodies {:>6} live {:>6} | \
-         compiles {:>6} code KiB {:>7} dead KiB {:>7} | rss MiB {:>5}",
+         compiles {:>6} code KiB {:>7} dead KiB {:>7} | units {:>6} unit KiB {:>7} pages KiB {:>7} now KiB {:>7} | rss MiB {:>5} trimmed {:>5}",
         compiler.symbol_map.len(),
         free_list.free_list.len(),
         free_list.shadowed_slots.len() + free_list.lambda_lifted.len(),
@@ -51,7 +76,12 @@ fn report(engine: &mut Engine, label: &str, round: usize) {
         compiles.len(),
         code_pages * 4,
         dead_pages * 4,
+        units.units,
+        units.bytes / 1024,
+        units.pages * 4,
+        crate::jit2::memory::code_bytes() / 1024,
         rss_kib() / 1024,
+        trimmed_rss_kib() / 1024,
     );
 }
 
@@ -125,14 +155,22 @@ fn census_new_names() {
 #[ignore]
 fn census_fresh_engines() {
     let mut keep = Engine::new();
-    for round in 0..=200 {
+    let engines = std::env::var("CENSUS_ENGINES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(200);
+    let every = std::env::var("CENSUS_EVERY")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or((engines / 4).max(1));
+    for round in 0..=engines {
         let mut engine = Engine::new();
         run(
             &mut engine,
             &format!("(define (f x) (+ x {round})) (map f (list 1 2 3))"),
         );
         drop(engine);
-        if round % 50 == 0 {
+        if round % every == 0 {
             report(&mut keep, "engines", round);
         }
     }

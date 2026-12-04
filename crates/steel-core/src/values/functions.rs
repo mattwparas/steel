@@ -543,10 +543,13 @@ struct BodyRegistry {
     // Size at which dead bodies are next dropped, so the registry doesn't keep
     // them alive when the recycler never runs.
     prune_at: usize,
+    next_serial: u64,
 }
 
 struct Registered {
     body: InstructionPointer<[DenseInstruction]>,
+    // Tells this body from a later one at the same address
+    serial: u64,
     // The environments whose globals the body's instructions name, or none
     // for a body made outside of any, which could be run in each.
     environments: Option<Vec<u64>>,
@@ -569,6 +572,7 @@ steel_parser::process_state! {
                 bodies: HashMap::new(),
                 parents: HashMap::new(),
                 prune_at: 1024,
+                next_serial: 0,
             })
         });
 }
@@ -600,19 +604,22 @@ pub(crate) fn body_key(body: &[DenseInstruction]) -> usize {
     body.as_ptr() as usize
 }
 
-fn register(body: &InstructionPointer<[DenseInstruction]>, environment: Option<u64>) {
+fn register(body: &InstructionPointer<[DenseInstruction]>, environment: Option<u64>) -> Option<u64> {
     if body.is_empty() {
-        return;
+        return None;
     }
 
     let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    let serial = registry.next_serial;
     let entry = registry
         .bodies
         .entry(body_key(body))
         .or_insert_with(|| Registered {
             body: InstructionPointer::clone(body),
+            serial,
             environments: Some(Vec::new()),
         });
+    let serial = entry.serial;
 
     match (environment, &mut entry.environments) {
         (Some(environment), Some(environments)) => {
@@ -624,19 +631,112 @@ fn register(body: &InstructionPointer<[DenseInstruction]>, environment: Option<u
         (Some(_), None) => {}
     }
 
+    if serial == registry.next_serial {
+        registry.next_serial += 1;
+    }
+
     if registry.bodies.len() >= registry.prune_at {
         registry.prune();
     }
+
+    Some(serial)
 }
 
-/// Registers a new body, as belonging to the environment of the code running
-pub(crate) fn register_body(body: &InstructionPointer<[DenseInstruction]>) {
-    register(body, CURRENT_ENVIRONMENT.with(|current| current.get()));
+/// Registers a new body, as belonging to the environment of the code running,
+/// and returns its serial
+pub(crate) fn register_body(body: &InstructionPointer<[DenseInstruction]>) -> Option<u64> {
+    register(body, CURRENT_ENVIRONMENT.with(|current| current.get()))
 }
 
 /// Registers a body that can be run in any environment
 pub(crate) fn register_body_anywhere(body: &InstructionPointer<[DenseInstruction]>) {
     register(body, None);
+}
+
+/// The serial of `body`, registering it as the current environment's if it
+/// isn't yet. A registered body keeps the environments it has.
+pub(crate) fn body_serial_registering(body: &InstructionPointer<[DenseInstruction]>) -> Option<u64> {
+    if let Some(entry) = BODIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bodies
+        .get(&body_key(body))
+    {
+        return Some(entry.serial);
+    }
+    register_body(body)
+}
+
+/// The serial of the body registered at `key`, which tells it from a later
+/// body at the same address
+pub(crate) fn body_serial(key: usize) -> Option<u64> {
+    BODIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bodies
+        .get(&key)
+        .map(|entry| entry.serial)
+}
+
+/// A registered body, as a collection sees it
+pub(crate) struct RegisteredBody<'a> {
+    pub(crate) body: &'a [DenseInstruction],
+    pub(crate) serial: u64,
+    /// References to it, the registry's not counted. They can read high, never
+    /// low.
+    pub(crate) holders: usize,
+    /// Whether its instructions can name the collecting environment's globals
+    pub(crate) names_environment: bool,
+}
+
+/// The registry, seen from one environment
+pub(crate) struct RegistryView<'a> {
+    registry: &'a BodyRegistry,
+    lineage: Vec<u64>,
+}
+
+impl<'a> RegistryView<'a> {
+    fn view(&self, entry: &'a Registered) -> RegisteredBody<'a> {
+        RegisteredBody {
+            body: &entry.body,
+            serial: entry.serial,
+            holders: InstructionPointer::strong_count(&entry.body) - 1,
+            names_environment: entry.environments.as_ref().map_or(true, |environments| {
+                environments.iter().any(|e| self.lineage.contains(e))
+            }),
+        }
+    }
+
+    pub(crate) fn get(&self, key: usize) -> Option<RegisteredBody<'a>> {
+        self.registry.bodies.get(&key).map(|entry| self.view(entry))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, RegisteredBody<'a>)> + '_ {
+        self.registry
+            .bodies
+            .iter()
+            .map(|(key, entry)| (*key, self.view(entry)))
+    }
+}
+
+/// Calls `f` with the registry, dead bodies dropped first, as seen from
+/// `environment`. Nothing can be registered meanwhile.
+pub(crate) fn with_registry<T>(environment: u64, f: impl FnOnce(&RegistryView) -> T) -> T {
+    let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    registry.prune();
+
+    let mut lineage = vec![environment];
+    while let Some(parent) = registry.parents.get(lineage.last().unwrap()) {
+        if lineage.contains(parent) {
+            break;
+        }
+        lineage.push(*parent);
+    }
+
+    f(&RegistryView {
+        registry: &registry,
+        lineage,
+    })
 }
 
 /// `copy` holds the functions `original` did
@@ -701,6 +801,9 @@ impl ByteCodeLambda {
     #[cfg(feature = "jit2")]
     #[inline]
     pub(crate) fn set_super_instructions(&mut self, pointer: Option<JitFnPointer>) {
+        if let Some(pointer) = pointer {
+            crate::jit2::units::entry_installed(pointer, &self.body_exp);
+        }
         self.super_instructions.store(pointer);
     }
 
@@ -709,6 +812,7 @@ impl ByteCodeLambda {
     #[cfg(feature = "jit2")]
     #[inline]
     pub(crate) fn install_super_instructions(&self, pointer: JitFnPointer) {
+        crate::jit2::units::entry_installed(pointer, &self.body_exp);
         self.super_instructions.store(Some(pointer));
     }
 
