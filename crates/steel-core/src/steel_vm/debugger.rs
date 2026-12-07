@@ -1360,3 +1360,111 @@ pub(crate) fn line_locations(
     found.sort_unstable();
     found
 }
+
+#[cfg(feature = "memory-profile")]
+// A global function's name for people: without its module's prefix and the
+// marks the compiler adds, a lifted lambda as `λ`, and a function closure
+// lifting made from `f` as `f`
+fn function_display_name(name: &str) -> String {
+    let name = global_display_name(name);
+    let name = name.trim_start_matches('#');
+    if name.trim_start_matches('_').starts_with("lifted_pure_function") {
+        return "λ".to_string();
+    }
+    let name = match name.split_once("-closure-lifting-") {
+        Some((made_from, _)) => made_from,
+        None => name,
+    };
+    demangle(name)
+}
+
+#[cfg(feature = "memory-profile")]
+/// A frame of the running code, cheap to take: its function (`None` for top
+/// level code) and where in it. For a memory profile's samples.
+pub(crate) type RawFrame = (Option<u32>, Option<Span>);
+
+#[cfg(feature = "memory-profile")]
+/// The running code's frames, innermost first, at most `depth`: what
+/// `Stop::frames` finds, without names or variables
+pub(crate) fn raw_stack(ctx: &VmCore, depth: usize) -> Vec<RawFrame> {
+    let frames = &ctx.thread.stack_frames;
+    let in_top_frame = frames.last().is_some_and(|top| {
+        core::ptr::eq(ctx.instructions.as_ptr(), top.function.body_exp.as_ptr())
+    });
+    let outermost = ctx.thread.native_entries.len() <= 1;
+    let mut found = Vec::with_capacity(depth.min(frames.len() + 2));
+    if !in_top_frame {
+        found.push((None, ctx.root_spans.get(ctx.ip).copied()));
+    }
+    for index in (0..frames.len()).rev() {
+        if found.len() >= depth {
+            return found;
+        }
+        let function = &frames[index].function;
+        let at = match frames.get(index + 1) {
+            None => in_top_frame.then_some(ctx.ip),
+            Some(next) => (next.ip as usize).checked_sub(1),
+        };
+        let span = at.and_then(|ip| {
+            ctx.thread
+                .function_interner
+                .spans
+                .get(&function.id)
+                .and_then(|spans| spans.get(ip).copied())
+        });
+        found.push((Some(function.id), span));
+    }
+    if in_top_frame && outermost && found.len() < depth {
+        if let Some(first) = frames.first().filter(|first| first.ip > 0) {
+            let span = ctx.root_spans.get(first.ip as usize - 1).copied();
+            found.push((None, span));
+        }
+    }
+    found
+}
+
+#[cfg(feature = "memory-profile")]
+/// Frames as text, `name (file:line)`, for the engine running `ctx`.
+/// Functions it doesn't know show by number.
+pub(crate) fn describe_stacks(ctx: &VmCore, stacks: &[&[RawFrame]]) -> Vec<Vec<String>> {
+    let compiler = ctx.thread.compiler.read();
+    let sources = &compiler.sources;
+    let names = function_names(ctx, compiler.symbol_map.values());
+    let mut lines: FxHashMap<Span, String> = FxHashMap::default();
+    let mut describe = |(function, span): &RawFrame| {
+        let name = match function {
+            None => "top level".to_string(),
+            Some(id) => compiler
+                .debug_info
+                .get(id)
+                .and_then(|table| table.name.as_ref())
+                .map(|binder| display_name(binder, sources).0)
+                .or_else(|| names.get(id).map(|name| function_display_name(name)))
+                .unwrap_or_else(|| format!("#<function {id}>")),
+        };
+        let place = span.and_then(|span| {
+            lines
+                .entry(span)
+                .or_insert_with(|| {
+                    location(sources, span).map_or_else(String::new, |at| {
+                        let file = at
+                            .path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map_or_else(|| "?".to_string(), |f| f.to_string_lossy().into_owned());
+                        format!("{file}:{}", at.line)
+                    })
+                })
+                .clone()
+                .into()
+        });
+        match place {
+            Some(place) if !place.is_empty() => format!("{name} ({place})"),
+            _ => name,
+        }
+    };
+    stacks
+        .iter()
+        .map(|stack| stack.iter().map(&mut describe).collect())
+        .collect()
+}

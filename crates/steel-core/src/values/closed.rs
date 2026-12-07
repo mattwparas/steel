@@ -3481,6 +3481,29 @@ pub(crate) fn memory_limit_exceeded(_: usize) {
     });
 }
 
+/// A memory profile's sample hook: asks the Steel code this thread is
+/// running, if any, to record its stack at its next safepoint. Runs inside
+/// the allocator.
+#[cfg(feature = "memory-profile")]
+pub(crate) fn profile_sample_taken() -> bool {
+    MY_RUNNING
+        .try_with(|current| {
+            let Ok(current) = current.try_borrow() else {
+                return false;
+            };
+            let Some((_, state)) = current.as_ref() else {
+                return false;
+            };
+            let thread = state.thread.load(Ordering::SeqCst);
+            if thread.is_null() {
+                return false;
+            }
+            unsafe { crate::steel_vm::vm::profile_sample_taken(thread) };
+            true
+        })
+        .unwrap_or(false)
+}
+
 // Whether every other thread was seen at a safepoint, not running, or gone.
 //
 // Jitted code reads a cell without its lock, and between loading a value and

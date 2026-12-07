@@ -125,6 +125,8 @@ pub struct HeapSnapshot {
     pub edges: Vec<Edge>,
     /// Each global slot's name, where known
     pub global_names: Vec<String>,
+    /// The field names of each struct kind, by kind
+    pub field_names: HashMap<u32, Vec<String>>,
 }
 
 // Gathers the roots, grouped by kind
@@ -156,6 +158,7 @@ pub(crate) struct Walker {
     // end have exactly one reference from the walk
     values: Vec<SteelVal>,
     edges: Vec<Edge>,
+    field_names: HashMap<u32, Vec<String>>,
     // The node whose children are being visited, and the next edge's label
     from: u32,
     label: Label,
@@ -177,6 +180,7 @@ impl Walker {
             }],
             values: vec![SteelVal::Void],
             edges: Vec::new(),
+            field_names: HashMap::new(),
             from: ROOT,
             label: Label::Other,
             bytes: 0,
@@ -236,6 +240,7 @@ impl Walker {
             nodes: self.nodes,
             edges: self.edges,
             global_names,
+            field_names: self.field_names,
         };
         (snapshot, self.values)
     }
@@ -248,6 +253,14 @@ impl Walker {
         self.kinds.push(kind.to_string());
         self.kind_ids.insert(kind.to_string(), id);
         id
+    }
+
+    // Keeps the field names of the struct being visited, once for its kind
+    fn note_fields(&mut self, descriptor: crate::values::structs::StructTypeDescriptor) {
+        let kind = self.nodes[self.from as usize].kind;
+        if !self.field_names.contains_key(&kind) {
+            self.field_names.insert(kind, descriptor.field_names());
+        }
     }
 
     // Visits a child of the node being visited
@@ -541,11 +554,13 @@ impl BreadthFirstSearchSteelValVisitor for Walker {
     }
     fn visit_reference_value(&mut self, _: Gc<OpaqueReference<'static>>) {}
     fn visit_steel_struct(&mut self, steel_struct: StructRef) {
+        self.note_fields(steel_struct.descriptor());
         for (i, field) in steel_struct.fields().iter().enumerate() {
             self.child(Label::Field(i as u32), field.clone());
         }
     }
     fn visit_mutable_struct(&mut self, steel_struct: MutableStructRef) {
+        self.note_fields(steel_struct.descriptor());
         // The world is stopped, as when the marker reads them
         for (i, field) in unsafe { steel_struct.cell().fields_unlocked() }
             .iter()
@@ -618,6 +633,18 @@ impl HeapSnapshot {
         }
     }
 
+    /// How an edge reads in a path: as `describe`, with a struct's field by
+    /// its name
+    pub fn describe_edge(&self, edge: &Edge) -> String {
+        if let Label::Field(i) = edge.label {
+            let kind = self.nodes[edge.from as usize].kind;
+            if let Some(name) = self.field_names.get(&kind).and_then(|names| names.get(i as usize)) {
+                return format!(".{name}");
+            }
+        }
+        self.describe(edge.label)
+    }
+
     // Each node's first edge, and the edges sorted by where they start
     fn adjacency(&self) -> (Vec<u32>, Vec<Edge>) {
         let mut edges = self.edges.clone();
@@ -632,13 +659,21 @@ impl HeapSnapshot {
         (first, edges)
     }
 
-    /// A shortest path from the roots to `node`, as the edges taken
+    /// A shortest path from the roots to `node`, as the edges taken. Through
+    /// compiled code's constants only if nothing else reaches it: a literal
+    /// the program also keeps somewhere is shown where it keeps it.
     pub fn path_to(&self, node: u32) -> Option<Vec<Edge>> {
         self.path_avoiding(node, |_| false)
     }
 
     /// As `path_to`, not taking the edges `skip` picks
     pub fn path_avoiding(&self, node: u32, skip: impl Fn(&Edge) -> bool) -> Option<Vec<Edge>> {
+        let constant = |edge: &Edge| matches!(edge.label, Label::Root(RootKind::Constant, _));
+        self.shortest_path(node, |edge| skip(edge) || constant(edge))
+            .or_else(|| self.shortest_path(node, &skip))
+    }
+
+    fn shortest_path(&self, node: u32, skip: impl Fn(&Edge) -> bool) -> Option<Vec<Edge>> {
         let (first, edges) = self.adjacency();
         let mut via: Vec<Option<Edge>> = vec![None; self.nodes.len()];
         let mut seen = vec![false; self.nodes.len()];
@@ -671,7 +706,7 @@ impl HeapSnapshot {
 
     /// A path as text: `global points ▸ [3] ▸ field 0`
     pub fn describe_path(&self, path: &[Edge]) -> Vec<String> {
-        path.iter().map(|edge| self.describe(edge.label)).collect()
+        path.iter().map(|edge| self.describe_edge(edge)).collect()
     }
 
     /// Each node's immediate dominator and retained size: what freeing it
@@ -797,6 +832,44 @@ impl HeapSnapshot {
     }
 }
 
+/// How a kind changed between two snapshots
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CensusDelta {
+    pub kind: String,
+    pub count: isize,
+    pub bytes: isize,
+}
+
+impl HeapSnapshot {
+    /// What changed since `before`, by kind: the kinds that grew or shrank,
+    /// most bytes first. By kind and not by object, since addresses are used
+    /// again once freed.
+    pub fn compare(&self, before: &HeapSnapshot) -> Vec<CensusDelta> {
+        let mut rows: HashMap<&str, (isize, isize)> = HashMap::new();
+        for row in &self.census {
+            let entry = rows.entry(&row.kind).or_default();
+            entry.0 += row.count as isize;
+            entry.1 += row.bytes as isize;
+        }
+        for row in &before.census {
+            let entry = rows.entry(&row.kind).or_default();
+            entry.0 -= row.count as isize;
+            entry.1 -= row.bytes as isize;
+        }
+        let mut deltas: Vec<CensusDelta> = rows
+            .into_iter()
+            .filter(|(_, (count, bytes))| *count != 0 || *bytes != 0)
+            .map(|(kind, (count, bytes))| CensusDelta {
+                kind: kind.to_string(),
+                count,
+                bytes,
+            })
+            .collect();
+        deltas.sort_by(|a, b| b.bytes.abs().cmp(&a.bytes.abs()).then(a.kind.cmp(&b.kind)));
+        deltas
+    }
+}
+
 impl HeapSnapshot {
     /// Writes the snapshot in Chrome's `.heapsnapshot` format, which the
     /// DevTools Memory tab loads: summary, containment, retainers, dominators.
@@ -841,8 +914,8 @@ impl HeapSnapshot {
             let to = edge.to as usize * NODE_FIELDS;
             match edge.label {
                 Label::Element(i) => edge_values.extend([1, i as usize, to]),
-                label => {
-                    let name = string(self.describe(label));
+                _ => {
+                    let name = string(self.describe_edge(edge));
                     edge_values.extend([2, name, to]);
                 }
             }
@@ -951,6 +1024,33 @@ mod tests {
             .unwrap();
         assert_eq!(g.describe_path(&path), ["global g1", "[0]", "[1]"]);
         assert!(g.path_avoiding(4, |e| e.from == ROOT).is_none());
+    }
+
+    #[test]
+    fn fields_by_name_and_constants_last() {
+        let mut g = graph(3, &[1], &[]);
+        // 1 is a struct whose field 1 holds 2; a constant also holds 2
+        g.edges.push(Edge {
+            from: 1,
+            to: 2,
+            label: Label::Field(1),
+        });
+        g.edges.push(Edge {
+            from: ROOT,
+            to: 2,
+            label: Label::Root(RootKind::Constant, 0),
+        });
+        g.edges.push(Edge {
+            from: ROOT,
+            to: 3,
+            label: Label::Root(RootKind::Constant, 1),
+        });
+        g.field_names.insert(1, vec!["name".into(), "inventory".into()]);
+        let path = g.path_to(2).unwrap();
+        assert_eq!(g.describe_path(&path), ["global g1", ".inventory"]);
+        // Only a constant reaches 3
+        let path = g.path_to(3).unwrap();
+        assert_eq!(g.describe_path(&path), ["constant #1"]);
     }
 
     #[test]

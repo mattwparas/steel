@@ -100,7 +100,7 @@ fn the_profile_names_each_module_and_stage() {
     assert!(!sites.is_empty());
     assert!(sites
         .iter()
-        .all(|site| !site.frames.iter().any(|f| f.contains("memory_profile"))));
+        .all(|site| !site.frames.iter().any(|f| f.contains("memory_profile::imp"))));
     assert!(
         sites
             .iter()
@@ -317,7 +317,7 @@ fn heap_paths_and_references_from_outside() {
         SteelVal::ListV(steps) => steps.iter().map(|s| s.to_string()).collect(),
         other => panic!("{other}"),
     };
-    assert_eq!(path, ["\"global table\"", "\"value\"", "\"[1]\"", "\"field 1\""]);
+    assert_eq!(path, ["\"global table\"", "\"value\"", "\"[1]\"", "\".y\""]);
     // Nothing but the call reaches a fresh value
     assert_eq!(result[1], SteelVal::BoolV(false));
 
@@ -451,4 +451,146 @@ fn an_engine_costs_its_budget_little() {
     for (which, live) in [("first", first), ("later", later)] {
         assert!(live < 4 << 20, "the {which} engine cost {} KiB", live >> 10);
     }
+}
+
+// Samples are charged to the Steel code that was running
+#[test]
+#[cfg(feature = "memory-profile")]
+fn samples_name_the_steel_code_that_allocated() {
+    let mut engine = Engine::new();
+    let values = engine
+        .compile_and_run_raw_program(
+            "(require \"steel/memory\")
+             (struct sampled-point (x y))
+             (define (build-sampled n acc)
+               (if (= n 0) acc (build-sampled (- n 1) (cons (sampled-point n n) acc))))
+             (memory-profile-start! 4096)
+             (define kept (build-sampled 20000 '()))
+             (define sites (memory-profile-sites 4))
+             (memory-profile-stop!)
+             sites"
+                .to_string(),
+        )
+        .unwrap();
+    let SteelVal::ListV(sites) = values.last().unwrap() else {
+        panic!("{values:?}");
+    };
+    let field = |row: &SteelVal, key: &str| {
+        let SteelVal::HashMapV(row) = row else { panic!() };
+        row.get(&SteelVal::SymbolV(key.into())).cloned().unwrap()
+    };
+    let named: Vec<(String, isize)> = sites
+        .iter()
+        .map(|site| {
+            let SteelVal::ListV(frames) = field(site, "frames") else { panic!() };
+            let frames = frames.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" ");
+            let SteelVal::IntV(live) = field(site, "live") else { panic!() };
+            (frames, live)
+        })
+        .collect();
+    // About 20,000 structs and pairs; sampled every 4 KiB, estimated
+    let built: isize = named
+        .iter()
+        .filter(|(frames, _)| frames.contains("build-sampled"))
+        .map(|(_, live)| live)
+        .sum();
+    assert!(built > 1 << 20, "{named:?}");
+}
+
+// What each era made and still holds, and live bytes over time
+#[test]
+#[cfg(feature = "memory-profile")]
+fn eras_and_the_timeline() {
+    let mut engine = Engine::new();
+    let values = engine
+        .compile_and_run_raw_program(
+            "(require \"steel/memory\")
+             (struct era-point (x y))
+             (define (build-era-a n acc)
+               (if (= n 0) acc (build-era-a (- n 1) (cons (era-point n n) acc))))
+             (define (build-era-b n acc)
+               (if (= n 0) acc (build-era-b (- n 1) (cons (era-point n n) acc))))
+             (memory-profile-start! 4096)
+             (define a (build-era-a 10000 '()))
+             (define era (memory-profile-era!))
+             (define b (build-era-b 10000 '()))
+             (define sites (memory-profile-sites 4))
+             (define profile (memory-profile))
+             (memory-profile-stop!)
+             (list era sites profile)"
+                .to_string(),
+        )
+        .unwrap();
+    let SteelVal::ListV(result) = values.last().unwrap() else {
+        panic!("{values:?}");
+    };
+    assert_eq!(result[0], SteelVal::IntV(1));
+    let field = |row: &SteelVal, key: &str| {
+        let SteelVal::HashMapV(row) = row else { panic!() };
+        row.get(&SteelVal::SymbolV(key.into())).cloned().unwrap()
+    };
+    // The eras of the sites that name each builder
+    let eras_of = |name: &str| -> Vec<isize> {
+        let SteelVal::ListV(sites) = &result[1] else { panic!() };
+        let mut eras = Vec::new();
+        for site in sites.iter() {
+            let SteelVal::ListV(frames) = field(site, "frames") else { panic!() };
+            if !frames.iter().any(|f| f.to_string().contains(name)) {
+                continue;
+            }
+            let SteelVal::ListV(by_era) = field(site, "by-era") else { panic!() };
+            for pair in by_era.iter() {
+                let SteelVal::Pair(pair) = pair else { panic!() };
+                if let SteelVal::IntV(era) = pair.car() {
+                    eras.push(era);
+                }
+            }
+        }
+        eras.sort();
+        eras.dedup();
+        eras
+    };
+    assert_eq!(eras_of("build-era-a"), [0]);
+    assert_eq!(eras_of("build-era-b"), [1]);
+
+    let profile = &result[2];
+    assert_eq!(field(profile, "era"), SteelVal::IntV(1));
+    let SteelVal::ListV(timeline) = field(profile, "timeline") else { panic!() };
+    let points: Vec<(isize, isize)> = timeline
+        .iter()
+        .map(|p| {
+            let SteelVal::Pair(p) = p else { panic!() };
+            match (p.car(), p.cdr()) {
+                (SteelVal::IntV(ms), SteelVal::IntV(bytes)) => (ms, bytes),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert!(points.len() >= 2, "{points:?}");
+    assert!(points.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert!(points.last().unwrap().1 > 0);
+}
+
+// The host's view: a snapshot outside any run, and what changed between two
+#[test]
+fn snapshots_from_the_host_and_what_changed() {
+    let mut engine = Engine::new();
+    engine
+        .compile_and_run_raw_program("(struct compared-point (x y)) (define kept '())".to_string())
+        .unwrap();
+    let before = engine.heap_snapshot();
+    engine
+        .compile_and_run_raw_program(
+            "(set! kept (map (lambda (i) (compared-point i i)) (range 0 1000)))".to_string(),
+        )
+        .unwrap();
+    let after = engine.heap_snapshot();
+    let changed = after.compare(&before);
+    let points = changed
+        .iter()
+        .find(|row| row.kind == "struct:compared-point")
+        .unwrap_or_else(|| panic!("{changed:?}"));
+    assert_eq!(points.count, 1000);
+    assert!(points.bytes > 0);
+    assert!(before.compare(&before).is_empty());
 }

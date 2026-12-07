@@ -804,6 +804,26 @@ const MEMORY_EXHAUSTED: u8 = 16;
 // A thread that is debugging has breakpoints or a step to watch for, so the
 // debugger looks at each instruction before it runs
 const DEBUG_CHECK: u8 = 32;
+// A memory profile sampled an allocation this thread made: the next safepoint
+// records the Steel code running (`memory_profile`)
+#[cfg(feature = "memory-profile")]
+const PROFILE_SAMPLE: u8 = 64;
+
+/// Called from inside the allocator, as `memory_exhausted`: asks the thread to
+/// record its stack at its next safepoint. Must not allocate or lock.
+#[cfg(feature = "memory-profile")]
+pub(crate) unsafe fn profile_sample_taken(thread: *mut SteelThread) {
+    let flags = &*core::ptr::addr_of!((*thread).synchronizer.state.flags);
+    flags.fetch_or(PROFILE_SAMPLE, AtomicOrdering::SeqCst);
+    #[cfg(feature = "jit2")]
+    {
+        let limit = core::ptr::addr_of_mut!((*thread).native_stack_limit);
+        core::sync::atomic::AtomicUsize::from_ptr(limit).store(
+            crate::values::closed::CHECK_IN_STACK_LIMIT,
+            AtomicOrdering::SeqCst,
+        );
+    }
+}
 
 /// Called from inside the allocator, on the thread whose allocation took its
 /// budget over the limit, with the thread it is running: asks it to stop at
@@ -2962,6 +2982,16 @@ impl<'a> VmCore<'a> {
                 crate::steel_vm::debugger::check(self);
             }
 
+            #[cfg(feature = "memory-profile")]
+            if found & PROFILE_SAMPLE != 0 {
+                self.thread
+                    .synchronizer
+                    .state
+                    .flags
+                    .fetch_and(!PROFILE_SAMPLE, AtomicOrdering::SeqCst);
+                crate::memory_profile::capture_steel_stack(self);
+            }
+
             let found = self
                 .thread
                 .synchronizer
@@ -3052,32 +3082,7 @@ impl<'a> VmCore<'a> {
     /// A census of everything reachable, with the world stopped. Charged to
     /// no budget.
     pub(crate) fn heap_snapshot(&mut self) -> crate::values::heap_snapshot::HeapSnapshot {
-        let global_names = crate::memory::unscoped(|| self.global_names());
-        // Not roots to the collector, but what compiled code holds
-        let constants = crate::memory::unscoped(|| self.thread.compiler.read().constant_map.values());
-        let mut heap_lock = self.thread.enter_safepoint(|thread| thread.heap.lock_arc());
-        crate::memory::unscoped(|| {
-            heap_lock.snapshot(
-                &self.thread.stack,
-                self.thread.stack_frames.iter().map(|x| x.function.as_ref()),
-                self.thread.global_env.roots(),
-                &self.thread.thread_local_storage,
-                &mut self.thread.synchronizer,
-                global_names,
-                constants,
-            )
-        })
-    }
-
-    // Each global slot's name, without its module's prefix
-    fn global_names(&self) -> Vec<String> {
-        let compiler = self.thread.compiler.read();
-        compiler
-            .symbol_map
-            .values()
-            .iter()
-            .map(|name| crate::steel_vm::debugger::global_display_name(name.resolve()))
-            .collect()
+        self.thread.heap_snapshot()
     }
 
     pub(crate) fn gc_collect(&mut self) -> usize {
@@ -9284,5 +9289,40 @@ impl SteelThread {
             });
         }
         entries
+    }
+}
+
+impl SteelThread {
+    /// Everything reachable from this thread's roots and the process's, as a
+    /// graph, with the world stopped (`heap_snapshot.rs`). Charged to no
+    /// budget.
+    pub(crate) fn heap_snapshot(&mut self) -> crate::values::heap_snapshot::HeapSnapshot {
+        let global_names = crate::memory::unscoped(|| self.global_names());
+        // Not roots to the collector, but what compiled code holds
+        let constants =
+            crate::memory::unscoped(|| self.compiler.read().constant_map.values());
+        let mut heap_lock = self.enter_safepoint(|thread| thread.heap.lock_arc());
+        crate::memory::unscoped(|| {
+            heap_lock.snapshot(
+                &self.stack,
+                self.stack_frames.iter().map(|x| x.function.as_ref()),
+                self.global_env.roots(),
+                &self.thread_local_storage,
+                &mut self.synchronizer,
+                global_names,
+                constants,
+            )
+        })
+    }
+
+    // Each global slot's name, without its module's prefix
+    fn global_names(&self) -> Vec<String> {
+        let compiler = self.compiler.read();
+        compiler
+            .symbol_map
+            .values()
+            .iter()
+            .map(|name| crate::steel_vm::debugger::global_display_name(name.resolve()))
+            .collect()
     }
 }

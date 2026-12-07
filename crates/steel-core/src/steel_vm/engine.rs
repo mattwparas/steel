@@ -1833,6 +1833,14 @@ impl Engine {
         Ok(budget)
     }
 
+    /// Everything reachable from the engine's roots, as a graph: a census by
+    /// kind, retained sizes, paths from the roots, references from outside
+    /// the heap, and export for Chrome DevTools. Stops the engine's threads
+    /// while it walks.
+    pub fn heap_snapshot(&mut self) -> crate::heap_snapshot::HeapSnapshot {
+        self.virtual_machine.heap_snapshot()
+    }
+
     /// The engine's memory budget, once it has a limit: how much it uses
     /// (`live`), its peak, and a `watch` that outlives the engine
     #[cfg(feature = "memory-limits")]

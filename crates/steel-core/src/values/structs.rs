@@ -253,6 +253,43 @@ impl StructTypeDescriptor {
         self.0
     }
 
+    /// The names of its fields, in order, as the type was declared with
+    /// them; empty for a type made without them
+    pub(crate) fn field_names(&self) -> Vec<String> {
+        // A type made without them (from Rust) has none
+        #[cfg(feature = "sync")]
+        let fields = STATIC_VTABLE.read().entries[self.0]
+            .properties
+            .get(&STATIC_FIELDS_KEY)
+            .cloned();
+        #[cfg(not(feature = "sync"))]
+        let fields = FIELDS_KEY
+            .with(|key| VTABLE.with(|x| x.borrow().entries[self.0].properties.get(key).cloned()));
+        let Some(fields) = fields else {
+            return Vec::new();
+        };
+        // Kept as the quoted list the declaration wrote, or the list itself
+        let list = match fields.list() {
+            Some(list)
+                if list.len() == 2
+                    && matches!(list.car(), Some(SteelVal::SymbolV(q)) if q.as_str() == "quote") =>
+            {
+                list.get(1).and_then(|inner| inner.list().cloned())
+            }
+            Some(list) => Some(list.clone()),
+            None => None,
+        };
+        list.map(|list| {
+            list.iter()
+                .map(|field| match field {
+                    SteelVal::SymbolV(name) => name.to_string(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// How `equal?` and hashing treat this type's instances. Copied out, so
     /// the table isn't locked while the fields are compared or hashed.
     #[cfg(feature = "sync")]
