@@ -65,6 +65,7 @@ triomphe = { version = "0.1.14", optional = true }
 # Not optional - plenty of the runtime names steel_rc directly no matter which
 # pointer type biased picks (InstructionPointer, the heap's weak refs)
 steel-rc = { path = "../steel-rc", version = "0.8.3" }
+steel-alloc = { path = "../steel-alloc", version = "0.8.3", optional = true }
 
 # FFI for dylibs
 abi_stable = { version = "0.11.2", optional = true }
@@ -154,6 +155,8 @@ which = "8.0.0"
 xdg = "3.0.0"
 
 [dev-dependencies]
+# The memory limit tests trace what stays charged
+steel-alloc = { path = "../steel-alloc", version = "0.8.3", features = ["trace"] }
 proptest = "1.1.0"
 criterion = "0.5.1"
 
@@ -195,6 +198,11 @@ custom-hash = []
 # Picks BiasedRc as the shared pointer behind Gc/Shared. The crate is always
 # linked, this only chooses the representation
 biased = []
+# Engine::set_memory_limit: caps what an engine allocates. Needs
+# steel_alloc::Dispatch as the global allocator; costs nothing without it.
+memory-limits = ["dep:steel-alloc", "steel-parser/memory-limits"]
+# Memory profiling by module, compiler stage and Rust site (memory_profile.rs)
+memory-profile = ["memory-limits", "steel-alloc/profile"]
 
 
 ffi-format = []

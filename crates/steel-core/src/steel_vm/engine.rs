@@ -516,6 +516,20 @@ impl Clone for Engine {
         // Set up child
         virtual_machine.synchronizer = Synchronizer::new();
 
+        // Limits are per engine: the copy has the same ones, counted afresh
+        #[cfg(feature = "memory-limits")]
+        {
+            virtual_machine.threads =
+                crate::memory::Threads::new(self.virtual_machine.threads.limit());
+            // Making a budget only fails when every slot is taken; the copy
+            // then shares the original's, which still limits it
+            if let Some(budget) = &self.virtual_machine.memory_budget {
+                if let Ok(own) = Self::new_memory_budget(budget.limit()) {
+                    virtual_machine.memory_budget = Some(own);
+                }
+            }
+        }
+
         let weak_ctx = Arc::downgrade(&virtual_machine.synchronizer.ctx);
 
         // Get a handle to the current thread?
@@ -797,7 +811,7 @@ fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
     }
 
     IMAGES[(sandbox as usize) * 2 + kernel_sandbox as usize]
-        .get_or_init(|| Arc::new(Engine::cached_boot_image(sandbox, kernel_sandbox)))
+        .get_or_init(|| Arc::new(Engine::unscoped_boot_image(sandbox, kernel_sandbox)))
         .clone()
 }
 
@@ -815,7 +829,7 @@ fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
     if let Some(image) = IMAGES.with(|images| images.borrow()[index].clone()) {
         return image;
     }
-    let image = Arc::new(Engine::cached_boot_image(sandbox, kernel_sandbox));
+    let image = Arc::new(Engine::unscoped_boot_image(sandbox, kernel_sandbox));
     IMAGES.with(|images| images.borrow_mut()[index] = Some(image.clone()));
     image
 }
@@ -1698,6 +1712,164 @@ impl Engine {
         })
     }
 
+    /// Runs `hook` when code on this engine, or a thread it spawns, stops
+    /// (`debugger::Stop`), on the thread that stopped:
+    /// - when it raises an error that `stops` covers, before any frame
+    ///   unwinds. Each error stops once, however many runs of the engine it
+    ///   then unwinds out of, and unwinds once the hook returns.
+    /// - when a thread that is debugging (`set_debugging`) reaches a line with
+    ///   a breakpoint (`set_breakpoint`), or ends a step the hook asked for.
+    ///
+    /// The program waits while the hook runs; its answer says how it goes on.
+    /// Replaces the hook there was; a copy of the engine (`clone`) shares it,
+    /// and the breakpoints. What the hook allocates isn't charged to the
+    /// engine's memory limit.
+    pub fn on_stop(
+        &mut self,
+        stops: crate::steel_vm::debugger::ErrorStops,
+        hook: impl FnMut(&mut crate::steel_vm::debugger::Stop) -> crate::steel_vm::debugger::Resume
+            + Send
+            + 'static,
+    ) {
+        self.debug_session().set_hook(stops, Box::new(hook));
+    }
+
+    /// Removes the hook `on_stop` installed
+    pub fn remove_stop_hook(&mut self) {
+        if let Some(session) = &self.virtual_machine.debug_session {
+            session.remove_hook();
+        }
+    }
+
+    /// Sets a breakpoint on `line` (counted from 1) of the file at `path`, and
+    /// returns its id. A relative path matches any source whose path ends
+    /// with it, and the file needn't be loaded yet. It stops threads that are
+    /// debugging (`set_debugging`) when they reach the line, through the hook
+    /// `on_stop` installed.
+    pub fn set_breakpoint(&mut self, path: impl Into<std::path::PathBuf>, line: usize) -> usize {
+        self.debug_session().set_breakpoint(path.into(), line)
+    }
+
+    /// Removes a breakpoint; false if there is none with that id
+    pub fn remove_breakpoint(&mut self, id: usize) -> bool {
+        self.debug_session().remove_breakpoint(id)
+    }
+
+    /// The breakpoints set
+    pub fn breakpoints(&self) -> Vec<crate::steel_vm::debugger::Breakpoint> {
+        self.virtual_machine
+            .debug_session
+            .as_ref()
+            .map(|session| session.breakpoints())
+            .unwrap_or_default()
+    }
+
+    /// Stops at the first line the next code run on this engine reaches, as
+    /// if the hook had asked for a step in. Needs `set_debugging`.
+    pub fn stop_at_next_line(&mut self) {
+        self.debug_session();
+        self.virtual_machine.step = Some(crate::steel_vm::debugger::Step::any());
+    }
+
+    fn debug_session(&mut self) -> &Arc<crate::steel_vm::debugger::DebugSession> {
+        self.virtual_machine
+            .debug_session
+            .get_or_insert_with(Default::default)
+    }
+
+    /// Runs this engine's code for a debugger, or stops doing so. While on,
+    /// functions run in the interpreter rather than as native code, so their
+    /// frames and variables can be looked at, and code compiled from then on
+    /// keeps its variables and frames: no inlining, closure lifting, moving
+    /// values out of locals at their last use, or folding of constants and
+    /// steps. Code compiled before keeps whatever optimisations it had.
+    /// Programs run slower. Threads spawned after it is turned on are
+    /// debugged too.
+    pub fn set_debugging(&mut self, on: bool) {
+        self.virtual_machine.debugging = on;
+        self.virtual_machine.compiler.write().debug = on;
+    }
+
+    /// Whether `set_debugging` is on
+    pub fn debugging(&self) -> bool {
+        self.virtual_machine.debugging
+    }
+
+    /// Caps how much memory the engine can use, in bytes, or removes the
+    /// cap. What the engine allocates while it compiles and runs code is
+    /// charged to it, including what its host functions allocate and what
+    /// the threads it spawns allocate, until those values are freed, from
+    /// wherever they are freed. Going over stops the running code at its next
+    /// safepoint with a `MemoryLimit` error; handlers and `dynamic-wind`
+    /// exits run, and each further allocation while still over raises it
+    /// again. A run that starts over the limit stops straight away.
+    ///
+    /// Primitives that allocate a size taken from their arguments check
+    /// first and fail without allocating. The limit is approximate: each
+    /// thread running the engine takes memory in chunks of
+    /// `steel_alloc::CHUNK`, and code runs on until its next safepoint.
+    ///
+    /// A copy of the engine (`clone`) gets a budget of its own with the same
+    /// limit. Needs the `memory-limits` feature and `steel_alloc::Dispatch`
+    /// as the global allocator. Can be called at any time.
+    #[cfg(feature = "memory-limits")]
+    pub fn set_memory_limit(
+        &mut self,
+        limit: Option<usize>,
+    ) -> core::result::Result<(), steel_alloc::BudgetError> {
+        match &self.virtual_machine.memory_budget {
+            Some(budget) => budget.set_limit(limit),
+            None => self.virtual_machine.memory_budget = Some(Self::new_memory_budget(limit)?),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "memory-limits")]
+    fn new_memory_budget(
+        limit: Option<usize>,
+    ) -> core::result::Result<steel_alloc::Budget, steel_alloc::BudgetError> {
+        let budget = steel_alloc::Budget::new(limit)?;
+        budget.on_exceeded(Some(crate::values::closed::memory_limit_exceeded), 0);
+        Ok(budget)
+    }
+
+    /// The engine's memory budget, once it has a limit: how much it uses
+    /// (`live`), its peak, and a `watch` that outlives the engine
+    #[cfg(feature = "memory-limits")]
+    pub fn memory_budget(&self) -> Option<&steel_alloc::Budget> {
+        self.virtual_machine.memory_budget.as_ref()
+    }
+
+    /// Caps how many threads the engine's code can have running at once
+    /// with `spawn-native-thread`, or removes the cap. A thread spawned past
+    /// it fails with a `MemoryLimit` error. Each thread has a stack that the
+    /// memory limit doesn't count, so an engine with a memory limit wants
+    /// this too. Threads spawned by spawned threads count against the same
+    /// limit. Can be called at any time; threads already running stay.
+    ///
+    /// Needs the `memory-limits` feature.
+    #[cfg(feature = "memory-limits")]
+    pub fn set_thread_limit(&mut self, limit: Option<usize>) {
+        self.virtual_machine.threads.set_limit(limit);
+    }
+
+    /// How many threads the engine's code has spawned that are still running
+    #[cfg(feature = "memory-limits")]
+    pub fn running_threads(&self) -> usize {
+        self.virtual_machine.threads.running()
+    }
+
+    // Runs `f` charged to the engine's memory budget, if it has one
+    fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "memory-limits")]
+        let _scope = self
+            .virtual_machine
+            .memory_budget
+            .as_ref()
+            .map(steel_alloc::Budget::scope);
+        f()
+    }
+
     /// Nothing fancy, just run it
     pub fn run<E: AsRef<str> + Into<Cow<'static, str>>>(
         &mut self,
@@ -1967,6 +2139,12 @@ impl Engine {
     }
 
     // A boot image from the cache, or built and kept there
+    // The image outlives every engine, so no engine's memory budget pays for
+    // it, whichever engine happens to need it first
+    fn unscoped_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
+        crate::memory::unscoped(|| Self::cached_boot_image(sandbox, kernel_sandbox))
+    }
+
     fn cached_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
         let Some(cache) = boot_image::BootImageCache::new(sandbox, kernel_sandbox) else {
             return Self::checked_boot_image(sandbox, kernel_sandbox);
@@ -2249,6 +2427,15 @@ impl Engine {
 
         let mut engine = image.builtins.deep_clone();
 
+        // What a compile analysed is read only by that compile, and the image's
+        // compilers still hold the prelude's (MBs), which each engine would copy
+        {
+            let mut booted = image.booted.virtual_machine.compiler.write();
+            booted.forget_analysis();
+            if let Some(kernel) = booted.kernel.as_mut() {
+                kernel.engine.virtual_machine.compiler.write().forget_analysis();
+            }
+        }
         let mut compiler = image.booted.virtual_machine.compiler.read().clone();
         // Installed once the programs have run
         let kernel = match &image.delta {
@@ -2747,11 +2934,12 @@ impl Engine {
         &mut self,
         exprs: Vec<ExprKind>,
     ) -> Result<Vec<SteelVal>> {
-        let program = self
-            .virtual_machine
-            .compiler
-            .write()
-            .compile_executable_from_expressions(exprs)?;
+        let program = self.charged(|| {
+            self.virtual_machine
+                .compiler
+                .write()
+                .compile_executable_from_expressions(exprs)
+        })?;
         self.run_raw_program(program)
     }
 
@@ -2857,6 +3045,7 @@ impl Engine {
 
         self.gc_shadowed_roots(&executable.instructions);
 
+        let _memory_tag = crate::memory_profile::tag("<program>", crate::memory_profile::RUN);
         self.virtual_machine.run_executable(&executable)
     }
 
@@ -2885,7 +3074,8 @@ impl Engine {
     }
 
     fn with_sources_guard<T>(&self, func: impl FnOnce() -> T) -> T {
-        let res = func();
+        // Compiling is charged to the engine too
+        let res = self.charged(func);
 
         self.virtual_machine
             .compiler

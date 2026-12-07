@@ -31,7 +31,6 @@ use crate::steel_vm::primitives::steel_unbox_mutable;
 use crate::steel_vm::primitives::{gt_primitive, gte_primitive, lt_primitive, steel_not};
 use crate::values::closed::Heap;
 use crate::values::closed::HeapVec;
-use crate::values::closed::MarkAndSweepContext;
 use crate::values::functions::CaptureVec;
 use crate::values::functions::RootedInstructions;
 use crate::values::functions::SerializedLambda;
@@ -434,6 +433,52 @@ pub struct SteelThread {
     pub(crate) recording: crate::steel_vm::engine::Recording,
     /// While a recording is replayed: the programs `eval` compiled, run instead
     pub(crate) replaying: crate::steel_vm::engine::Replaying,
+
+    /// What runs on this thread is charged to, if anything. Shared with the
+    /// threads it spawns.
+    #[cfg(feature = "memory-limits")]
+    pub(crate) memory_budget: Option<steel_alloc::Budget>,
+
+    /// The threads this engine's code has spawned and its limit on them.
+    /// Shared with the threads it spawns.
+    #[cfg(feature = "memory-limits")]
+    pub(crate) threads: Arc<crate::memory::Threads>,
+
+    /// Set by `Engine::set_debugging`: functions run in the interpreter, so a
+    /// debugger sees their frames and locals
+    pub(crate) debugging: bool,
+    /// The engine's debugger: the hook (`Engine::on_stop`) and breakpoints.
+    /// Shared with the threads it spawns.
+    pub(crate) debug_session: Option<Arc<crate::steel_vm::debugger::DebugSession>>,
+    /// A step the debugger asked this thread for
+    pub(crate) step: Option<crate::steel_vm::debugger::Step>,
+    /// Where each call on this thread's stack last was, as steps see it
+    pub(crate) places: Vec<crate::steel_vm::debugger::Place>,
+    /// Set while the debugger's hook runs on this thread: code it runs
+    /// doesn't stop again
+    pub(crate) in_stop: bool,
+    /// While debugging: bodies the jit switched to native code, by address,
+    /// with a copy of each as it was, which the interpreter runs instead
+    #[cfg(feature = "jit2")]
+    pub(crate) debug_bodies: rustc_hash::FxHashMap<
+        usize,
+        (
+            InstructionPointer<[DenseInstruction]>,
+            InstructionPointer<[DenseInstruction]>,
+        ),
+    >,
+}
+
+#[cfg(feature = "memory-limits")]
+fn memory_limit_message(budget: &steel_alloc::Budget) -> String {
+    match budget.limit() {
+        Some(limit) => format!(
+            "out of memory: {} bytes in use, over the limit of {} bytes",
+            budget.live(),
+            limit
+        ),
+        None => "out of memory: over the memory limit".to_string(),
+    }
 }
 
 /// How much of the running thread's stack jitted frames may use, as an absolute
@@ -751,6 +796,33 @@ const INTERRUPTED: u8 = 4;
 // that handlers and `dynamic-wind` exits run on the way out, while
 // `INTERRUPTED` stays until it is undone and stops each run that starts.
 const INTERRUPT_PENDING: u8 = 8;
+// The thread's memory budget went over its limit while it ran. Raised once,
+// like an interrupt; the budget raises it again each time the thread takes
+// more while still over.
+#[cfg(feature = "memory-limits")]
+const MEMORY_EXHAUSTED: u8 = 16;
+// A thread that is debugging has breakpoints or a step to watch for, so the
+// debugger looks at each instruction before it runs
+const DEBUG_CHECK: u8 = 32;
+
+/// Called from inside the allocator, on the thread whose allocation took its
+/// budget over the limit, with the thread it is running: asks it to stop at
+/// its next safepoint. Must not allocate or lock.
+#[cfg(feature = "memory-limits")]
+pub(crate) unsafe fn memory_exhausted(thread: *mut SteelThread) {
+    let flags = &*core::ptr::addr_of!((*thread).synchronizer.state.flags);
+    flags.fetch_or(MEMORY_EXHAUSTED, AtomicOrdering::SeqCst);
+    // Gets jitted code out to where the flags are read, as
+    // `MutatorState::send_to_safepoint` does
+    #[cfg(feature = "jit2")]
+    {
+        let limit = core::ptr::addr_of_mut!((*thread).native_stack_limit);
+        core::sync::atomic::AtomicUsize::from_ptr(limit).store(
+            crate::values::closed::CHECK_IN_STACK_LIMIT,
+            AtomicOrdering::SeqCst,
+        );
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct ThreadStateController {
@@ -1121,14 +1193,17 @@ impl Synchronizer {
         }
     }
 
-    pub(crate) unsafe fn enumerate_stacks(&mut self, context: &mut MarkAndSweepContext) {
+    pub(crate) unsafe fn enumerate_stacks(
+        &mut self,
+        context: &mut impl crate::values::closed::RootSink,
+    ) {
         // TODO: Continue...
         let guard = self.threads.lock().unwrap();
 
         // Wait for all the threads to be legal
         for ThreadContext { ctx, handle } in guard.iter() {
             // What a finished thread returned is kept in its handle
-            context.push_back(handle.clone());
+            context.root(crate::values::closed::RootKind::ThreadHandle, handle);
 
             loop {
                 if let Some(ctx) = ctx.upgrade() {
@@ -1146,37 +1221,37 @@ impl Synchronizer {
                         unsafe {
                             let live_ctx = &(*ctx);
                             for value in &live_ctx.stack {
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
                             for frame in &live_ctx.stack_frames {
                                 for value in frame.function.captures() {
-                                    context.push_back(value.clone());
+                                    context.root(crate::values::closed::RootKind::OtherThread, value);
                                 }
                             }
 
                             for value in live_ctx.current_frame.function.captures() {
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
                             for value in &live_ctx.thread_local_storage {
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
                             for value in &live_ctx.pending_roots {
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
                             for value in live_ctx.synchronizer.builtin_arguments.values() {
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
                             if let Some((continuation, value)) = &live_ctx.escaping {
-                                context.push_back(continuation.clone());
-                                context.push_back(value.clone());
+                                context.root(crate::values::closed::RootKind::OtherThread, continuation);
+                                context.root(crate::values::closed::RootKind::OtherThread, value);
                             }
 
-                            context.visit();
+                            context.flush();
                         }
 
                         break;
@@ -1189,41 +1264,41 @@ impl Synchronizer {
                                     if let Some(upgraded) = forked_thread_handle.upgrade() {
                                         if let Ok(live_ctx) = upgraded.try_lock() {
                                             for value in &live_ctx.stack {
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
                                             for frame in &live_ctx.stack_frames {
                                                 for value in frame.function.captures() {
-                                                    context.push_back(value.clone());
+                                                    context.root(crate::values::closed::RootKind::OtherThread, value);
                                                 }
                                             }
 
                                             for value in live_ctx.current_frame.function.captures()
                                             {
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
                                             for value in &live_ctx.thread_local_storage {
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
                                             for value in &live_ctx.pending_roots {
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
                                             for value in
                                                 live_ctx.synchronizer.builtin_arguments.values()
                                             {
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
                                             if let Some((continuation, value)) = &live_ctx.escaping
                                             {
-                                                context.push_back(continuation.clone());
-                                                context.push_back(value.clone());
+                                                context.root(crate::values::closed::RootKind::OtherThread, continuation);
+                                                context.root(crate::values::closed::RootKind::OtherThread, value);
                                             }
 
-                                            context.visit();
+                                            context.flush();
 
                                             break;
                                         }
@@ -1356,6 +1431,29 @@ impl SteelThread {
 
             recording: Default::default(),
             replaying: Default::default(),
+
+            #[cfg(feature = "memory-limits")]
+            memory_budget: None,
+            #[cfg(feature = "memory-limits")]
+            threads: crate::memory::Threads::new(None),
+
+            debugging: crate::config::config().debugging,
+            debug_session: None,
+            step: None,
+            places: Vec::new(),
+            in_stop: false,
+            #[cfg(feature = "jit2")]
+            debug_bodies: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// Turns the debugger's check before each instruction on or off
+    pub(crate) fn set_debug_check(&mut self, on: bool) {
+        let flags = &self.synchronizer.state.flags;
+        if on {
+            flags.fetch_or(DEBUG_CHECK, AtomicOrdering::SeqCst);
+        } else if flags.load(AtomicOrdering::Relaxed) & DEBUG_CHECK != 0 {
+            flags.fetch_and(!DEBUG_CHECK, AtomicOrdering::SeqCst);
         }
     }
 
@@ -2010,6 +2108,15 @@ impl SteelThread {
                 };
                 // One headed further out is not for the handlers here
                 let escaping = vm_instance.thread.escaping.is_some();
+                let e = if escaping || vm_instance.thread.debug_session.is_none() {
+                    e
+                } else {
+                    // The debugger can have the program go on from a frame
+                    match crate::steel_vm::debugger::error_raised(&mut vm_instance, e) {
+                        Some(e) => e,
+                        None => continue 'outer,
+                    }
+                };
 
                 // The frames below belong to whoever called in
                 while vm_instance.pop_count > 0 {
@@ -2115,6 +2222,14 @@ impl NativeEntry {
 
         // The outermost run has one id for every top level form on a thread,
         // and a different one per thread.
+        if thread.debugging {
+            // Where the last run was doesn't carry over to a new one
+            if thread.native_entries.is_empty() {
+                thread.places.clear();
+            }
+            crate::steel_vm::debugger::update_check(thread);
+        }
+
         let id = if thread.native_entries.is_empty() {
             thread.synchronizer.state.starting_run();
             thread.native_entry_prefix
@@ -2843,6 +2958,10 @@ impl<'a> VmCore<'a> {
                 self.thread.leave_safepoint(true);
             }
 
+            if found & DEBUG_CHECK != 0 {
+                crate::steel_vm::debugger::check(self);
+            }
+
             let found = self
                 .thread
                 .synchronizer
@@ -2856,6 +2975,24 @@ impl<'a> VmCore<'a> {
                     .flags
                     .fetch_and(!INTERRUPT_PENDING, AtomicOrdering::SeqCst);
                 stop!(Generic => format!("Thread: {:?} - Interrupted by user", std::thread::current().id()); self.current_span());
+            }
+            #[cfg(feature = "memory-limits")]
+            if found & MEMORY_EXHAUSTED != 0 {
+                self.thread
+                    .synchronizer
+                    .state
+                    .flags
+                    .fetch_and(!MEMORY_EXHAUSTED, AtomicOrdering::SeqCst);
+                // Only if still over: the flag can outlive a run that was
+                // over, and the limit can have been raised since
+                // The current budget, which a macro run on the kernel's
+                // thread shares with the engine that is expanding
+                if let Some(budget) =
+                    steel_alloc::Budget::current().filter(|budget| budget.is_over())
+                {
+                    let message = memory_limit_message(&budget);
+                    stop!(MemoryLimit => message; self.current_span());
+                }
             }
         }
 
@@ -2912,6 +3049,37 @@ impl<'a> VmCore<'a> {
 
     /// Runs a collection, and gives how many boxes, vectors and structs it
     /// emptied.
+    /// A census of everything reachable, with the world stopped. Charged to
+    /// no budget.
+    pub(crate) fn heap_snapshot(&mut self) -> crate::values::heap_snapshot::HeapSnapshot {
+        let global_names = crate::memory::unscoped(|| self.global_names());
+        // Not roots to the collector, but what compiled code holds
+        let constants = crate::memory::unscoped(|| self.thread.compiler.read().constant_map.values());
+        let mut heap_lock = self.thread.enter_safepoint(|thread| thread.heap.lock_arc());
+        crate::memory::unscoped(|| {
+            heap_lock.snapshot(
+                &self.thread.stack,
+                self.thread.stack_frames.iter().map(|x| x.function.as_ref()),
+                self.thread.global_env.roots(),
+                &self.thread.thread_local_storage,
+                &mut self.thread.synchronizer,
+                global_names,
+                constants,
+            )
+        })
+    }
+
+    // Each global slot's name, without its module's prefix
+    fn global_names(&self) -> Vec<String> {
+        let compiler = self.thread.compiler.read();
+        compiler
+            .symbol_map
+            .values()
+            .iter()
+            .map(|name| crate::steel_vm::debugger::global_display_name(name.resolve()))
+            .collect()
+    }
+
     pub(crate) fn gc_collect(&mut self) -> usize {
         // Before we acquire a lock on the heap, make sure we're not going to block
         // anything since we could deadlock up to this point.
@@ -3146,6 +3314,15 @@ impl<'a> VmCore<'a> {
                 };
                 // One headed further out is not for the handlers here
                 let escaping = self.thread.escaping.is_some();
+                let e = if escaping || self.thread.debug_session.is_none() {
+                    e
+                } else {
+                    // The debugger can have the program go on from a frame
+                    match crate::steel_vm::debugger::error_raised(self, e) {
+                        Some(e) => e,
+                        None => continue 'outer,
+                    }
+                };
 
                 // The frames below belong to whoever called in
                 while self.pop_count > 0 {
@@ -3729,6 +3906,10 @@ impl<'a> VmCore<'a> {
                     op_code: OpCode::DynSuperInstruction,
                     ..
                 } => {
+                    if self.thread.debugging && self.run_interpreted_copy() {
+                        continue;
+                    }
+
                     // Entering the context of the native code.
                     // If at any point we deopt, we should check this flag on the
                     // runtime, which tells the function to just return and let
@@ -4997,6 +5178,133 @@ impl<'a> VmCore<'a> {
             .or_else(|| self.root_spans.get(ip))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// For a debugger: runs `program`, of one top level form, compiled while
+    /// this thread is stopped, as a function called from here (as `eval`
+    /// does), and returns its value
+    pub(crate) fn run_debugger_program(
+        &mut self,
+        program: crate::compiler::program::Executable,
+    ) -> Result<SteelVal> {
+        let crate::compiler::program::Executable {
+            instructions,
+            spans,
+            ..
+        } = program;
+        let ([body], [spans]) = (&instructions[..], &spans[..]) else {
+            stop!(Generic => "the debugger's code made {} top level forms", instructions.len());
+        };
+        let mut body: Vec<DenseInstruction> = body.iter().copied().collect();
+        let Some(last) = body.last_mut() else {
+            stop!(Generic => "the debugger's code compiled to nothing");
+        };
+        last.op_code = OpCode::POPPURE;
+        let function_id = crate::compiler::code_gen::fresh_function_id() as u32;
+        let function = Gc::new(ByteCodeLambda::new(
+            function_id,
+            InstructionPointer::from(body),
+            0,
+            false,
+            CaptureVec::new(),
+        ));
+        self.thread
+            .function_interner
+            .add_spans(function_id, spans.clone(), &function.body_exp);
+        self.call_with_args(&function, [])
+    }
+
+    // For a debugger: pops the frames above the one at `index`, as unwinding
+    // does
+    fn debugger_pop_above(&mut self, index: usize) {
+        while self.thread.stack_frames.len() > index + 1 {
+            let Some(last) = self.thread.stack_frames.pop() else {
+                break;
+            };
+            self.pop_count -= 1;
+            let dying = self.thread.stack.get(last.sp as usize..).unwrap_or(&[]);
+            Continuation::close_marks_on_return(self, &last, dying);
+        }
+    }
+
+    /// For a debugger: returns `value` from the frame at `index` of the stack
+    /// and goes on in its caller, as if the function had returned it. The
+    /// frames above it are popped as unwinding does. They and it must be of
+    /// this run, it not its first (`debugger::Stop::return_from` checks).
+    pub(crate) fn debugger_return(&mut self, index: usize, value: SteelVal) {
+        self.debugger_pop_above(index);
+        let Some(last) = self.thread.stack_frames.pop() else {
+            return;
+        };
+        self.pop_count -= 1;
+        let dying = self.thread.stack.get(last.sp as usize..).unwrap_or(&[]);
+        Continuation::close_marks_on_return(self, &last, dying);
+        self.thread.stack.truncate(last.sp as usize);
+        self.thread.stack.push(value);
+        self.ip = last.ip as usize;
+        self.instructions = last.instructions;
+        self.sp = self.get_last_stack_frame_sp();
+    }
+
+    /// For a debugger: runs the function of the frame at `index` again from
+    /// its start, with the arguments in its first slots. The frames above it
+    /// are popped as unwinding does, and what it attached to its frame
+    /// (handlers, marks) goes.
+    pub(crate) fn debugger_retry(&mut self, index: usize) {
+        self.debugger_pop_above(index);
+        let Some(mut frame) = self.thread.stack_frames.pop() else {
+            return;
+        };
+        let dying = self
+            .thread
+            .stack
+            .get(frame.sp as usize..)
+            .unwrap_or(&[]);
+        Continuation::close_marks_on_return(self, &frame, dying);
+        frame.attachments = None;
+        let sp = frame.sp as usize;
+        self.thread.stack.truncate(sp + frame.function.arity());
+        self.instructions = frame.function.body_exp();
+        self.ip = 0;
+        self.sp = sp;
+        self.thread.stack_frames.push(frame);
+    }
+
+    /// While debugging, the function about to start in native code runs in the
+    /// interpreter instead: its frame gets a copy of the function whose body
+    /// has the first instruction the jit replaced, and no compiled entry. The
+    /// frame holds the copy, as does whatever captures the frame. False if
+    /// the first instruction wasn't kept.
+    #[cfg(feature = "jit2")]
+    #[cold]
+    fn run_interpreted_copy(&mut self) -> bool {
+        let Some(frame) = self.thread.stack_frames.last_mut() else {
+            return false;
+        };
+        let Some(first) = frame.function.header else {
+            return false;
+        };
+        let key = frame.function.body_exp.as_ptr() as usize;
+        let body = match self.thread.debug_bodies.get(&key) {
+            Some((_, copy)) => copy.clone(),
+            None => {
+                let mut instructions: Vec<_> = frame.function.body_exp.iter().copied().collect();
+                instructions[0].op_code = first;
+                let copy = InstructionPointer::from(instructions);
+                crate::values::functions::register_body(&copy);
+                // Holding the original keeps its address from being reused
+                self.thread
+                    .debug_bodies
+                    .insert(key, (frame.function.body_exp.clone(), copy.clone()));
+                copy
+            }
+        };
+        let mut function = (*frame.function).clone();
+        function.body_exp = body.clone();
+        function.set_super_instructions(None);
+        frame.function = Gc::new(function);
+        self.instructions = RootedInstructions::new(body);
+        true
     }
 
     // #[inline(always)]
@@ -8948,4 +9256,33 @@ enum NewClosure {
         captures: CaptureVec,
         spans: Shared<[Span]>,
     },
+}
+
+impl SteelThread {
+    /// What this engine holds outside Steel's heap (memory_report.rs)
+    pub(crate) fn report(&self, r: &mut crate::memory_report::Reporter) {
+        r.scope("compiler", |r| self.compiler.read().report(r));
+        r.add(
+            "globals",
+            self.global_env.len() * core::mem::size_of::<SteelVal>(),
+        );
+    }
+
+    /// The rows of `memory-report`: largest first, then what the budget is
+    /// charged and no row claims
+    pub(crate) fn memory_report(&self) -> Vec<crate::memory_report::ReportEntry> {
+        let mut r = crate::memory_report::Reporter::new();
+        self.report(&mut r);
+        let mut entries = r.entries();
+        entries.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        #[cfg(feature = "memory-limits")]
+        if let Some(budget) = &self.memory_budget {
+            let reported: usize = entries.iter().map(|e| e.bytes).sum();
+            entries.push(crate::memory_report::ReportEntry {
+                path: "unclassified".to_string(),
+                bytes: budget.live().saturating_sub(reported),
+            });
+        }
+        entries
+    }
 }

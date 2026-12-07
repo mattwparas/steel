@@ -486,11 +486,15 @@ pub(crate) fn held() -> Option<HeldValues> {
     held
 }
 
-/// Keeps `value` for as long as `held` lives
+/// Keeps `value` for as long as `held` lives. The code units are the
+/// process's, so the box and the table's room are charged to no engine's
+/// budget: they outlive whichever engine settled the compile.
 pub(crate) fn hold<T: 'static>(held: &HeldValues, value: T) {
-    held.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Held(Box::new(value)));
+    crate::memory::unscoped(|| {
+        held.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Held(Box::new(value)))
+    });
 }
 
 // The bounds of the running thread's stack

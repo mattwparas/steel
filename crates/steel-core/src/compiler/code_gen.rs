@@ -55,6 +55,38 @@ pub struct CodeGenerator<'a> {
     constant_map: &'a mut ConstantMap,
     analysis: &'a Analysis,
     local_count: Vec<usize>,
+    // In a debug compile (`debug_compile`): what a debugger needs about the
+    // functions made, recorded in the compile session
+    debug: bool,
+    // The variable the next function made is bound to
+    name_hint: Option<crate::steel_vm::debugger::Binder>,
+    // The variables the lets here bind, by position in `instructions`
+    debug_locals: Vec<crate::steel_vm::debugger::LocalDebug>,
+    // Where in `instructions` the functions made here are
+    debug_functions: Vec<core::ops::Range<usize>>,
+}
+
+// A variable where it is bound by `binder`, for a debugger. `value` is what it
+// is bound to, if that is known: a box the compiler made holds the value.
+fn debug_binder(
+    binder: &ExprKind,
+    value: Option<&ExprKind>,
+) -> Option<crate::steel_vm::debugger::Binder> {
+    let atom = binder.atom_syntax_object()?;
+    let name = *binder.atom_identifier()?;
+    let boxed = value
+        .and_then(|value| value.list())
+        .and_then(|list| list.first_ident())
+        .is_some_and(|head| head.resolve() == "#%box");
+    let binder = crate::steel_vm::debugger::Binder {
+        name,
+        span: atom.span,
+        boxed,
+    };
+    crate::compiler::session::BINDERS.with(|binders| {
+        binders.borrow_mut().insert(name, binder.clone());
+    });
+    Some(binder)
 }
 
 /// Converts a syntax object's token into a `SteelVal` or returns an error if it is not a valid
@@ -96,6 +128,10 @@ impl<'a> CodeGenerator<'a> {
             constant_map,
             analysis,
             local_count: Vec::new(),
+            debug: crate::compiler::session::debug_compile(),
+            name_hint: None,
+            debug_locals: Vec::new(),
+            debug_functions: Vec::new(),
         }
     }
 
@@ -431,7 +467,11 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
         if let ExprKind::Atom(name) = &define.name {
             self.push(LabeledInstruction::builder(OpCode::SDEF).contents(name.syn.clone()));
 
+            if self.debug && matches!(define.body, ExprKind::LambdaFunction(_)) {
+                self.name_hint = debug_binder(&define.name, None);
+            }
             self.visit(&define.body)?;
+            self.name_hint = None;
 
             // let defn_body_size = self.len() - sidx;
 
@@ -468,6 +508,19 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
 
         let idx = self.len();
 
+        // For a debugger: the name it is made under, and its parameters as
+        // its first slots
+        let name = self.name_hint.take();
+        let parameters: Vec<_> = if self.debug {
+            lambda_function
+                .args
+                .iter()
+                .map(|arg| debug_binder(arg, None))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Grab the function information from the analysis - this is going to tell us what the captured
         // vars are, and subsequently how to compile the let for this use case
         let function_info = self
@@ -499,19 +552,27 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
         //     LabeledInstruction::builder(OpCode::PASS).payload(lambda_function.syntax_object_id),
         // );
 
+        // Ids made for a module compiled on its own are given out again when
+        // it is linked, so no debug table is kept under them
+        let local_ids = LOCAL_FUNCTION_IDS.with(|ids| ids.get()).is_some();
+        let function_id = fresh_function_id();
         self.push(
             LabeledInstruction::builder(OpCode::PASS)
-                .payload(fresh_function_id())
+                .payload(function_id)
                 .reloc(Reloc::Function),
         );
 
         // Save how many locals we have, for when we hit lets
         self.local_count.push(arity);
 
-        let mut body_instructions = {
+        let (mut body_instructions, body_locals, inner_functions) = {
             let mut code_gen = CodeGenerator::new(self.constant_map, self.analysis);
             code_gen.visit(&lambda_function.body)?;
-            code_gen.instructions
+            (
+                code_gen.instructions,
+                code_gen.debug_locals,
+                code_gen.debug_functions,
+            )
         };
 
         // In the event we actually have a closure, we need to add the necessarily
@@ -550,6 +611,30 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
             //
             // This way, at closure construction (in the VM) we can immediately patch in the kind
             // of closure that we want to create, and where to get it
+            if self.debug && !local_ids {
+                let captures = vars
+                    .iter()
+                    .map(|(key, var)| {
+                        let known =
+                            crate::compiler::session::BINDERS.with(|b| b.borrow().get(key).cloned());
+                        let mut binder = known.unwrap_or(crate::steel_vm::debugger::Binder {
+                            name: *key,
+                            span: Default::default(),
+                            boxed: false,
+                        });
+                        binder.boxed |= var.mutated;
+                        binder
+                    })
+                    .collect();
+                crate::compiler::session::DEBUG_TABLES.with(|tables| {
+                    tables
+                        .borrow_mut()
+                        .entry(function_id as u32)
+                        .or_default()
+                        .captures = captures;
+                });
+            }
+
             for (key, var) in vars {
                 // If we're patching in from the enclosing, check to see if this is a heap allocated var that
                 // we need to patch in to the current scope
@@ -617,12 +702,58 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
 
             captured_mutable_arguments.sort_by_key(|x| x.1.stack_offset);
 
+            let allocs = captured_mutable_arguments.len();
             for (key, var) in captured_mutable_arguments {
                 self.push(
                     LabeledInstruction::builder(OpCode::ALLOC)
                         .payload(var.stack_offset.unwrap() as _)
                         .contents(SyntaxObject::default(Datum::Identifier(*key))),
                 );
+            }
+
+            // The body the vm runs starts with the ALLOCs
+            if self.debug && !local_ids {
+                let mut locals: Vec<_> = parameters
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(slot, binder)| {
+                        let mut binder = binder?;
+                        binder.boxed |= function_info
+                            .arguments()
+                            .iter()
+                            .any(|(name, var)| *name == binder.name && var.captured && var.mutated);
+                        Some(crate::steel_vm::debugger::LocalDebug {
+                            slot,
+                            binder,
+                            live: 0..usize::MAX,
+                        })
+                    })
+                    .collect();
+                locals.extend(body_locals.into_iter().map(|mut local| {
+                    local.live = local.live.start + allocs..local.live.end + allocs;
+                    local
+                }));
+                let steps = body_instructions
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| !inner_functions.iter().any(|inner| inner.contains(at)))
+                    .filter_map(|(at, instruction)| {
+                        let span = match instruction.contents.as_ref()? {
+                            crate::core::labels::Expr::Atom(atom) => atom.span,
+                            crate::core::labels::Expr::List(list) => {
+                                crate::parser::span_visitor::get_span(list)
+                            }
+                        };
+                        span.source_id().map(|_| (at + allocs, span))
+                    })
+                    .collect();
+                crate::compiler::session::DEBUG_TABLES.with(|tables| {
+                    let mut tables = tables.borrow_mut();
+                    let table = tables.entry(function_id as u32).or_default();
+                    table.name = name;
+                    table.locals = locals;
+                    table.steps = steps;
+                });
             }
         }
 
@@ -632,6 +763,9 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
 
         let closure_body_size = self.len() - idx;
         self.push(LabeledInstruction::builder(OpCode::ECLOSURE).payload(arity));
+        if self.debug {
+            self.debug_functions.push(idx..self.len());
+        }
 
         if let Some(elem) = self.instructions.get_mut(idx) {
             elem.payload_size = u24::from_usize(closure_body_size);
@@ -702,7 +836,10 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
 
     fn visit_atom(&mut self, a: &crate::parser::ast::Atom) -> Self::Output {
         if let Some(analysis) = self.analysis.get(&a.syn) {
-            let op_code = match (&analysis.kind, analysis.last_usage) {
+            // A debugger shows locals after their last use, so they aren't
+            // moved out of their slots for it
+            let last_usage = analysis.last_usage && !crate::compiler::session::debug_compile();
+            let op_code = match (&analysis.kind, last_usage) {
                 (Global, _) => OpCode::PUSH,
                 (Local, true) | (LetVar, true) => OpCode::MOVEREADLOCAL,
                 // (Local, true) | (LetVar, true) => OpCode::READLOCAL,
@@ -923,9 +1060,21 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
         // self.push(LabeledInstruction::builder(OpCode::BEGINSCOPE).payload(l.bindings.len()));
         // self.push(LabeledInstruction::builder(OpCode::BEGINSCOPE).payload(info.stack_offset));
 
+        // For a debugger: each variable, and the function it is bound to if
+        // it is one
+        let mut binders = Vec::new();
+
         // We just assume these will live on the stack at whatever position we're entering now
-        for expr in l.expression_arguments() {
+        for (binder, expr) in &l.bindings {
+            if self.debug {
+                let binder = debug_binder(binder, Some(expr));
+                if matches!(expr, ExprKind::LambdaFunction(_)) {
+                    self.name_hint = binder.clone();
+                }
+                binders.push(binder);
+            }
             self.visit(expr)?;
+            self.name_hint = None;
             // For the JIT -> push the last instruction to the internal scope
             // TODO: Rename from BEGINSCOPE to something like MARKLETVAR
 
@@ -948,7 +1097,25 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
             );
         }
 
+        let body_start = self.len();
         self.visit(&l.body_expr)?;
+
+        if self.debug {
+            let end = self.len();
+            for binder in binders.into_iter().flatten() {
+                let slot = info
+                    .arguments
+                    .get(&binder.name)
+                    .and_then(|var| var.stack_offset);
+                if let Some(slot) = slot {
+                    self.debug_locals.push(crate::steel_vm::debugger::LocalDebug {
+                        slot: slot as usize,
+                        binder,
+                        live: body_start..end,
+                    });
+                }
+            }
+        }
 
         // TODO:
         // It is possible, that during the course of execution, local variables get captured.

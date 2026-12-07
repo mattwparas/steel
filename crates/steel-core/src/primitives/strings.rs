@@ -694,6 +694,7 @@ pub fn make_string(k: usize, mut c: RestArgsIter<'_, char>) -> Result<SteelVal> 
     }
 
     let c = char.unwrap_or('\0');
+    crate::memory::reserve_memory("make-string", k.saturating_mul(c.len_utf8()))?;
     Ok(core::iter::repeat_n(c, k).collect::<String>().into())
 }
 
@@ -716,6 +717,25 @@ pub fn make_string(k: usize, mut c: RestArgsIter<'_, char>) -> Result<SteelVal> 
     raises = BadArgs
 )]
 pub fn replace(value: &SteelString, from: &SteelString, to: &SteelString) -> Result<SteelVal> {
+    // Each match can grow, so the result can be far bigger than `value`
+    if to.len() > from.len() {
+        let growth = to.len() - from.len();
+        let most = (value.len() / from.len().max(1) + 1).saturating_mul(growth);
+        if crate::memory::reserve_memory("string-replace", value.len().saturating_add(most))
+            .is_err()
+        {
+            // Too much at worst, so count the matches
+            let matches = if from.is_empty() {
+                value.chars().count() + 1
+            } else {
+                value.matches(from.as_str()).count()
+            };
+            crate::memory::reserve_memory(
+                "string-replace",
+                value.len().saturating_add(matches.saturating_mul(growth)),
+            )?;
+        }
+    }
     Ok(SteelVal::StringV(
         value.replace(from.as_str(), to.as_str()).into(),
     ))
@@ -743,11 +763,18 @@ pub fn replace(value: &SteelString, from: &SteelString, to: &SteelString) -> Res
 pub fn to_string(args: &[SteelVal]) -> Result<SteelVal> {
     let mut error_message = String::new();
 
+    // Printing stops short when memory runs out, so each value is checked
+    // while what it printed is still held
+    let print = |value: &SteelVal| {
+        let printed = value.to_string();
+        crate::memory::check_memory("printing in to-string").map(|()| printed)
+    };
+
     if let Some((first, rest)) = args.split_first() {
-        error_message.push_str(first.to_string().trim_matches('\"'));
+        error_message.push_str(print(first)?.trim_matches('\"'));
 
         for arg in rest {
-            let error_val = arg.to_string();
+            let error_val = print(arg)?;
             error_message.push(' ');
             error_message.push_str(error_val.trim_matches('\"'));
         }
@@ -1210,8 +1237,14 @@ pub fn utf8_length(value: &SteelString) -> usize {
     raises = BadArgs
 )]
 pub fn string_append(mut rest: RestArgsIter<'_, &SteelString>) -> Result<SteelVal> {
+    // Each piece is checked as it is added: the same string can be passed
+    // many times, as with `apply`
     rest.0
-        .try_fold("".to_string(), |accum, next| Ok(accum + next?.as_str()))
+        .try_fold("".to_string(), |accum, next| {
+            let next = next?;
+            crate::memory::reserve_memory("string-append", next.len())?;
+            Ok(accum + next.as_str())
+        })
         .map(|x| SteelVal::StringV(x.into()))
 }
 
@@ -1779,6 +1812,8 @@ fn string_join(
             stop!(TypeMismatch => "string-join: expected a list of strings");
         };
 
+        let sep_len = sep.as_ref().map_or(0, |sep| sep.len());
+        crate::memory::reserve_memory("string-join", s.len() + sep_len)?;
         joined += s.as_str();
 
         if i + 1 < len {

@@ -27,7 +27,8 @@ use super::*;
 
 #[inline(always)]
 fn should_trampoline(ctx: &mut VmCore) -> bool {
-    ctx.thread.stack_frames.len() < 100
+    // A thread being debugged runs everything in the interpreter
+    ctx.thread.stack_frames.len() < 100 && !ctx.thread.debugging
 }
 
 // Debug knobs for narrowing a jit miscompilation down to a single function.
@@ -89,7 +90,10 @@ pub(crate) fn jit_compile_lambda_deferred(
     maybe_index: Option<usize>,
 ) -> (ByteCodeLambda, Option<BackgroundJob>) {
     let defer = jit_background_enabled();
-    jit_compile_lambda_impl(ctx, func, self_slot, maybe_index, defer)
+    // What compiling keeps belongs to the JIT, which every engine shares, so
+    // no engine's memory budget pays for it; a background compile runs on a
+    // thread with no budget either
+    crate::memory::unscoped(|| jit_compile_lambda_impl(ctx, func, self_slot, maybe_index, defer))
 }
 
 fn jit_compile_lambda_impl(
@@ -132,7 +136,7 @@ fn jit_compile_lambda_impl(
         );
     }
 
-    if !ctx.thread.compiler.read().jit {
+    if !ctx.thread.compiler.read().jit || ctx.thread.debugging {
         return (func, None);
     }
 
@@ -550,6 +554,8 @@ fn background_queue() -> &'static crossbeam_channel::Sender<QueuedJob> {
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 for mut queued in receiver {
+                    let _memory_tag =
+                        crate::memory_profile::tag("<jit>", crate::memory_profile::JIT);
                     // A panic in one compile must not take the worker (and every
                     // compile after it) down; the lambda stays interpreted.
                     crate::jit2::cgen::begin_deferred_leaks();
@@ -809,6 +815,7 @@ pub(crate) fn jit_compile_two(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Res
                     func.set_super_instructions(super_instructions);
 
                     let mut instructions = func.body_exp.iter().copied().collect::<Vec<_>>();
+                    func.header.get_or_insert(instructions[0].op_code);
                     instructions[0].op_code = OpCode::DynSuperInstruction;
 
                     func.body_exp = InstructionPointer::from(instructions);
@@ -889,6 +896,7 @@ pub(crate) fn jit_compile(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
         func.set_super_instructions(super_instructions);
 
         let mut instructions = func.body_exp.iter().copied().collect::<Vec<_>>();
+        func.header.get_or_insert(instructions[0].op_code);
         instructions[0].op_code = OpCode::DynSuperInstruction;
 
         func.body_exp = InstructionPointer::from(instructions);

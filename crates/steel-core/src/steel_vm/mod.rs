@@ -1,6 +1,7 @@
 pub mod builtin;
 pub(crate) mod const_evaluation;
 pub mod contract_checker;
+pub mod debugger;
 #[cfg(feature = "dylibs")]
 pub mod dylib;
 pub mod engine;

@@ -1606,6 +1606,7 @@ fn denominator(number: &SteelVal) -> Result<SteelVal> {
     args(Number, Number)
 )]
 fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
+    reserve_expt(left, right)?;
     match (left, right) {
         (SteelVal::IntV(l), SteelVal::IntV(r)) if *r >= 0 => {
             match u32::try_from(*r).ok().and_then(|r| l.checked_pow(r)) {
@@ -2383,6 +2384,18 @@ where
     raises = Maybe
 )]
 pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
+    // A left shift makes a number of about this many bits
+    if let (n, SteelVal::IntV(m)) = (&args[0], &args[1]) {
+        if *m >= isize::BITS as isize {
+            let bits = match n {
+                SteelVal::BigNum(n) => n.bits(),
+                SteelVal::IntV(0) => 0,
+                _ => isize::BITS as u64,
+            };
+            let bits = if bits == 0 { 0 } else { bits.saturating_add(*m as u64) };
+            crate::memory::reserve_memory("arithmetic-shift", (bits / 8) as usize)?;
+        }
+    }
     match (&args[0], &args[1]) {
         (SteelVal::IntV(n), SteelVal::IntV(m)) => Ok(shift_int(*n, *m)),
         (SteelVal::BigNum(n), SteelVal::IntV(m)) => {
@@ -2397,6 +2410,30 @@ pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
         }
         _ => stop!(TypeMismatch => "arithmetic-shift expected 2 integers"),
     }
+}
+
+// Checks there is memory for `base` raised to `exponent`: a base of `k` bits
+// gives at least `(k - 1) * exponent` bits
+fn reserve_expt(base: &SteelVal, exponent: &SteelVal) -> Result<()> {
+    fn bits(n: u64) -> u64 {
+        (u64::BITS - n.leading_zeros()) as u64
+    }
+    let base_bits = match base {
+        SteelVal::IntV(l) => bits(l.unsigned_abs() as u64),
+        SteelVal::BigNum(l) => l.bits(),
+        SteelVal::Rational(l) => bits(l.numer().unsigned_abs() as u64)
+            .max(bits(l.denom().unsigned_abs() as u64)),
+        SteelVal::BigRational(l) => l.numer().bits().max(l.denom().bits()),
+        // Floats and complex numbers stay the same size
+        _ => return Ok(()),
+    };
+    let exponent = match exponent {
+        SteelVal::IntV(r) => r.unsigned_abs() as u64,
+        SteelVal::BigNum(r) => r.magnitude().to_u64().unwrap_or(u64::MAX),
+        _ => return Ok(()),
+    };
+    let bits = base_bits.saturating_sub(1).saturating_mul(exponent);
+    crate::memory::reserve_memory("expt", (bits / 8) as usize)
 }
 
 // `n` shifted by `m` bits, left when `m` is positive. A left shift that doesn't fit an

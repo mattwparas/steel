@@ -8,6 +8,7 @@ mod bytevectors_from_host;
 mod compiled_shape;
 mod continuations_from_host;
 mod core_form_bindings;
+mod debugger;
 #[cfg(all(feature = "sync", feature = "jit2"))]
 mod counted_loops;
 mod cross_module_macros;
@@ -17,6 +18,10 @@ mod interned_functions;
 #[cfg(feature = "jit2")]
 mod code_units;
 mod memory_census;
+#[cfg(feature = "memory-limits")]
+mod memory_limits;
+#[cfg(feature = "memory-limits")]
+mod memory_profile;
 #[cfg(feature = "sync")]
 mod engines_side_by_side;
 #[cfg(feature = "sync")]

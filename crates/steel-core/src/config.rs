@@ -434,6 +434,10 @@ steel_config! {
     /// Box every local assigned with `set!`, captured or not, so a continuation
     /// entered again sees the assignment.
     box_assigned_locals: bool = true, "STEEL_BOX_ASSIGNED_LOCALS";
+    /// Run every engine as `Engine::set_debugging(true)` does: compiled
+    /// without the passes that hide variables, values and frames, and run in
+    /// the interpreter. For testing that programs run the same that way.
+    debugging: bool = false, "STEEL_DEBUGGING";
 
     /// Lower acyclic internal defines sequentially rather than as `letrec`.
     sequential_defines: bool = true, "STEEL_SEQUENTIAL_DEFINES";

@@ -149,6 +149,15 @@ pub(crate) struct SteelPasses {
     warned: FxHashSet<String>,
 }
 
+// Calls a function of the pass engine. What running it keeps (functions
+// it interns, their spans, its JIT compiles) stays with the pass engine,
+// which outlives the engine compiling, so no engine's memory budget pays
+// for it. What a pass returns is decoded into the program by the caller,
+// and charged there.
+fn call(engine: &mut Engine, function: SteelVal, args: Vec<SteelVal>) -> Result<SteelVal> {
+    crate::memory::unscoped(|| engine.call_function_with_args(function, args))
+}
+
 impl SteelPasses {
     pub(crate) fn from_config() -> Self {
         let config = crate::config::config();
@@ -272,7 +281,10 @@ impl SteelPasses {
             let shared = match shared {
                 Some(shared) => shared,
                 None => {
-                    let loaded = self.load_engine().map_err(|err| err.to_string());
+                    // The thread keeps it for good, so no engine's memory
+                    // budget pays for it
+                    let loaded =
+                        crate::memory::unscoped(|| self.load_engine().map_err(|err| err.to_string()));
                     SHARED_ENGINE.with(|shared| *shared.borrow_mut() = Some(loaded.clone()));
                     if let Err(err) = &loaded {
                         eprintln!("The Steel compiler passes didn't load, so none run: {err}");
@@ -336,8 +348,7 @@ impl SteelPasses {
         passes_at: &SteelVal,
         point: &str,
     ) -> Result<Vec<Pass>> {
-        let found = engine
-            .call_function_with_args(passes_at.clone(), vec![SteelVal::SymbolV(point.into())])?;
+        let found = call(engine, passes_at.clone(), vec![SteelVal::SymbolV(point.into())])?;
         let SteelVal::ListV(found) = found else {
             return Ok(Vec::new());
         };
@@ -369,7 +380,7 @@ impl SteelPasses {
         let syntax = bridge.encode_program(exprs)?;
         let result = {
             let _facts = crate::compiler::passes::pass_queries::enter(exprs, &mut bridge);
-            engine.call_function_with_args(pass.procedure.clone(), vec![syntax, context(point)])
+            call(engine, pass.procedure.clone(), vec![syntax, context(point)])
         };
         bridge.decode_program(&result?)
     }
@@ -393,10 +404,7 @@ impl SteelPasses {
                 } else {
                     crate::compiler::passes::pass_queries::enter_pending(&syntax, &mut bridge)
                 };
-                engine.call_function_with_args(
-                    pass.procedure.clone(),
-                    vec![syntax.clone(), context(point)],
-                )?
+                call(engine, pass.procedure.clone(), vec![syntax.clone(), context(point)])?
             };
             if !matches!(result, SteelVal::ListV(_)) {
                 return Err(SteelErr::new(

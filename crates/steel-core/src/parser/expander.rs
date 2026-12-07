@@ -161,7 +161,9 @@ pub struct GlobalMacroManager {
 pub struct SteelMacro {
     name: InternedString,
     special_forms: Vec<InternedString>,
-    pub(crate) cases: Vec<MacroCase>,
+    // Shared between the copies each module's macro table holds, and copied
+    // only when one is rewritten
+    pub(crate) cases: alloc::sync::Arc<Vec<MacroCase>>,
     mangled: bool,
     pub(crate) location: Span,
     pub(crate) special_mangled: bool,
@@ -182,7 +184,7 @@ impl SteelMacro {
         SteelMacro {
             name,
             special_forms,
-            cases,
+            cases: cases.into(),
             mangled: false,
             location,
             special_mangled: false,
@@ -199,7 +201,9 @@ impl SteelMacro {
     }
 
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut ExprKind> {
-        self.cases.iter_mut().map(|x| &mut x.body)
+        alloc::sync::Arc::make_mut(&mut self.cases)
+            .iter_mut()
+            .map(|x| &mut x.body)
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ExprKind> {
@@ -283,7 +287,7 @@ impl SteelMacro {
         Ok(SteelMacro {
             name,
             special_forms,
-            cases,
+            cases: cases.into(),
             mangled: false,
             location: ast_macro.location.span,
             special_mangled: false,
@@ -303,7 +307,7 @@ impl SteelMacro {
         let _literals = crate::parser::expand_visitor::LiteralModule::set(
             self.module.as_deref().map(Into::into),
         );
-        for case in &self.cases {
+        for case in self.cases.iter() {
             // println!("Matching: {:?}", case.args);
             if case.recursive_match(expr, in_scope, globals) {
                 return Ok(case);
@@ -373,6 +377,9 @@ impl SteelMacro {
         in_scope: &ScopeSet<InternedString, FxBuildHasher>,
         globals: GlobalMap,
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
+        // Expanding has no safepoint, so a macro that keeps growing its
+        // input is stopped here
+        crate::memory::check_memory("expanding macros").map_err(|e| e.with_span(span))?;
         let case_to_expand = self.match_case(&expr, in_scope, globals)?;
         // Template identifiers get the scope of the macro's module
         let module = self
@@ -643,24 +650,57 @@ impl MacroCase {
                     binding_kind.clear();
                     fallback_bindings.clear();
 
-                    collect_bindings(
-                        &self.args.args[1..],
-                        &expr[1..],
-                        &mut bindings,
-                        &mut binding_kind,
-                        expr.improper,
-                    )?;
+                    let mut expand = || -> Result<_> {
+                        collect_bindings(
+                            &self.args.args[1..],
+                            &expr[1..],
+                            &mut bindings,
+                            &mut binding_kind,
+                            expr.improper,
+                        )?;
+                        // Matching copied pieces of the input
+                        crate::memory::check_memory("expanding macros")?;
 
-                    // Mark each identifier in the bindings
-                    // as potentially being introduced by a macro:
+                        // Mark each identifier in the bindings
+                        // as potentially being introduced by a macro:
 
-                    // Also give them a fresh use-site scope, so a binder passed in by the use
-                    // doesn't capture identifiers the template wrote
-                    let use_site = Some(steel_parser::scopes::Scope::fresh_use_site());
-                    crate::parser::expand_visitor::made_use_site(use_site);
-                    for (_, v) in bindings.iter_mut() {
-                        struct IntroducedByMacro(Option<steel_parser::scopes::Scope>);
-                        impl VisitorMutRefUnit for IntroducedByMacro {
+                        // Also give them a fresh use-site scope, so a binder passed in by the use
+                        // doesn't capture identifiers the template wrote
+                        let use_site = Some(steel_parser::scopes::Scope::fresh_use_site());
+                        crate::parser::expand_visitor::made_use_site(use_site);
+                        for (_, v) in bindings.iter_mut() {
+                            struct IntroducedByMacro(Option<steel_parser::scopes::Scope>);
+                            impl VisitorMutRefUnit for IntroducedByMacro {
+                                fn visit_vector(&mut self, v: &mut crate::parser::ast::Vector) {
+                                    for expr in v.args.iter_mut() {
+                                        self.visit(expr);
+                                    }
+                                }
+
+                                fn visit_atom(&mut self, a: &mut Atom) {
+                                    a.syn.introduced_via_macro = true;
+                                    if let (Some(scope), Datum::Identifier(_)) = (self.0, &a.syn.ty)
+                                    {
+                                        a.syn.scopes = a.syn.scopes.add(scope);
+                                    }
+                                }
+                            }
+
+                            IntroducedByMacro(use_site).visit(v);
+                        }
+
+                        let mut body = self.body.clone();
+
+                        // Give the identifiers in the template a scope unique to this expansion.
+                        // This happens before the pattern variables are substituted, so only
+                        // identifiers from the template get it.
+                        struct MarkTemplateIdentifiers(
+                            // The expansion's introduction scope
+                            steel_parser::scopes::Scope,
+                            // The module scope for identifiers the template wrote
+                            Option<steel_parser::scopes::Scope>,
+                        );
+                        impl VisitorMutRefUnit for MarkTemplateIdentifiers {
                             fn visit_vector(&mut self, v: &mut crate::parser::ast::Vector) {
                                 for expr in v.args.iter_mut() {
                                     self.visit(expr);
@@ -668,69 +708,48 @@ impl MacroCase {
                             }
 
                             fn visit_atom(&mut self, a: &mut Atom) {
-                                a.syn.introduced_via_macro = true;
-                                if let (Some(scope), Datum::Identifier(_)) = (self.0, &a.syn.ty) {
-                                    a.syn.scopes = a.syn.scopes.add(scope);
-                                }
-                            }
-                        }
-
-                        IntroducedByMacro(use_site).visit(v);
-                    }
-
-                    let mut body = self.body.clone();
-
-                    // Give the identifiers in the template a scope unique to this expansion.
-                    // This happens before the pattern variables are substituted, so only
-                    // identifiers from the template get it.
-                    struct MarkTemplateIdentifiers(
-                        // The expansion's introduction scope
-                        steel_parser::scopes::Scope,
-                        // The module scope for identifiers the template wrote
-                        Option<steel_parser::scopes::Scope>,
-                    );
-                    impl VisitorMutRefUnit for MarkTemplateIdentifiers {
-                        fn visit_vector(&mut self, v: &mut crate::parser::ast::Vector) {
-                            for expr in v.args.iter_mut() {
-                                self.visit(expr);
-                            }
-                        }
-
-                        fn visit_atom(&mut self, a: &mut Atom) {
-                            // Also a string, for a module path a template wrote
-                            if let Datum::Identifier(_) | Datum::StringLiteral(_) = a.syn.ty {
-                                // Skip the module scopes if another template wrote it
-                                if !a.syn.scopes.introduced() {
-                                    if let Some(scope) = self.1 {
-                                        a.syn.scopes = a.syn.scopes.add(scope);
+                                // Also a string, for a module path a template wrote
+                                if let Datum::Identifier(_) | Datum::StringLiteral(_) = a.syn.ty {
+                                    // Skip the module scopes if another template wrote it
+                                    if !a.syn.scopes.introduced() {
+                                        if let Some(scope) = self.1 {
+                                            a.syn.scopes = a.syn.scopes.add(scope);
+                                        }
                                     }
+                                    a.syn.scopes = a.syn.scopes.add(self.0);
                                 }
-                                a.syn.scopes = a.syn.scopes.add(self.0);
                             }
                         }
-                    }
 
-                    let introduction = steel_parser::scopes::Scope::fresh_introduction();
+                        let introduction = steel_parser::scopes::Scope::fresh_introduction();
 
-                    MarkTemplateIdentifiers(introduction, module_scope).visit(&mut body);
+                        MarkTemplateIdentifiers(introduction, module_scope).visit(&mut body);
 
-                    // println!("Expanding: {}", body);
-                    // println!("Bindings");
-                    // for p in bindings.iter() {
-                    //     println!("{} -> {}", p.0, p.1);
-                    // }
+                        // println!("Expanding: {}", body);
+                        // println!("Bindings");
+                        // for p in bindings.iter() {
+                        //     println!("{} -> {}", p.0, p.1);
+                        // }
 
-                    replace_identifiers(
-                        &mut body,
-                        &mut bindings,
-                        &mut binding_kind,
-                        &mut fallback_bindings,
-                        span,
-                        self.transformer_code,
-                        &self.depths,
-                    )?;
+                        replace_identifiers(
+                            &mut body,
+                            &mut bindings,
+                            &mut binding_kind,
+                            &mut fallback_bindings,
+                            span,
+                            self.transformer_code,
+                            &self.depths,
+                        )?;
 
-                    Ok((body, introduction))
+                        Ok((body, introduction))
+                    };
+                    let result = expand();
+                    // What they hold is pieces of the input, so they don't
+                    // keep it alive past the expansion, or past an error
+                    bindings.clear();
+                    binding_kind.clear();
+                    fallback_bindings.clear();
+                    result
                 })
             })
         })

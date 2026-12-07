@@ -4707,6 +4707,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "steel-alloc"
+version = "0.8.3"
+
+[[package]]
 name = "steel-async-webrequests"
 version = "0.8.3"
 dependencies = [
@@ -4774,6 +4778,7 @@ dependencies = [
  "shared_vector",
  "smallvec",
  "stacker",
+ "steel-alloc",
  "steel-derive",
  "steel-gen",
  "steel-imbl",
@@ -4927,6 +4932,7 @@ dependencies = [
  "smallvec",
  "spin 0.9.9",
  "stacker",
+ "steel-alloc",
  "thin-vec",
  "unicode-width 0.2.2",
 ]

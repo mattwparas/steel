@@ -1,5 +1,6 @@
 #[allow(dead_code)]
 pub(crate) mod closed;
+pub mod heap_snapshot;
 pub(crate) mod contracts;
 pub(crate) mod functions;
 pub(crate) mod json_vals;

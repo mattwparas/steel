@@ -30,7 +30,27 @@ pub use crate::steel_vm::vm::jit::{deopt_census_enabled, dump_deopt_census};
 
 #[cfg(test)]
 mod tests;
+
+steel_parser::process_state! {
+    // Memory limits need it, and the tests use them
+    #[state(Host)]
+    #[cfg(all(test, feature = "memory-limits"))]
+    #[global_allocator]
+    static ALLOC: steel_alloc::Dispatch = steel_alloc::Dispatch::system();
+}
+
+/// Memory budgets, with the `memory-limits` feature. An embedder that wants
+/// `Engine::set_memory_limit` installs `steel_alloc::Dispatch` as its global
+/// allocator.
+#[cfg(feature = "memory-limits")]
+pub use steel_alloc;
+
+pub(crate) mod memory;
+pub mod memory_profile;
+pub mod memory_report;
 pub(crate) mod values;
+/// Heap snapshots (`heap-snapshot`, `steel debug`'s `heap`)
+pub use values::heap_snapshot;
 
 pub use self::{rerrs::SteelErr, rvals::SteelVal, stdlib::PRELUDE};
 pub use crate::values::{HashMap, HashSet, Vector};

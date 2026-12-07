@@ -27,6 +27,7 @@ spin = { version = "0.9", default-features = false, features = ["mutex", "spin_m
 unicode-width = "0.2"
 ordered-float = { version = "5.1.0", default-features = false, features = ["serde"] }
 stacker = { version = "0.1.15", optional = true }
+steel-alloc = { path = "../steel-alloc", version = "0.8.3", optional = true }
 
 [features]
 default = ["std"]
@@ -44,6 +45,9 @@ std = [
     "ordered-float/std",
 ]
 stacker = ["dep:stacker"]
+# The tables every engine shares are allocated outside any engine's memory
+# budget (steel-core's `memory-limits`)
+memory-limits = ["std", "dep:steel-alloc"]
 
 [dev-dependencies]
 pretty_assertions = "1.4" # Only used by unit tests.

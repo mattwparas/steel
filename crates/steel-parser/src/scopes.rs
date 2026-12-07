@@ -85,10 +85,12 @@ pub fn restore_module_scopes(scopes: &[(String, Scope)]) -> bool {
     if conflict {
         return false;
     }
-    for (name, scope) in scopes {
-        modules.0.insert(name.clone(), *scope);
-        modules.1.insert(*scope, name.clone());
-    }
+    crate::shared_table(|| {
+        for (name, scope) in scopes {
+            modules.0.insert(name.clone(), *scope);
+            modules.1.insert(*scope, name.clone());
+        }
+    });
     true
 }
 
@@ -138,8 +140,10 @@ impl Scope {
             return *scope;
         }
         let scope = Scope(next_scope() | Self::MODULE);
-        modules.0.insert(name.to_string(), scope);
-        modules.1.insert(scope, name.to_string());
+        crate::shared_table(|| {
+            modules.0.insert(name.to_string(), scope);
+            modules.1.insert(scope, name.to_string());
+        });
         scope
     }
 
@@ -343,7 +347,7 @@ fn intern(scopes: &[Scope]) -> ScopeSetId {
     if scopes.is_empty() {
         return ScopeSetId::EMPTY;
     }
-    lock(&INTERNER).intern(scopes)
+    crate::shared_table(|| lock(&INTERNER).intern(scopes))
 }
 
 // The result of a memoised operation, only valid while it's alive. Operands are keyed by their
@@ -383,12 +387,12 @@ crate::process_state! {
 // Runs `f` on the memoised operations. `f` must not use them again
 #[cfg(feature = "std")]
 fn with_memo<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
-    MEMO.with(|x| f(&mut x.borrow_mut()))
+    crate::shared_table(|| MEMO.with(|x| f(&mut x.borrow_mut())))
 }
 
 #[cfg(not(feature = "std"))]
 fn with_memo<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
-    f(&mut lock(&MEMO))
+    crate::shared_table(|| f(&mut lock(&MEMO)))
 }
 
 #[derive(Default)]

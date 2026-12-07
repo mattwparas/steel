@@ -22,6 +22,9 @@ struct Repr {
     pub span: Option<Span>,
     // pub source: Option<Rc<PathBuf>>,
     pub stack_trace: Option<DehydratedStackTrace>,
+    // Whether a debugger has stopped on it, so the runs it unwinds out of
+    // don't stop again
+    pub stopped: bool,
 }
 
 impl Repr {
@@ -51,6 +54,8 @@ pub enum ErrorKind {
     Parse,
     Infallible,
     Generic,
+    /// The engine went over its memory limit
+    MemoryLimit,
 }
 
 impl ErrorKind {
@@ -68,6 +73,7 @@ impl ErrorKind {
             Parse => "E09",
             Infallible => "E10",
             Generic => "E11",
+            MemoryLimit => "E12",
         }
     }
 }
@@ -86,6 +92,7 @@ impl From<std::io::Error> for Repr {
             span: None,
             // source: None,
             stack_trace: None,
+            stopped: false,
         }
     }
 }
@@ -110,6 +117,7 @@ impl From<Infallible> for Repr {
             span: None,
             // source: None,
             stack_trace: None,
+            stopped: false,
         }
     }
 }
@@ -135,6 +143,7 @@ impl From<ParseError> for Repr {
             message: v.to_string(),
             span,
             stack_trace: None,
+            stopped: false,
         }
     }
 }
@@ -190,6 +199,7 @@ impl SteelErr {
                 span: None,
                 // source: None,
                 stack_trace: None,
+                stopped: false,
             }),
         }
     }
@@ -228,6 +238,11 @@ impl SteelErr {
     pub fn with_stack_trace(mut self, stack_trace: DehydratedStackTrace) -> Self {
         self.repr.stack_trace = Some(stack_trace);
         self
+    }
+
+    /// Marks it as stopped on by a debugger; false if it already was
+    pub(crate) fn mark_stopped(&mut self) -> bool {
+        !core::mem::replace(&mut self.repr.stopped, true)
     }
 
     pub fn stack_trace(&self) -> &Option<DehydratedStackTrace> {

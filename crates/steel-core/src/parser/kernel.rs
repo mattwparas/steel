@@ -1,3 +1,4 @@
+use crate::compiler::modules::SharedCode;
 use crate::compiler::session::{MACRO_INPUTS, RECORD_KERNEL_ENGINE};
 use crate::parser::spec_requests::{self, SpecRequest};
 use std::{
@@ -107,8 +108,9 @@ struct Transformers {
     // The `begin-for-syntax` names, defined or imported, that each environment's transformer
     // code can use. The values live in the environment's phase 1 table.
     phase1: Arc<RwLock<FxHashMap<String, Vec<InternedString>>>>,
-    // The code for each module's transformer environment, used to build fresh instances
-    programs: Arc<RwLock<FxHashMap<String, Phase1Program>>>,
+    // The code for each module's transformer environment, used to build fresh instances.
+    // Shared between the copies each engine's kernel has, and copied when one changes.
+    programs: Arc<RwLock<FxHashMap<String, SharedCode<Phase1Program>>>>,
 }
 
 // The code that builds a module's transformer environment. Each module that uses its macros
@@ -2387,7 +2389,7 @@ pub(crate) struct SavedKernel {
     names: FxHashSet<InternedString>,
     set_transformers: FxHashSet<InternedString>,
     phase1: FxHashMap<String, Vec<InternedString>>,
-    programs: FxHashMap<String, Phase1Program>,
+    programs: FxHashMap<String, SharedCode<Phase1Program>>,
     constants: FxHashSet<InternedString>,
     shared_instances: FxHashSet<PathBuf>,
     share_host_modules: bool,
@@ -3059,7 +3061,8 @@ impl Kernel {
                             names,
                             transformers: Vec::new(),
                             imported,
-                        },
+                        }
+                        .into(),
                     );
                 }
             }
@@ -4462,5 +4465,23 @@ impl Kernel {
     /// What `save` leaves out
     pub(crate) fn unsaved_state(&self) -> Vec<(&'static str, String)> {
         vec![("compiling", format!("{:?}", self.compiling))]
+    }
+}
+
+impl Kernel {
+    /// The phase-1 environments' macros, the kernel's tables, and its engine
+    /// (memory_report.rs)
+    pub(crate) fn report(&self, r: &mut crate::memory_report::Reporter) {
+        r.scope("phase1-macros", |r| {
+            for (environment, macros) in &self.phase1_macros {
+                r.macros(environment, macros.values());
+            }
+        });
+        r.owned("transformers", &self.transformers);
+        r.owned("macro-modules", &self.macro_modules);
+        r.owned("instances", &self.instances);
+        r.owned("declared", &self.declared);
+        r.owned("phase1-renames", &self.phase1_renames);
+        r.scope("engine", |r| self.engine.virtual_machine.report(r));
     }
 }

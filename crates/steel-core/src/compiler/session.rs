@@ -244,6 +244,9 @@ compile_session! {
         /// Set while an engine loads its prelude, which is compiled with the
         /// Rust passes
         RUST_PASSES_ONLY rust_passes_only: Cell<bool> = Cell::new(false);
+        /// Set while an engine being debugged compiles: the passes that hide
+        /// variables, values or frames from a debugger don't run
+        DEBUG_COMPILE debug_compile: Cell<bool> = Cell::new(false);
     }
 
     Table {
@@ -268,6 +271,14 @@ compile_session! {
         /// How many template prefixes each module being compiled has made
         MODULE_TEMPLATE_PREFIXES module_template_prefixes: RefCell<FxHashMap<PathBuf, usize>> =
             RefCell::new(FxHashMap::default());
+        /// In a debug compile: what a debugger needs about each function made,
+        /// by function id, until the compiler takes it
+        DEBUG_TABLES debug_tables: RefCell<FxHashMap<u32, crate::steel_vm::debugger::FunctionDebug>> =
+            RefCell::new(FxHashMap::default());
+        /// In a debug compile: each variable bound so far, for the functions
+        /// that capture it
+        BINDERS binders: RefCell<FxHashMap<InternedString, crate::steel_vm::debugger::Binder>> =
+            RefCell::new(FxHashMap::default());
     }
 }
 
@@ -280,6 +291,11 @@ steel_parser::process_state! {
 
 // What the runtime acts on in this file (see `process_state`)
 pub(crate) static PROCESS_STATE: &[&steel_parser::process_state::Entry] = &[&SESSION::STATE];
+
+/// Whether the compile running is for a debugger (`DEBUG_COMPILE`)
+pub(crate) fn debug_compile() -> bool {
+    DEBUG_COMPILE.get()
+}
 
 /// This thread's session, described (see `CompileSession::describe`)
 pub(crate) fn describe() -> Vec<(&'static str, Group, String)> {

@@ -814,6 +814,17 @@ fn read_full<R: Read>(
 }
 
 // #[derive(Debug)]
+// Checks there is memory for the rest of a file before reading all of it
+fn reserve_file(who: &str, file: &mut Peekable<BufReader<File>>) -> Result<()> {
+    let len = file
+        .inner
+        .get_ref()
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    crate::memory::reserve_memory(who, len as usize)
+}
+
 pub enum SteelPortRepr {
     FileInput(String, Peekable<BufReader<File>>),
     FileOutput(String, BufWriter<File>),
@@ -1274,6 +1285,7 @@ impl SteelPortRepr {
     pub fn read_all_str(&mut self) -> Result<MaybeBlocking<(usize, String)>> {
         match self {
             SteelPortRepr::FileInput(_, br) | SteelPortRepr::FileInputOutput(_, br) => {
+                reserve_file("read-port-to-string", br)?;
                 port_read_str_fn!(br, read_to_string_pending)
             }
             SteelPortRepr::StdInput(br) => port_read_str_fn!(br, read_to_string_pending),
@@ -1289,6 +1301,7 @@ impl SteelPortRepr {
     pub fn read_all_bytes(&mut self) -> Result<MaybeBlocking<(usize, Vec<u8>)>> {
         match self {
             SteelPortRepr::FileInput(_, br) | SteelPortRepr::FileInputOutput(_, br) => {
+                reserve_file("read-port-to-bytes", br)?;
                 port_read_vec_fn!(br, read_to_end_pending)
             }
             SteelPortRepr::StdInput(br) => port_read_vec_fn!(br, read_to_end_pending),
@@ -1699,6 +1712,7 @@ impl SteelPort {
     }
 
     pub fn read_bytes(&self, amount: usize) -> Result<MaybeBlocking<Vec<u8>>> {
+        crate::memory::reserve_memory("read-bytes", amount)?;
         // TODO: This is going to allocate unnecessarily
         let mut buf = vec![0; amount];
         match self.port.write().read_bytes_amt(&mut buf)? {

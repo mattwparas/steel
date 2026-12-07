@@ -1204,6 +1204,13 @@ fn wait_to_be_registered(
     raises = Never
 )]
 pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    // Counted until the thread finishes, if the engine has room for it
+    #[cfg(feature = "memory-limits")]
+    let running = match ctx.thread.threads.start("spawn-native-thread") {
+        Ok(running) => running,
+        Err(e) => return Some(Err(e)),
+    };
+
     // We are now in a world in which we have to support safe points
     ctx.thread.safepoints_enabled = true;
 
@@ -1264,6 +1271,8 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
 
     #[cfg(feature = "biased")]
     let handle = steel_rc::with_explicit_merge(move || {
+        #[cfg(feature = "memory-limits")]
+        let _running = running;
         let mut thread = thread;
         wait_to_be_registered(&mut thread, &func, &registered);
 
@@ -1284,6 +1293,8 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
 
     #[cfg(not(feature = "biased"))]
     let handle = std::thread::spawn(move || {
+        #[cfg(feature = "memory-limits")]
+        let _running = running;
         let mut thread = thread;
         wait_to_be_registered(&mut thread, &func, &registered);
 

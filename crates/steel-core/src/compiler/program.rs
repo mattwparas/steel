@@ -1067,13 +1067,19 @@ impl RawProgramWithSymbols {
     // Apply the optimizations to raw bytecode
     pub(crate) fn apply_optimizations(&mut self) -> &mut Self {
         // Run down the optimizations here
+        // A debugger stops at the steps these merge
+        let debug = crate::compiler::session::debug_compile();
         for instructions in &mut self.instructions {
-            inline_num_operations(instructions);
-            flatten_equal_const(instructions);
+            if !debug {
+                inline_num_operations(instructions);
+                flatten_equal_const(instructions);
+            }
             unbox_function_call(instructions);
             convert_call_globals(instructions);
             specialize_read_local(instructions);
-            merge_conditions_with_if(instructions);
+            if !debug {
+                merge_conditions_with_if(instructions);
+            }
             specialize_constants(instructions).unwrap();
         }
 

@@ -595,6 +595,7 @@ fn range(args: &[SteelVal]) -> Result<SteelVal> {
     if lower < 0 || upper < 0 {
         stop!(Generic => "range expects a positive integer");
     }
+    crate::memory::reserve_values("range", (upper - lower).max(0) as usize)?;
 
     Ok(SteelVal::ListV(
         (lower..upper).map(SteelVal::IntV).collect(),
@@ -906,6 +907,9 @@ fn append(args: &mut [SteelVal]) -> Result<SteelVal> {
         let mut last = last.clone();
         for value in rest.iter().rev() {
             if let SteelVal::ListV(lst) = value {
+                // Checked as it goes: the same list can be passed many
+                // times. Each item becomes a pair.
+                crate::memory::reserve_values("append", lst.len().saturating_mul(2))?;
                 // TODO: potentially save this allocation
                 for item in lst.clone().reverse().into_iter() {
                     last = SteelVal::Pair(Gc::new(Pair::cons(item, last)));
@@ -925,6 +929,8 @@ fn append(args: &mut [SteelVal]) -> Result<SteelVal> {
 
         for value in rest {
             if let SteelVal::ListV(r) = value {
+                // Checked as it goes: the same list can be passed many times
+                crate::memory::reserve_values("append", r.len())?;
                 initial.append_mut(r.clone());
             } else {
                 stop!(TypeMismatch => "append expects a list, found: {}", value);

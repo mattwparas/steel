@@ -1287,13 +1287,15 @@ pub(super) fn make_vector_checked(
     let guard = unsafe { &mut *ctx };
 
     match size {
-        SteelVal::IntV(n) if n >= 0 => {
+        SteelVal::IntV(n)
+            if n >= 0 && crate::memory::reserve_values("make-vector", n as usize).is_ok() =>
+        {
             let values = crate::primitives::vectors::filled_heap_vec(fill, n as usize);
             guard.make_mutable_vector(values)
         }
         other => {
-            // Everything else, like a negative length or a non-integer, raises
-            // with the primitive's own message.
+            // Everything else, like a negative length, a non-integer or too
+            // little memory left, raises with the primitive's own message.
             let args = [other, fill];
             match crate::primitives::vectors::make_vector(guard, &args) {
                 Some(Err(e)) => {
@@ -1301,7 +1303,9 @@ pub(super) fn make_vector_checked(
                     guard.result = Some(Err(e.set_span_if_none(guard.current_span())));
                     guard.is_native = false;
                 }
-                _ => unreachable!("the success paths are handled above"),
+                // Memory was freed in between
+                Some(Ok(vector)) => return vector,
+                None => unreachable!("make-vector always returns"),
             }
             SteelVal::Void
         }

@@ -323,6 +323,7 @@ pub fn make_bytes(k: usize, mut c: RestArgsIter<'_, isize>) -> Result<SteelVal> 
         )
     })?;
 
+    crate::memory::reserve_memory("make-bytes", k)?;
     Ok(SteelVal::ByteVector(SteelByteVector::new(vec![default; k])))
 }
 
@@ -527,6 +528,8 @@ pub fn bytes_append(mut rest: RestArgsIter<'_, &SteelByteVector>) -> Result<Stee
 
     while let Some(bytes) = rest.next().transpose()? {
         let borrow = bytes.vec.read();
+        // Checked as it goes: the same bytes can be passed many times
+        crate::memory::reserve_memory("bytes-append", borrow.len())?;
         vector.extend(&*borrow);
     }
 

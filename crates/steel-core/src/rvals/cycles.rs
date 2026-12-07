@@ -21,6 +21,12 @@ pub(super) struct CycleDetector {
     depth: usize,
 
     external: bool,
+
+    // Values printed so far, and whether printing stopped because the memory
+    // budget went over: a value that shares its parts prints them each time,
+    // so a small one can print as something huge
+    printed: usize,
+    out_of_memory: bool,
 }
 
 /// Specifies how to format for the `format_with_cycles` function.
@@ -45,6 +51,8 @@ impl CycleDetector {
             values: Vec::new(),
             queue: &mut queue,
             found_mutable: false,
+            seen: 0,
+            shared: FxHashSet::default(),
         };
 
         bfs_detector.push_back(val.clone());
@@ -56,6 +64,8 @@ impl CycleDetector {
             values: bfs_detector.values,
             depth: 0,
             external,
+            printed: 0,
+            out_of_memory: false,
         }
         .start_format(val, f)
     }
@@ -141,6 +151,17 @@ impl CycleDetector {
         f: &mut fmt::Formatter,
         format_type: FormatType,
     ) -> fmt::Result {
+        if self.out_of_memory {
+            return Ok(());
+        }
+        self.printed += 1;
+        // Stops with what it has printed, rather than an error, which
+        // `to_string` would panic on. `to-string` raises the error after.
+        if self.printed.is_multiple_of(1024) && crate::memory::check_memory("printing").is_err() {
+            self.out_of_memory = true;
+            return write!(f, "...");
+        }
+
         self.depth += 1;
 
         if self.depth > 128 {
@@ -477,6 +498,8 @@ impl SteelCycleCollector {
             values: Vec::new(),
             queue: &mut queue,
             found_mutable: false,
+            seen: 0,
+            shared: FxHashSet::default(),
         };
 
         collector.push_back(value);
@@ -580,12 +603,21 @@ struct CycleCollector<'a> {
     // Whether we found something mutable - if we haven't, then a cycle
     // isn't even possible
     found_mutable: bool,
+
+    // Values looked at while nothing mutable was found. Past a few
+    // thousand, shared parts are only looked at once, so a value that shares
+    // its parts isn't walked in full (2^n nodes for n levels).
+    seen: usize,
+    shared: FxHashSet<(usize, usize)>,
 }
 
 impl<'a> CycleCollector<'a> {
     fn add(&mut self, val: (usize, usize), steelval: &SteelVal) -> bool {
         if !self.found_mutable {
-            return false;
+            self.seen += 1;
+            // Seen before means its parts were looked at already. Not a
+            // cycle, so it isn't labelled.
+            return self.seen > 4096 && !self.shared.insert(val);
         }
 
         if self.visited.contains(&val) {

@@ -55,6 +55,22 @@ impl Clone for ConstantMap {
 }
 
 impl ConstantMap {
+    /// Its values, for a heap snapshot
+    pub(crate) fn values(&self) -> Vec<SteelVal> {
+        self.values.read().clone()
+    }
+
+    // Its tables, counting each value as one slot: the values are heap data
+    pub(crate) fn report_bytes(&self) -> usize {
+        let slot = core::mem::size_of::<SteelVal>();
+        let values = self.values.read().capacity() * slot;
+        let reified = self.reified_values.load().capacity() * slot;
+        let map = self.map.read().capacity() * (slot + core::mem::size_of::<usize>() + 1);
+        values + reified + map
+    }
+}
+
+impl ConstantMap {
     pub fn new() -> ConstantMap {
         ConstantMap {
             values: Shared::new(MutContainer::new(Vec::new())),

@@ -75,6 +75,17 @@ pub(crate) struct InterierSources {
 }
 
 impl InterierSources {
+    // Source text it owns: not what the binary embeds
+    fn owned_bytes(&self) -> usize {
+        self.sources
+            .values()
+            .map(|text| match &**text {
+                Cow::Owned(text) => text.len(),
+                Cow::Borrowed(_) => 0,
+            })
+            .sum()
+    }
+
     pub fn new() -> Self {
         InterierSources {
             paths: crate::HashMap::new(),
@@ -134,6 +145,11 @@ impl InterierSources {
         }
 
         id
+    }
+
+    /// The paths of the sources read from files
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> + '_ {
+        self.paths.values()
     }
 
     pub fn get(&self, source_id: SourceId) -> Option<&Arc<Cow<'static, str>>> {
@@ -202,6 +218,12 @@ impl<'a> VisitorMutUnitRef<'a> for SourcesCollector {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Sources {
     pub(crate) sources: InterierSources,
+}
+
+impl Sources {
+    pub(crate) fn owned_bytes(&self) -> usize {
+        self.sources.owned_bytes()
+    }
 }
 
 impl Default for Sources {

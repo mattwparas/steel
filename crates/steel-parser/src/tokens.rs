@@ -127,8 +127,10 @@ mod number_interner {
         }
 
         let value = NUMBER_INTERNER.key.fetch_add(1, Ordering::Acquire);
-        NUMBER_INTERNER.keys.insert(n.clone(), value);
-        NUMBER_INTERNER.values.insert(value, n);
+        crate::shared_table(|| {
+            NUMBER_INTERNER.keys.insert(n.clone(), value);
+            NUMBER_INTERNER.values.insert(value, n);
+        });
         value
     }
 
@@ -165,8 +167,10 @@ mod number_interner {
         }
 
         let value = interner.values.len() as u32;
-        interner.keys.insert(n.clone(), value);
-        interner.values.push(n);
+        crate::shared_table(|| {
+            interner.keys.insert(n.clone(), value);
+            interner.values.push(n);
+        });
         value
     }
 

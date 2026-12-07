@@ -1,0 +1,21 @@
+[package]
+name = "steel-alloc"
+edition = "2021"
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Scoped allocators for steel: a dispatching global allocator"
+repository = "https://github.com/mattwparas/steel"
+
+[features]
+# Hooks called for each block charged to a budget, and each one freed: for
+# finding what stays charged
+trace = []
+# Counting allocations by tag and sampling them (`profile`). Without it a
+# budget costs nothing more.
+profile = []
+
+[[test]]
+name = "profile"
+required-features = ["profile"]
+
+[dependencies]

@@ -193,7 +193,8 @@ fn builtin_native_tail(
 /// The entry of the compiled function whose frame is on top, when the
 /// interpreter would enter it right away, at the start of its body.
 fn compiled_frame_entry(ctx: &VmCore) -> Option<usize> {
-    if ctx.ip != 0
+    if ctx.thread.debugging
+        || ctx.ip != 0
         || ctx.instructions.first().map(|x| x.op_code) != Some(OpCode::DynSuperInstruction)
     {
         return None;

@@ -929,7 +929,119 @@ fn reference_count(value: &SteelVal) -> Option<usize> {
 // Calls `f` with what `value` holds that its kind doesn't show: what a future finished with
 // or its completer holds, and the procedures of a port made from Steel ones (read without the
 // port's lock). False for any other value.
-fn for_each_held(value: &SteelVal, mut f: impl FnMut(SteelVal)) -> bool {
+/// Where a root was found, for a heap snapshot
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+// In the order a heap snapshot walks them: what globals reach is counted as
+// theirs, even if a stack slot also reaches it
+pub enum RootKind {
+    Global,
+    /// In compiled code's constants: not a root to the collector, which only
+    /// needs mutable values, but held all the same
+    Constant,
+    /// Kept by the host (`RootedSteelVal`)
+    Host,
+    ThreadLocal,
+    /// This thread's value stack
+    Stack,
+    /// Captured by a function running on this thread
+    Capture,
+    /// The arguments of builtins running on this thread
+    BuiltinArguments,
+    /// A value the collection was given to keep, about to be stored
+    Pending,
+    /// Another thread's stack, captures, thread-locals and running builtins
+    OtherThread,
+    /// What a thread returned, kept in its handle
+    ThreadHandle,
+}
+
+impl RootKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RootKind::Pending => "pending",
+            RootKind::Stack => "stack",
+            RootKind::Capture => "capture",
+            RootKind::ThreadLocal => "thread-local",
+            RootKind::BuiltinArguments => "builtin-arguments",
+            RootKind::Global => "global",
+            RootKind::Constant => "constant",
+            RootKind::Host => "host",
+            RootKind::OtherThread => "other-thread",
+            RootKind::ThreadHandle => "thread-handle",
+        }
+    }
+}
+
+/// What other threads' roots are handed to (`Synchronizer::enumerate_stacks`).
+/// `flush` comes after each thread's roots: the marker marks them then.
+pub(crate) trait RootSink {
+    fn root(&mut self, kind: RootKind, value: &SteelVal);
+    fn flush(&mut self) {}
+}
+
+impl RootSink for MarkAndSweepContext<'_> {
+    fn root(&mut self, _kind: RootKind, value: &SteelVal) {
+        self.push_back(value.clone());
+    }
+
+    fn flush(&mut self) {
+        self.visit();
+    }
+}
+
+/// The roots of this thread and the process, other than other threads'
+/// (`enumerate_stacks`) and will executors'. The one list the marker and heap
+/// snapshots both read.
+pub(crate) fn for_each_root<'a>(
+    root_value: Option<&SteelVal>,
+    root_vector: impl Iterator<Item = SteelVal>,
+    roots: &[SteelVal],
+    function_stack: impl Iterator<Item = &'a ByteCodeLambda>,
+    globals: &[SteelVal],
+    tls: &[SteelVal],
+    synchronizer: &Synchronizer,
+    mut visit: impl FnMut(RootKind, &SteelVal),
+) {
+    if let Some(root_value) = root_value {
+        visit(RootKind::Pending, root_value);
+    }
+    for value in root_vector {
+        visit(RootKind::Pending, &value);
+    }
+    for root in tls {
+        visit(RootKind::ThreadLocal, root);
+    }
+    for root in roots {
+        visit(RootKind::Stack, root);
+    }
+    for root in synchronizer.builtin_arguments.values() {
+        visit(RootKind::BuiltinArguments, root);
+    }
+    for root in globals {
+        visit(RootKind::Global, root);
+    }
+    for function in function_stack {
+        for value in function.captures() {
+            visit(RootKind::Capture, value);
+        }
+    }
+    #[cfg(feature = "sync")]
+    GLOBAL_ROOTS
+        .lock()
+        .unwrap()
+        .roots
+        .values()
+        .for_each(|value| visit(RootKind::Host, value));
+    #[cfg(not(feature = "sync"))]
+    ROOTS.with(|x| {
+        x.borrow()
+            .roots
+            .values()
+            .for_each(|value| visit(RootKind::Host, value))
+    });
+}
+
+pub(crate) fn for_each_held(value: &SteelVal, mut f: impl FnMut(SteelVal)) -> bool {
     match value {
         SteelVal::FutureV(future) => {
             future.values_for_collector().into_iter().for_each(&mut f);
@@ -3273,6 +3385,10 @@ pub(crate) struct Running {
     state: Arc<MutatorState>,
     outer: Option<(usize, Arc<MutatorState>)>,
     outer_thread: *mut SteelThread,
+    // What the run allocates is charged to its engine's budget, if it has
+    // one; a nested run of an engine without one stays in the outer budget
+    #[cfg(feature = "memory-limits")]
+    _budget: Option<steel_alloc::Scope>,
 }
 
 impl Drop for Running {
@@ -3329,11 +3445,40 @@ pub(crate) fn enter_mutator(
     // wasn't running when another asked was never told.
     running.check_ins.fetch_add(1, Ordering::SeqCst);
 
+    #[cfg(feature = "memory-limits")]
+    let budget = unsafe { (*thread).memory_budget.as_ref() }.map(|budget| {
+        // An engine still over its limit stops as soon as it can
+        if budget.is_over() {
+            unsafe { crate::steel_vm::vm::memory_exhausted(thread) };
+        }
+        budget.scope()
+    });
     Running {
         state: running,
         outer,
         outer_thread,
+        #[cfg(feature = "memory-limits")]
+        _budget: budget,
     }
+}
+
+/// A memory budget's `on_exceeded` hook: stops whatever this thread is
+/// running at its next safepoint. Runs inside the allocator, so it only
+/// reads and stores.
+#[cfg(feature = "memory-limits")]
+pub(crate) fn memory_limit_exceeded(_: usize) {
+    let _ = MY_RUNNING.try_with(|current| {
+        let Ok(current) = current.try_borrow() else {
+            return;
+        };
+        let Some((_, state)) = current.as_ref() else {
+            return;
+        };
+        let thread = state.thread.load(Ordering::SeqCst);
+        if !thread.is_null() {
+            unsafe { crate::steel_vm::vm::memory_exhausted(thread) };
+        }
+    });
 }
 
 // Whether every other thread was seen at a safepoint, not running, or gone.
@@ -3883,6 +4028,54 @@ impl Heap {
         }
     }
 
+    /// Walks everything reachable from the collector's roots with the world
+    /// stopped, as a graph (`heap_snapshot.rs`). Will executors' roots are
+    /// not walked.
+    pub(crate) fn snapshot<'a>(
+        &mut self,
+        roots: &'a [SteelVal],
+        live_functions: impl Iterator<Item = &'a ByteCodeLambda>,
+        globals: &'a [SteelVal],
+        tls: &'a [SteelVal],
+        synchronizer: &'a mut Synchronizer,
+        global_names: Vec<String>,
+        constants: Vec<SteelVal>,
+    ) -> super::heap_snapshot::HeapSnapshot {
+        use super::heap_snapshot::{RootsByKind, Walker};
+        synchronizer.stop_threads();
+        synchronizer.wait_for_threads();
+        let mut by_kind = RootsByKind::default();
+        unsafe {
+            synchronizer.enumerate_stacks(&mut by_kind);
+        }
+        for_each_root(
+            None,
+            core::iter::empty(),
+            roots,
+            live_functions,
+            globals,
+            tls,
+            synchronizer,
+            |kind, value| by_kind.add(kind, value),
+        );
+        for constant in &constants {
+            by_kind.add(RootKind::Constant, constant);
+        }
+        drop(constants);
+        let mut groups = by_kind.0;
+        groups.sort_by_key(|(kind, _)| *kind);
+        let mut walker = Walker::new();
+        let rows = groups
+            .into_iter()
+            .map(|(kind, values)| walker.walk_roots(kind, values))
+            .collect();
+        // The counts are only exact while the world is stopped
+        let (snapshot, kept) = walker.finish(rows, global_names);
+        synchronizer.resume_threads();
+        drop(kept);
+        snapshot
+    }
+
     pub fn collection<'a>(
         &mut self,
         roots: &'a [SteelVal],
@@ -4362,57 +4555,17 @@ impl Heap {
             synchronizer.enumerate_stacks(&mut context);
         }
 
-        if let Some(root_value) = &root_value {
-            push_root!(root_value);
-        }
-
-        for value in root_vector {
-            push_root!(&value);
-        }
-
-        for root in tls {
-            push_root!(root);
-        }
-
-        log::debug!(target: "gc", "Roots size: {}", roots.len());
-        for root in roots {
-            push_root!(root);
-        }
-
-        for root in synchronizer.builtin_arguments.values() {
-            push_root!(root);
-        }
-
-        log::debug!(target: "gc", "Globals size: {}", globals.len());
-        for root in globals {
-            push_root!(root);
-        }
-
-        for function in function_stack {
-            for value in function.captures() {
-                push_root!(value);
-            }
-        }
-
-        #[cfg(feature = "sync")]
-        {
-            GLOBAL_ROOTS
-                .lock()
-                .unwrap()
-                .roots
-                .values()
-                .for_each(|value| push_root!(value))
-        }
-
-        #[cfg(not(feature = "sync"))]
-        {
-            ROOTS.with(|x| {
-                x.borrow()
-                    .roots
-                    .values()
-                    .for_each(|value| push_root!(value))
-            });
-        }
+        log::debug!(target: "gc", "Roots size: {}, globals size: {}", roots.len(), globals.len());
+        for_each_root(
+            root_value.as_ref(),
+            root_vector,
+            roots,
+            function_stack,
+            globals,
+            tls,
+            synchronizer,
+            |_, value| push_root!(value),
+        );
 
         // TODO: Can we do this in parallel? Divide up the iterator into separate components
         // and do them that way?
@@ -5225,6 +5378,20 @@ pub(crate) mod ffi_borrows {
                 .any(|x| x.load(Ordering::Acquire) == address)
         })
     }
+}
+
+/// The values a host type holds, as its `visit_children` reports them to the
+/// marker. Its context only queues them here: marking is done by visiting.
+pub(crate) fn custom_children(custom_type: &GcMut<Box<dyn CustomType>>) -> Vec<SteelVal> {
+    let mut queue = Vec::new();
+    let mut context = MarkAndSweepContext {
+        queue: &mut queue,
+        stats: MarkAndSweepStats::default(),
+        #[cfg(feature = "sync")]
+        watched: None,
+    };
+    visit_custom_children(custom_type, &mut context);
+    queue
 }
 
 #[cfg(all(feature = "sync", feature = "dylibs"))]

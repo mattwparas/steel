@@ -3,6 +3,7 @@ extern crate steel_derive;
 extern crate steel_repl;
 
 mod cli;
+mod debugger;
 
 pub use cli::{CliExit, SteelCliArgs};
 use cli::{DocArgs, OutputType, SteelSubcommand};
@@ -66,6 +67,30 @@ pub fn run(clap_args: SteelCliArgs) -> Result<(), Box<dyn Error>> {
             }
             run_repl(vm)?;
             Ok(())
+        }
+
+        SteelCliArgs {
+            default_file: None,
+            action:
+                Some(SteelSubcommand::Debug {
+                    file,
+                    all,
+                    breaks,
+                    first,
+                    arguments,
+                }),
+            ..
+        } => {
+            vm.register_value(
+                "std::env::args",
+                steel::SteelVal::ListV(
+                    arguments
+                        .into_iter()
+                        .map(|x| steel::SteelVal::StringV(x.into()))
+                        .collect(),
+                ),
+            );
+            debugger::run(vm, file, all, breaks, first)
         }
 
         SteelCliArgs {

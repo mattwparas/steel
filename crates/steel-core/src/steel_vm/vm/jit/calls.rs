@@ -65,7 +65,12 @@ pub(super) fn run_pushed_thunk(ctx: &mut VmCore, frames_before: usize) -> Option
     {
         return None;
     }
-    let entry = ctx.thread.stack_frames.last()?.function.super_instructions()?;
+    let entry = ctx
+        .thread
+        .stack_frames
+        .last()?
+        .function
+        .super_instructions()?;
 
     let pop_count = ctx.pop_count;
     ctx.is_native = true;

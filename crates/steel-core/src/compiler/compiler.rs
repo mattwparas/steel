@@ -441,6 +441,11 @@ pub struct Compiler {
     // Whether the jit compiles this engine's functions. Off for the engines
     // macros run in (`Engine::new_kernel`, `Kernel`).
     pub(crate) jit: bool,
+    // Whether code is compiled for a debugger (`Engine::set_debugging`):
+    // without the optimisations that hide variables, values and frames
+    pub(crate) debug: bool,
+    // What debug compiles recorded about each function, by id
+    pub(crate) debug_info: FxHashMap<u32, alloc::sync::Arc<crate::steel_vm::debugger::FunctionDebug>>,
     // Compiler passes written in Steel, run in the kernel
     pub(crate) steel_passes: crate::compiler::passes::steel_passes::SteelPasses,
     mangled_identifiers: FxHashMap<InternedString, InternedString>,
@@ -769,6 +774,8 @@ impl Compiler {
             module_keeps: _,
             learned_constants: _,
             jit: _,
+            debug: _,
+            debug_info: _,
             shadowed_variable_renamer,
             // The host's
             search_dirs: _,
@@ -1020,6 +1027,8 @@ impl Compiler {
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
             jit: true,
+            debug: false,
+            debug_info: FxHashMap::default(),
         }
     }
 
@@ -1061,6 +1070,8 @@ impl Compiler {
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
             jit: true,
+            debug: false,
+            debug_info: FxHashMap::default(),
         }
     }
 
@@ -2028,6 +2039,13 @@ impl Compiler {
     fn lower_expanded(&mut self, expanded_statements: Vec<ExprKind>) -> Result<Vec<ExprKind>> {
         log::debug!(target: "expansion-phase", "Beginning constant folding");
 
+        // For a debugger: no inlining, lifting of closures, copy propagation or
+        // other rewrites that hide variables, values or frames. What lowering
+        // needs still runs, constant evaluation included: some macro output
+        // only compiles once it has folded (keyword arguments, a `require` in
+        // a branch that folds away).
+        let debug = crate::compiler::session::debug_compile();
+
         let expanded_statements =
             self.apply_const_evaluation(constant_primitives(), expanded_statements, false)?;
 
@@ -2066,8 +2084,10 @@ impl Compiler {
         let mut semantic = SemanticAnalysis::from_analysis(&mut expanded_statements, analysis);
 
         // This is definitely broken still
+        if !debug {
+            semantic.elide_single_argument_lambda_applications();
+        }
         semantic
-            .elide_single_argument_lambda_applications()
             .replace_non_shadowed_globals_with_builtins(
                 &mut self.macro_env,
                 &mut self.module_manager,
@@ -2083,9 +2103,13 @@ impl Compiler {
                 &self.macro_env,
                 &self.module_manager,
                 &procedural_macro_modules,
-            )
-            .lift_pure_local_functions()
-            .lift_all_local_functions();
+            );
+        semantic.lift_pure_local_functions();
+        // Moves each function that captures nothing to the top level, under
+        // a name of the compiler's
+        if !debug {
+            semantic.lift_all_local_functions();
+        }
 
         log::debug!(target: "expansion-phase", "Flattening begins, converting internal defines to let expressions");
 
@@ -2173,17 +2197,19 @@ impl Compiler {
         }
 
         // Inline across module boundaries
-        if crate::config::config().module_inline {
+        if crate::config::config().module_inline && !debug {
             semantic.inline_idents_across_module_boundaries(self.modules())?;
             semantic.refresh_variables();
         }
 
-        semantic.resolve_function_aliases(self.modules());
-        semantic.refresh_variables_if_changed();
+        if !debug {
+            semantic.resolve_function_aliases(self.modules());
+            semantic.refresh_variables_if_changed();
 
-        // Do this, and then inline everything. Do it again
-        // TODO: Configure the amount that we inline?
-        semantic.inline_function_calls(None, self.modules())?;
+            // Do this, and then inline everything. Do it again
+            // TODO: Configure the amount that we inline?
+            semantic.inline_function_calls(None, self.modules())?;
+        }
         // A module compiled on its own is seen by later ones as it is here, where a
         // compile of everything together would have its code in the program: its
         // definitions with what they call inlined into them
@@ -2221,7 +2247,9 @@ impl Compiler {
                 }
             };
 
-        semantic.substitute_known_function_bindings(self.modules());
+        if !debug {
+            semantic.substitute_known_function_bindings(self.modules());
+        }
         // Substituting a lambda into its call sites leaves an applied lambda.
         // Lower it to a let, otherwise code gen builds a closure at each site.
         semantic.replace_anonymous_function_calls_with_plain_lets();
@@ -2237,7 +2265,7 @@ impl Compiler {
         log::info!(target: "pipeline_time", "CAT time: {:?}", now.elapsed());
 
         for _ in 0..3 {
-            if crate::config::config().closure_lifting {
+            if crate::config::config().closure_lifting && !debug {
                 semantic.lift_closures();
                 self.shadowed_variable_renamer
                     .rename_shadowed_variables(&mut semantic.exprs, false);
@@ -2253,7 +2281,7 @@ impl Compiler {
 
         // Loop unrolling. That is probably what we need?
         // Inlining?
-        if crate::config::config().inline {
+        if crate::config::config().inline && !debug {
             semantic.inline_function_calls(Some(75), self.modules())?;
             self.shadowed_variable_renamer
                 .rename_shadowed_variables(&mut semantic.exprs, false);
@@ -2268,7 +2296,11 @@ impl Compiler {
 
         // `STEEL_INLINE_RECURSIVE=<depth>` sets how many levels to unroll. An empty
         // or unparseable value uses depth 2.
-        if let Some(recursive) = &crate::config::config().inline_recursive {
+        if let Some(recursive) = crate::config::config()
+            .inline_recursive
+            .as_ref()
+            .filter(|_| !debug)
+        {
             let depth = match recursive.trim() {
                 "" => 2,
                 other => other.parse().unwrap_or(2),
@@ -2299,7 +2331,9 @@ impl Compiler {
         let mut expanded_statements =
             self.apply_const_evaluation(constant_primitives(), expanded_statements, false)?;
 
-        SingleExprOptimizer::run(&mut expanded_statements);
+        if !debug {
+            SingleExprOptimizer::run(&mut expanded_statements);
+        }
 
         analysis.fresh_from_exprs(&expanded_statements);
 
@@ -2321,7 +2355,11 @@ impl Compiler {
             }
         }
 
-        if let Some(inline_more) = &crate::config::config().inline_more {
+        if let Some(inline_more) = crate::config::config()
+            .inline_more
+            .as_ref()
+            .filter(|_| !debug)
+        {
             // A comma separated list of size thresholds, one round per size.
             // "1" is a single round at 25. Larger sizes mostly add compile time.
             let sizes: Vec<usize> = if inline_more == "1" {
@@ -2385,10 +2423,10 @@ impl Compiler {
                 hoisted > 0
             };
             let mut sites: Vec<(&str, &dyn Fn(&mut Vec<ExprKind>) -> bool)> = Vec::new();
-            if config.simplify_or {
+            if config.simplify_or && !debug {
                 sites.push(("or-bindings", &or_bindings));
             }
-            if config.hoist_car {
+            if config.hoist_car && !debug {
                 sites.push(("hoist-car", &hoist_car));
             }
             let kernel = self.kernel.is_some();
@@ -2523,11 +2561,26 @@ impl Compiler {
         path: Option<PathBuf>,
     ) -> Result<RawProgramWithSymbols> {
         let _scope = crate::parser::expand_visitor::CompileScope::enter();
+        let _memory_tag = crate::memory_profile::tag(
+            &path
+                .as_ref()
+                .map_or_else(|| "<program>".into(), |p| p.to_string_lossy()),
+            crate::memory_profile::COMPILE,
+        );
 
         // Roll back any dependencies that got compiled, assuming they did.
         let snapshot_modules = self.module_manager.compiled_modules.clone();
 
+        let debug = crate::compiler::session::DEBUG_COMPILE
+            .replace(self.debug || crate::config::config().debugging);
         let res = super::passes::with_compile_stack(|| self.compile_raw_program_impl(exprs, path));
+        crate::compiler::session::DEBUG_COMPILE.set(debug);
+        let tables = crate::compiler::session::DEBUG_TABLES.with(|t| core::mem::take(&mut *t.borrow_mut()));
+        self.debug_info.extend(
+            tables
+                .into_iter()
+                .map(|(id, table)| (id, alloc::sync::Arc::new(table))),
+        );
 
         if res.is_err() {
             self.module_manager.compiled_modules = snapshot_modules;
@@ -2926,5 +2979,35 @@ mod separate_module_tests {
         assert!(compiler
             .generate_instructions_for_executable(statements, false)
             .is_err());
+    }
+}
+
+impl Compiler {
+    /// Drops what the last compile analysed. Only that compile reads it; the
+    /// next one starts again.
+    pub(crate) fn forget_analysis(&mut self) {
+        self.analysis = Analysis::default();
+    }
+}
+
+impl Compiler {
+    /// What the compiler's tables hold (memory_report.rs)
+    pub(crate) fn report(&self, r: &mut crate::memory_report::Reporter) {
+        r.scope("modules", |r| self.module_manager.report(r));
+        r.macros("macros", self.macro_env.values());
+        r.owned("symbols", &self.symbol_map);
+        r.add("constants", self.constant_map.report_bytes());
+        r.owned("debug-info", &self.debug_info);
+        for table in self.debug_info.values() {
+            r.shared("debug-info", table);
+        }
+        r.add("sources", self.sources.owned_bytes());
+        r.owned("analysis", &self.analysis);
+        r.owned("mangled-identifiers", &self.mangled_identifiers);
+        r.owned("lifted-macro-environments", &self.lifted_macro_environments);
+        r.owned("template-globals", &self.template_globals);
+        if let Some(kernel) = &self.kernel {
+            r.scope("kernel", |r| kernel.report(r));
+        }
     }
 }

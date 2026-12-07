@@ -328,7 +328,8 @@ pub enum ArgMatch {
 }
 
 /// When a native function can raise an error, from the macros' `raises = ..`.
-/// Calls with the wrong number of arguments always may.
+/// Calls with the wrong number of arguments always may, and so may any call
+/// that allocates when its engine has a memory limit (`ErrorKind::MemoryLimit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Raises {
     /// Nothing known.
@@ -347,6 +348,11 @@ pub trait ReturnedValue {
     /// Whether this is an error (as opposed to a value, or a context function
     /// handing control to the vm).
     fn is_error(&self) -> bool;
+    /// Whether this is a memory limit error, which any function that
+    /// allocates can raise whatever it declares
+    fn out_of_memory(&self) -> bool {
+        false
+    }
 }
 
 impl ReturnedValue for crate::SteelVal {
@@ -358,21 +364,27 @@ impl ReturnedValue for crate::SteelVal {
     }
 }
 
-impl<E> ReturnedValue for Result<crate::SteelVal, E> {
+impl ReturnedValue for Result<crate::SteelVal, crate::SteelErr> {
     fn returned_value(&self) -> Option<&crate::SteelVal> {
         self.as_ref().ok()
     }
     fn is_error(&self) -> bool {
         self.is_err()
     }
+    fn out_of_memory(&self) -> bool {
+        matches!(self, Err(e) if e.kind() == crate::rerrs::ErrorKind::MemoryLimit)
+    }
 }
 
-impl<E> ReturnedValue for Option<Result<crate::SteelVal, E>> {
+impl ReturnedValue for Option<Result<crate::SteelVal, crate::SteelErr>> {
     fn returned_value(&self) -> Option<&crate::SteelVal> {
         self.as_ref().and_then(|result| result.as_ref().ok())
     }
     fn is_error(&self) -> bool {
         matches!(self, Some(Err(_)))
+    }
+    fn out_of_memory(&self) -> bool {
+        matches!(self, Some(Err(e)) if e.kind() == crate::rerrs::ErrorKind::MemoryLimit)
     }
 }
 
@@ -408,7 +420,7 @@ pub fn check_call<R: ReturnedValue>(returned: &R, before: &ArgMatch, raises: Rai
             );
         }
     }
-    if returned.is_error() {
+    if returned.is_error() && !returned.out_of_memory() {
         match raises {
             Raises::Maybe => {}
             Raises::BadArgs => assert!(

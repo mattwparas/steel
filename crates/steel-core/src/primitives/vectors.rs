@@ -305,15 +305,19 @@ fn vector_append(
         // and extracting the values?
         let mut vector = HeapVec::new();
 
+        // Checked as it goes: the same vector can be passed many times
+        let reserve = |len: usize| crate::memory::reserve_values("vector-append", len);
         for arg in args {
             match arg {
                 SteelVal::VectorV(v) => {
+                    reserve(v.len())?;
                     vector.extend(v.iter().cloned());
                 }
                 SteelVal::MutableVector(v) => {
-                    v.borrow(|v| vector.extend(v.iter().cloned()));
+                    v.borrow(|v| reserve(v.len()).map(|()| vector.extend(v.iter().cloned())))?;
                 }
                 SteelVal::FlatVector(v) => {
+                    reserve(v.len())?;
                     vector.extend(v.iter().cloned());
                 }
                 _ => {
@@ -350,6 +354,8 @@ fn immutable_vector_append(mut rest: RestArgsIter<'_, &SteelVector>) -> Result<S
     let mut vector = Vector::new();
 
     while let Some(vec) = rest.next().transpose()? {
+        // Checked as it goes: the same vector can be passed many times
+        crate::memory::reserve_values("immutable-vector-append", vec.len())?;
         vector.extend(vec.iter().cloned());
     }
 
@@ -386,6 +392,7 @@ fn make_immutable_vector(mut rest: RestArgsIter<'_, &SteelVal>) -> Result<SteelV
     }
 
     let fill = rest.next().transpose()?.unwrap_or(&SteelVal::Void);
+    crate::memory::reserve_values("make-immutable-vector", len as usize)?;
 
     let vector: Vector<_> = core::iter::repeat(())
         .map(|_| fill.clone())
@@ -881,9 +888,11 @@ pub fn make_vector(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVa
     fn make_vector_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Result<SteelVal> {
         match &args {
             &[SteelVal::IntV(i)] if *i >= 0 => {
+                crate::memory::reserve_values("make-vector", *i as usize)?;
                 Ok(ctx.make_mutable_vector(filled_heap_vec(SteelVal::IntV(0), *i as usize)))
             }
             &[SteelVal::IntV(i), initial_value] if *i >= 0 => {
+                crate::memory::reserve_values("make-vector", *i as usize)?;
                 Ok(ctx.make_mutable_vector(filled_heap_vec(initial_value.clone(), *i as usize)))
             }
             _ => {
@@ -1484,10 +1493,13 @@ pub fn vec_construct_iter_normal<I: Iterator<Item = SteelVal>>(arg: I) -> Result
     raises = BadArgs
 )]
 pub fn vec_append(args: &[SteelVal]) -> Result<SteelVal> {
-    let lsts: Vector<SteelVal> = unwrap_list_of_lists(args.to_vec())?
-        .into_iter()
-        .flatten()
-        .collect();
+    let lsts = unwrap_list_of_lists(args.to_vec())?;
+    // The same vector can be passed many times
+    let len = lsts
+        .iter()
+        .fold(0usize, |len, v| len.saturating_add(v.len()));
+    crate::memory::reserve_values("vec-append", len)?;
+    let lsts: Vector<SteelVal> = lsts.into_iter().flatten().collect();
     Ok(SteelVal::VectorV(Gc::new(lsts).into()))
 }
 

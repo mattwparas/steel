@@ -1435,9 +1435,11 @@ impl ModuleManager {
         FxHashMap<InternedString, SteelMacro>,
         NameMangler,
     ) {
+        // Looked up for reading: the map is persistent and a compile keeps a snapshot of it,
+        // so a `get_mut` copies the modules sharing its node, code and all
         let module = compiled_modules
             .compiled_modules
-            .get_mut(require_for_syntax)
+            .get(require_for_syntax)
             .unwrap_or_else(|| panic!("Module missing!: {:?}", require_for_syntax));
 
         let prefix = module.prefix();
@@ -1552,7 +1554,7 @@ impl ModuleManager {
         for importing_module in modules_to_check {
             let other_module = compiled_modules
                 .compiled_modules
-                .get_mut(&importing_module)
+                .get(&importing_module)
                 .unwrap();
 
             for provide_expr in &other_module.provides {
@@ -1571,7 +1573,7 @@ impl ModuleManager {
 
         let module = compiled_modules
             .compiled_modules
-            .get_mut(require_for_syntax)
+            .get(require_for_syntax)
             .unwrap_or_else(|| panic!("Module missing!: {:?}", require_for_syntax));
 
         globals.retain(|x| !unmangled.contains(x));
@@ -1615,16 +1617,18 @@ impl ModuleManager {
 
         name_mangler.add_macros(own_rules.iter().copied());
 
-        {
-            let mut should_mangle = false;
-            for (_, smacro) in module.macro_map.iter() {
-                if !smacro.special_mangled && !smacro.is_mangled() {
-                    should_mangle = true;
-                    break;
-                }
-            }
+        let should_mangle = module
+            .macro_map
+            .iter()
+            .any(|(_, smacro)| !smacro.special_mangled && !smacro.is_mangled());
 
-            if should_mangle {
+        // Only the first import of a module mangles its macros, and writes to it
+        if should_mangle {
+            let module = compiled_modules
+                .compiled_modules
+                .get_mut(require_for_syntax)
+                .unwrap();
+            {
                 for (_, smacro) in Arc::make_mut(&mut module.macro_map).iter_mut() {
                     if !smacro.special_mangled && !smacro.is_mangled() {
                         for expr in smacro.exprs_mut() {
@@ -1646,6 +1650,10 @@ impl ModuleManager {
                 Arc::make_mut(&mut module.macro_map).extend(aliases);
             }
         }
+        let module = compiled_modules
+            .compiled_modules
+            .get(require_for_syntax)
+            .unwrap();
 
         // let provided_macros = module.provides_for
         // let expander = Expander::new(&module.macro_map);
@@ -1772,9 +1780,19 @@ impl ModuleManager {
             .filter(|(alias, _)| !module.macro_map.contains_key(alias))
             .collect();
 
+        // Also only on its first import
         if !imported.is_empty() {
+            let module = compiled_modules
+                .compiled_modules
+                .get_mut(require_for_syntax)
+                .unwrap();
             Arc::make_mut(&mut module.macro_map).extend(imported);
         }
+        let compiled_modules: &'a CompiledModuleCache = compiled_modules;
+        let module = compiled_modules
+            .compiled_modules
+            .get(require_for_syntax)
+            .unwrap();
 
         // Code using the module needs the prefixed names its macros expand to
         in_scope_macros.extend(
@@ -1811,14 +1829,75 @@ impl ModuleManager {
 // Dynamically linking the module would then make it relatively
 // easy to just load everything up at the start.
 // Compiled module _should_ be possible now. Just create a target
+// Code shared between the copies of a module, and copied only when one is
+// written. The map of compiled modules is persistent and each compile keeps a
+// snapshot of it, so writing to it copies the modules sharing a node with the
+// one written; without this that copied all their code.
+#[derive(Debug, Default)]
+pub(crate) struct SharedCode<T>(Arc<T>);
+
+impl<T> Clone for SharedCode<T> {
+    fn clone(&self) -> Self {
+        SharedCode(self.0.clone())
+    }
+}
+
+impl<T> core::ops::Deref for SharedCode<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> core::ops::DerefMut for SharedCode<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> From<T> for SharedCode<T> {
+    fn from(value: T) -> Self {
+        SharedCode(Arc::new(value))
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for SharedCode<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        (*self.0).serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for SharedCode<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        T::deserialize(deserializer).map(SharedCode::from)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedCode<Vec<T>> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl SharedCode<Vec<ExprKind>> {
+    // The code, if no other copy shares it, for dropping without recursion
+    fn take_unshared(&mut self) -> Vec<ExprKind> {
+        Arc::get_mut(&mut self.0).map(core::mem::take).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledModule {
     name: PathBuf,
-    provides: Vec<ExprKind>,
+    provides: SharedCode<Vec<ExprKind>>,
     require_objects: Vec<RequireObject>,
     provides_for_syntax: Vec<InternedString>,
     pub(crate) macro_map: Arc<FxHashMap<InternedString, SteelMacro>>,
-    pub(crate) ast: Vec<ExprKind>,
+    pub(crate) ast: SharedCode<Vec<ExprKind>>,
     emitted: bool,
     cached_prefix: CompactString,
     downstream: Vec<PathBuf>,
@@ -1836,8 +1915,8 @@ pub struct CompiledModule {
 // A module's code can nest too deep to drop recursively
 impl Drop for CompiledModule {
     fn drop(&mut self) {
-        steel_parser::ast::drop_deep(core::mem::take(&mut self.ast));
-        steel_parser::ast::drop_deep(core::mem::take(&mut self.provides));
+        steel_parser::ast::drop_deep(self.ast.take_unshared());
+        steel_parser::ast::drop_deep(self.provides.take_unshared());
         steel_parser::ast::drop_deep(self.compiled_ast.take());
     }
 }
@@ -2695,11 +2774,11 @@ impl CompiledModule {
 
         Self {
             name,
-            provides,
+            provides: provides.into(),
             require_objects,
             provides_for_syntax,
             macro_map,
-            ast,
+            ast: ast.into(),
             emitted: false,
             cached_prefix: base,
             downstream,
@@ -2713,6 +2792,31 @@ impl CompiledModule {
     // TODO: Should cache this
     pub fn prefix(&self) -> CompactString {
         self.cached_prefix.clone()
+    }
+
+    /// What this module imports from the other modules in `modules` at run
+    /// time: each name it uses, and the global that is. For a debugger
+    /// evaluating code as this module sees it.
+    pub(crate) fn imported_globals(
+        &self,
+        modules: &crate::HashMap<PathBuf, CompiledModule>,
+    ) -> Vec<(InternedString, InternedString)> {
+        self.require_objects
+            .iter()
+            .filter(|require| !require.for_syntax)
+            .filter_map(|require| {
+                let module = modules.get(require.path.get_path().as_ref())?;
+                let prefix = module.prefix();
+                Some(
+                    imported_names(require, module)
+                        .into_iter()
+                        .map(move |(local, name)| {
+                            (local, InternedString::from(prefix.clone() + name.resolve()))
+                        }),
+                )
+            })
+            .flatten()
+            .collect()
     }
 
     /// Made this process's after it's read from the disk cache: its prefix, and
@@ -2780,7 +2884,7 @@ impl CompiledModule {
     ) -> Result<ExprKind> {
         let mut globals = collect_globals(&self.ast);
 
-        let mut exprs = self.ast.clone();
+        let mut exprs = (*self.ast).clone();
 
         let mut provide_definitions = Vec::new();
 
@@ -3262,7 +3366,7 @@ impl CompiledModule {
         ];
 
         // Put any provides at the top
-        body.extend(self.provides.clone());
+        body.extend((*self.provides).clone());
 
         // Include any dependencies here
         // body.append(&mut self.requires.clone());
@@ -3278,7 +3382,7 @@ impl CompiledModule {
         // body.push(steel_base);
 
         // Put the ast nodes inside the macro
-        body.extend(self.ast.clone());
+        body.extend((*self.ast).clone());
 
         // TODO clean this up
         let res = ExprKind::List(List::new(body));
@@ -5171,6 +5275,7 @@ impl<'a> ModuleBuilder<'a> {
         downstream: &mut Vec<PathBuf>,
         downstream_builtins: &mut Vec<PathBuf>,
     ) {
+        let _memory_tag = crate::memory_profile::stage(crate::memory_profile::MACROS);
         for require_object in requires {
             let require_for_syntax = require_object.path.get_path();
 
@@ -6078,6 +6183,10 @@ impl<'a> ModuleBuilder<'a> {
     // TODO: This should run again on itself, probably
     fn compile_module(&mut self) -> Result<ExprKind> {
         self.compiled_module = true;
+        let _memory_tag = crate::memory_profile::tag(
+            &self.name.to_string_lossy(),
+            crate::memory_profile::EXPAND,
+        );
 
         if let Some(kernel) = self.kernel.as_mut() {
             kernel.begin_compiling(self.name.to_str().unwrap().to_string());
@@ -6145,6 +6254,7 @@ impl<'a> ModuleBuilder<'a> {
 
         // Attempt extracting the syntax transformers from this module
         let written_requires = self.require_objects.clone();
+        let phase1_tag = crate::memory_profile::stage(crate::memory_profile::PHASE1);
         if let Some((imports, for_syntax, for_syntax_prefixes)) =
             self.phase1_requires(&written_requires, &mut instantiated)?
         {
@@ -6177,6 +6287,7 @@ impl<'a> ModuleBuilder<'a> {
             )?;
             kernel.declare_phase1_names(self.name.to_str().unwrap(), &ast)?;
         };
+        drop(phase1_tag);
 
         let loaded_syntax_transformers =
             ast.iter().any(|x| crate::parser::kernel::is_phase1_form(x));
@@ -6789,6 +6900,7 @@ impl<'a> ModuleBuilder<'a> {
                 own_names.iter().chain(generated.iter()).copied().collect();
             self.record_imports(&added, &mut imported, &mut explicit, &shadowing)?;
 
+            let phase1_tag = crate::memory_profile::stage(crate::memory_profile::PHASE1);
             if let Some((imports, for_syntax, for_syntax_prefixes)) =
                 self.phase1_requires(&added, &mut instantiated)?
             {
@@ -6802,6 +6914,7 @@ impl<'a> ModuleBuilder<'a> {
                     )?;
                 }
             }
+            drop(phase1_tag);
 
             let before = required_macros.len();
             self.require_macros(
@@ -7935,5 +8048,30 @@ mod resolve_require_spec_tests {
             resolve(&src("scheme/kernel.scm"), &builtins, &[], &None, "print").unwrap();
         assert_eq!(path, PathBuf::from("print"));
         assert_eq!(how, "");
+    }
+}
+
+impl ModuleManager {
+    /// Each compiled module's code, macros and the rest (memory_report.rs)
+    pub(crate) fn report(&self, r: &mut crate::memory_report::Reporter) {
+        for (name, module) in self.compiled_modules.compiled_modules.iter() {
+            r.scope(&name.to_string_lossy(), |r| {
+                r.shared("code", &module.ast.0);
+                r.shared("code", &module.provides.0);
+                if r.first_sight(Arc::as_ptr(&module.macro_map) as usize) {
+                    r.macros("macros", module.macro_map.values());
+                }
+                let compiled = crate::memory_report::measure(|| module.compiled_ast.clone());
+                r.add("compiled-code", compiled);
+                r.owned("require-objects", &module.require_objects);
+                let requires = crate::memory_report::measure(|| module.require_objects.clone());
+                // Shallow: what it shares is reported above
+                let whole = crate::memory_report::measure(|| module.clone());
+                r.add("other", whole.saturating_sub(compiled + requires));
+            });
+        }
+        for (name, code) in self.compiled_modules.deferred.iter() {
+            r.scope(&name.to_string_lossy(), |r| r.owned("deferred", code));
+        }
     }
 }

@@ -37,6 +37,8 @@ mimalloc = ["dep:mimalloc"]
 snmalloc = ["dep:snmalloc-rs"]
 triomphe = ["steel-core/triomphe"]
 imbl = ["steel-core/imbl"]
+memory-limits = ["steel-core/memory-limits"]
+memory-profile = ["memory-limits", "steel-core/memory-profile"]
 
 # Note: It does not appear that this will get propagated to any crate that depends on
 # the workspace feature. This is unfortunate, since we'd like everything to actually

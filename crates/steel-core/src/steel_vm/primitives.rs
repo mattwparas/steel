@@ -223,6 +223,7 @@ define_modules! {
 
     STEEL_GIT_MODULE => git_module,
     STEEL_HASH_MODULE => hashes_module,
+    STEEL_MEMORY_MODULE => crate::memory_profile::memory_module,
 }
 
 steel_parser::process_state! {
@@ -448,6 +449,11 @@ steel_parser::process_state! {
     #[cfg(not(feature = "sync"))]
     thread_local! {
         pub static HASHES_MODULE: BuiltInModule = hashes_module();
+    }
+    #[state(Remade)]
+    #[cfg(not(feature = "sync"))]
+    thread_local! {
+        pub static MEMORY_MODULE: BuiltInModule = crate::memory_profile::memory_module();
     }
 }
 
@@ -778,6 +784,7 @@ pub fn register_builtin_modules(engine: &mut Engine, sandbox: bool) {
         engine.register_module(STEEL_GIT_MODULE.clone());
 
         engine.register_module(STEEL_HASH_MODULE.clone());
+        engine.register_module(STEEL_MEMORY_MODULE.clone());
 
         if !sandbox {
             engine
@@ -838,6 +845,7 @@ pub fn register_builtin_modules(engine: &mut Engine, sandbox: bool) {
         engine.register_module(GIT_MODULE.with(|x| x.clone()));
 
         engine.register_module(HASHES_MODULE.with(|x| x.clone()));
+        engine.register_module(MEMORY_MODULE.with(|x| x.clone()));
 
         if !sandbox {
             engine
