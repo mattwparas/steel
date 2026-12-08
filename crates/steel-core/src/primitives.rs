@@ -48,6 +48,7 @@ use crate::{
     rerrs::{ErrorKind, SteelErr},
     rvals::SteelString,
 };
+pub(crate) use control::error_message;
 pub use control::ControlOperations;
 use core::convert::TryFrom;
 use core::result;
