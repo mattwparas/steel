@@ -594,3 +594,58 @@ fn snapshots_from_the_host_and_what_changed() {
     assert!(points.bytes > 0);
     assert!(before.compare(&before).is_empty());
 }
+
+// A compile leaves little of its analysis behind: the next compile starts
+// again anyway. It kept all of it, 1.6 MB of 2.9 MB after this program.
+#[test]
+fn a_compile_keeps_little_of_its_analysis() {
+    let mut engine = Engine::new();
+    engine.set_memory_limit(None).unwrap();
+    let mut program = String::new();
+    for i in 0..400 {
+        program.push_str(&format!(
+            "(define (f{i} x) (let ([y (+ x {i})]) (if (> y 10) (list y x) (vector y (* x 2)))))\n"
+        ));
+    }
+    engine.compile_and_run_raw_program(program).unwrap();
+    let live = engine.memory_budget().unwrap().live();
+    assert!(live < 2 << 20, "compiling 400 functions left {} KiB", live >> 10);
+}
+
+// Where what a compile leaves comes from, by Rust site
+
+#[test]
+#[ignore]
+#[cfg(feature = "memory-profile")]
+fn compile_leftovers_sites_probe() {
+    let mut engine = Engine::new();
+    engine.set_memory_limit(None).unwrap();
+    engine.compile_and_run_raw_program("(define warm 1)".to_string()).unwrap();
+    let mut program = String::new();
+    for i in 0..400 {
+        program.push_str(&format!(
+            "(define (f{i} x) (let ([y (+ x {i})]) (if (> y 10) (list y x) (vector y (* x 2)))))\n"
+        ));
+    }
+    memory_profile::start(2048).unwrap();
+    engine.compile_and_run_raw_program(program).unwrap();
+    memory_profile::stop();
+    eprintln!("charged {} KiB", engine.memory_budget().unwrap().live() >> 10);
+    let mut grouped: std::collections::HashMap<Vec<String>, usize> = Default::default();
+    for site in memory_profile::sites(40) {
+        let frames: Vec<String> = site
+            .frames
+            .iter()
+            .filter(|f| f.contains("steel::") || f.contains("steel_parser::"))
+            .filter(|f| !f.contains("as core::clone::Clone") && !f.contains("with_stack") && !f.contains("{closure"))
+            .take(3)
+            .map(|f| f.split(" (").next().unwrap().chars().take(100).collect())
+            .collect();
+        *grouped.entry(frames).or_default() += site.live;
+    }
+    let mut grouped: Vec<_> = grouped.into_iter().collect();
+    grouped.sort_by(|a, b| b.1.cmp(&a.1));
+    for (frames, live) in grouped.iter().take(14) {
+        eprintln!("{:>6} KiB\n    {}", live >> 10, frames.join("\n    "));
+    }
+}

@@ -2574,6 +2574,12 @@ impl Compiler {
         let debug = crate::compiler::session::DEBUG_COMPILE
             .replace(self.debug || crate::config::config().debugging);
         let res = super::passes::with_compile_stack(|| self.compile_raw_program_impl(exprs, path));
+        // What it analysed is read only by this compile. Kept, it holds as
+        // much as the largest program compiled yet (MBs for a big one), and
+        // the next compile clears it first anyway, so only a little room is
+        // kept for reuse.
+        self.analysis.clear();
+        self.analysis.shrink_capacity();
         crate::compiler::session::DEBUG_COMPILE.set(debug);
         let tables = crate::compiler::session::DEBUG_TABLES.with(|t| core::mem::take(&mut *t.borrow_mut()));
         self.debug_info.extend(

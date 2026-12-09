@@ -4,6 +4,7 @@
 (require "url.scm")
 (require "headers.scm")
 (require "message.scm")
+(require "tcp.scm")
 (require "dates.scm")
 
 (provide *server-name*

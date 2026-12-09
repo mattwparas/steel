@@ -1,5 +1,3 @@
-(require-builtin steel/tcp)
-(require "steel/fibers")
 (require "chars.scm")
 (require "url.scm")
 (require "headers.scm")
@@ -52,7 +50,6 @@
          usable-trailers
          current-read-waiter
          wait-to-read
-         waiting-stream-ports
          would-block-error?)
 
 ;;@doc
@@ -393,39 +390,6 @@
   (define wait (current-read-waiter))
   (unless (and wait (wait))
     (would-block-error)))
-
-;; A writer for a non-blocking stream that lets other fibers run while the
-;; stream has no room. With a timeout, a write fails once the peer has taken
-;; nothing for that many milliseconds.
-(define (waiting-writer stream [timeout #f])
-  (make-output-port 'http-connection
-                    #f
-                    (lambda (bytes start end non-block? enable-break?)
-                      (let loop ()
-                        (define written (tcp-write-some stream bytes start end))
-                        (cond
-                          ;; an empty range is a flush, and nothing is held back
-                          [(equal? start end) #t]
-                          [(would-block-object? written)
-                           (unless (wait-writable stream timeout)
-                             (error "http: the peer took nothing to read for" timeout "milliseconds"))
-                           (loop)]
-                          [else written])))
-                    #f))
-
-;;@doc
-;; Makes `stream` non-blocking, and returns a reader, a writer and a read
-;; waiter for it that let other fibers run while it waits. The waiter gives
-;; up after `timeout` milliseconds, or never with #f. The writer fails once
-;; the peer has taken nothing for `write-timeout` milliseconds, or never waits
-;; that long with #f.
-;;
-;; (waiting-stream-ports stream timeout [write-timeout]) -> (list input-port? output-port? procedure?)
-(define (waiting-stream-ports stream timeout [write-timeout #f])
-  (tcp-stream-set-non-blocking! stream)
-  (list (tcp-stream-buffered-reader stream)
-        (waiting-writer stream write-timeout)
-        (lambda () (wait-readable stream timeout))))
 
 (define (read-wire-line reader)
   (let loop ()
