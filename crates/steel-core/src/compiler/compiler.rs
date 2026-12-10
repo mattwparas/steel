@@ -1127,6 +1127,17 @@ impl Compiler {
         self.module_manager.register_module_resolver(resolver);
     }
 
+    pub fn set_module_loader(
+        &mut self,
+        loader: Option<std::sync::Arc<dyn crate::compiler::modules::ModuleLoader>>,
+    ) {
+        self.module_manager.set_module_loader(loader);
+    }
+
+    pub fn set_require_base(&mut self, base: Option<PathBuf>) {
+        self.module_manager.set_require_base(base);
+    }
+
     pub fn add_search_directory(&mut self, dir: PathBuf) {
         self.search_dirs.push(dir);
     }

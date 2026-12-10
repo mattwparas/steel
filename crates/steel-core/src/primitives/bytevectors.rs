@@ -1,5 +1,7 @@
 use steel_derive::function;
 
+mod arrays;
+
 use crate::{
     gc::shared::ShareableMut,
     gc::Gc,
@@ -29,43 +31,28 @@ pub fn bytevector_module() -> BuiltInModule {
         .register_native_fn_definition(BYTES_APPEND_DEFINITION)
         .register_native_fn_definition(BYTES_TO_STRING_DEFINITION)
         .register_native_fn_definition(BYTES_PUSH_DEFINITION)
-        .register_native_fn_definition(BYTES_CLEAR_DEFINITION);
+        .register_native_fn_definition(BYTES_CLEAR_DEFINITION)
+        .register_native_fn_definition(BYTES_RESIZE_DEFINITION)
+        .register_native_fn_definition(BYTES_SEARCH_DEFINITION);
 
     module
-        .register_native_fn_definition(S16_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(S16_BYTES_SET_DEFINITION);
+        .register_native_fn_definition(SYSTEM_BIG_ENDIAN_DEFINITION)
+        .register_native_fn_definition(INTEGER_BYTES_TO_INTEGER_DEFINITION)
+        .register_native_fn_definition(INTEGER_TO_INTEGER_BYTES_DEFINITION)
+        .register_native_fn_definition(FLOATING_POINT_BYTES_TO_REAL_DEFINITION)
+        .register_native_fn_definition(REAL_TO_FLOATING_POINT_BYTES_DEFINITION);
 
     module
-        .register_native_fn_definition(U16_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(U16_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(U32_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(U32_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(U64_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(U64_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(S8_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(S8_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(S32_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(S32_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(S64_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(S64_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(F32_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(F32_BYTES_SET_DEFINITION);
-
-    module
-        .register_native_fn_definition(F64_BYTES_REF_DEFINITION)
-        .register_native_fn_definition(F64_BYTES_SET_DEFINITION);
+        .register_native_fn_definition(arrays::BYTEVECTOR_FILL_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_BINOP_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_SCALE_ADD_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_REDUCE_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_DOT_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_CONVERT_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_MAP_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_CLAMP_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_COUNT_DEFINITION)
+        .register_native_fn_definition(arrays::BYTEVECTOR_TAKE_DEFINITION);
 
     module
 }
@@ -193,7 +180,7 @@ pub fn bytevector_copy_new(
 
     let copy = guard
         .get(start..end)
-        .ok_or_else(throw!(Generic => "index out of bounds: attempted to slice range: {:?} for bytevector: {:?}", start..end, guard))?
+        .ok_or_else(throw!(Generic => "index out of bounds: attempted to slice range: {:?} of a bytevector of {} bytes", start..end, guard.len()))?
         .to_vec();
 
     Ok(SteelVal::ByteVector(SteelByteVector::new(copy)))
@@ -387,7 +374,7 @@ pub fn bytes_ref(value: &SteelByteVector, index: usize) -> Result<SteelVal> {
     guard
         .get(index)
         .ok_or_else(
-            throw!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard),
+            || out_of_bounds(index, guard.len()),
         )
         .map(|x| SteelVal::IntV(*x as isize))
 }
@@ -416,11 +403,12 @@ pub fn bytes_ref(value: &SteelByteVector, index: usize) -> Result<SteelVal> {
     returns = Void,
     args(ByteVector, Number, Int)
 )]
-pub fn bytes_set(value: &SteelByteVector, index: usize, byte: u8) -> Result<SteelVal> {
+pub fn bytes_set(value: &SteelByteVector, index: usize, byte: &SteelVal) -> Result<SteelVal> {
+    let byte = byte_from_value(byte)?;
     let mut guard = value.vec.write();
 
     if index >= guard.len() {
-        stop!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard);
+        return Err(out_of_bounds(index, guard.len()));
     }
 
     guard[index] = byte;
@@ -470,6 +458,113 @@ pub fn bytes_clear(value: &mut SteelByteVector) -> Result<SteelVal> {
     let mut guard = value.vec.write();
     guard.clear();
     Ok(SteelVal::Void)
+}
+
+/// Makes a bytevector longer or shorter in place. The bytes kept are
+/// unchanged, and new bytes are `fill`.
+///
+/// (bytes-resize! vector length [fill]) -> void?
+///
+/// * vector : bytes?
+/// * length : int?
+/// * fill : byte? = 0
+///
+/// # Examples
+/// ```scheme
+/// (define buffer (bytes 1 2 3))
+/// (bytes-resize! buffer 5 9) ;; buffer => #u8(#x01 #x02 #x03 #x09 #x09)
+/// (bytes-resize! buffer 2) ;; buffer => #u8(#x01 #x02)
+/// ```
+#[function(name = "bytes-resize!", returns = Void, args(ByteVector, Int, rest = Int))]
+pub fn bytes_resize(
+    value: &SteelByteVector,
+    length: usize,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    let fill = match rest.next().transpose()? {
+        Some(fill) => byte_from_value(fill)?,
+        None => 0,
+    };
+    if rest.next().is_some() {
+        stop!(ArityMismatch => "bytes-resize!: expected 2 or 3 arguments");
+    }
+
+    let mut guard = value.vec.write();
+    if length > guard.len() {
+        crate::memory::reserve_memory("bytes-resize!", length - guard.len())?;
+        guard.resize(length, fill);
+    } else {
+        guard.truncate(length);
+        // Give back the space of a buffer that shrank a lot
+        if guard.capacity() / 4 > length {
+            guard.shrink_to_fit();
+        }
+    }
+    Ok(SteelVal::Void)
+}
+
+/// Where `pattern` is first found among bytes `start` to `end`, or `#f`.
+/// The pattern is a byte, or a bytevector whose bytes are found in a row.
+///
+/// (bytes-search vector pattern [start end]) -> (or/c int? #f)
+/// (bytes-index vector byte [start end]) -> (or/c int? #f)
+///
+/// * vector : bytes?
+/// * pattern : (or/c byte? bytes?)
+/// * start : int? = 0
+/// * end : int? = (bytes-length vector)
+///
+/// # Examples
+/// ```scheme
+/// (bytes-index (bytes 1 2 3 2) 2) ;; => 1
+/// (bytes-index (bytes 1 2 3 2) 2 2) ;; => 3
+/// (bytes-search (string->bytes "a: b\r\n\r\nbody") (string->bytes "\r\n\r\n")) ;; => 4
+/// (bytes-search (bytes 1 2 3) (bytes 3 4)) ;; => #f
+/// ```
+#[function(
+    name = "bytes-search",
+    alias = "bytes-index",
+    args(ByteVector, Any, rest = Int)
+)]
+pub fn bytes_search(
+    value: &SteelByteVector,
+    pattern: &SteelVal,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    let mut index = |fallback: usize| -> Result<usize> {
+        match rest.next().transpose()? {
+            None => Ok(fallback),
+            Some(SteelVal::IntV(n)) if *n >= 0 => Ok(*n as usize),
+            Some(other) => {
+                stop!(TypeMismatch => "bytes-search: expected an exact non-negative integer index, found: {}", other)
+            }
+        }
+    };
+
+    let guard = value.vec.read();
+    let start = index(0)?;
+    let end = index(guard.len())?;
+    if rest.next().is_some() {
+        stop!(ArityMismatch => "bytes-search: expected 2 to 4 arguments");
+    }
+    if start > end || end > guard.len() {
+        stop!(Generic => "bytes-search: index out of bounds: bytes {}..{} of a bytevector of {} bytes", start, end, guard.len());
+    }
+    let haystack = &guard[start..end];
+
+    let found = match pattern {
+        SteelVal::ByteVector(pattern) if Gc::ptr_eq(&pattern.vec, &value.vec) => {
+            // Locked already, and the lock isn't reentrant
+            memchr::memmem::find(haystack, &guard)
+        }
+        SteelVal::ByteVector(pattern) => memchr::memmem::find(haystack, &pattern.vec.read()),
+        _ => memchr::memchr(byte_from_value(pattern)?, haystack),
+    };
+
+    Ok(match found {
+        Some(at) => SteelVal::IntV((start + at) as isize),
+        None => SteelVal::BoolV(false),
+    })
 }
 
 /// Converts the bytevector to the equivalent list representation.
@@ -631,270 +726,315 @@ pub fn bytes_to_string(
     }
 }
 
-// The element width as a literal, since the doc comments need one.
-macro_rules! byte_width {
-    (u16) => {
-        2
-    };
-    (i16) => {
-        2
-    };
-    (u32) => {
-        4
-    };
-    (i32) => {
-        4
-    };
-    (f32) => {
-        4
-    };
-    (u64) => {
-        8
-    };
-    (i64) => {
-        8
-    };
-    (f64) => {
-        8
-    };
+// An index past the end. Says how big the bytevector is, not what is in it,
+// which can be megabytes.
+fn out_of_bounds(index: usize, bytes: usize) -> SteelErr {
+    SteelErr::new(
+        ErrorKind::Generic,
+        format!("index out of bounds: index {index} of a bytevector of {bytes} bytes"),
+    )
 }
 
-macro_rules! bytevector_accessor {
-    (
-        $ref_fn:ident => $ref_name:literal,
-        $set_fn:ident => $set_name:literal,
-        int $ty:ident,
-        kind = $kind:literal,
-        example = $example:literal $(,)?
-    ) => {
-        bytevector_accessor!(@build
-            $ref_fn => $ref_name,
-            $set_fn => $set_name,
-            $ty,
-            kind = $kind,
-            range = "int?",
-            example = $example
-        );
+// The value stored in a byte: an exact integer from 0 to 255
+fn byte_from_value(value: &SteelVal) -> Result<u8> {
+    let fits = match value {
+        SteelVal::IntV(n) => u8::try_from(*n).ok(),
+        SteelVal::BigNum(_) => None,
+        _ => stop!(TypeMismatch => "expected an exact integer, found: {}", value),
     };
-
-    (
-        $ref_fn:ident => $ref_name:literal,
-        $set_fn:ident => $set_name:literal,
-        real $ty:ident,
-        kind = $kind:literal,
-        example = $example:literal $(,)?
-    ) => {
-        bytevector_accessor!(@build
-            $ref_fn => $ref_name,
-            $set_fn => $set_name,
-            $ty,
-            kind = $kind,
-            range = "real?",
-            example = $example
-        );
-    };
-
-    (@build
-        $ref_fn:ident => $ref_name:literal,
-        $set_fn:ident => $set_name:literal,
-        $ty:ident,
-        kind = $kind:literal,
-        range = $range:literal,
-        example = $example:literal $(,)?
-    ) => {
-        #[doc = concat!("Reads ", $kind, " from the bytevector at the given element")]
-        #[doc = "index, interpreting the bytes using the platform's native byte order"]
-        #[doc = concat!("(endianness). The value occupies the ", byte_width!($ty), " bytes starting at offset")]
-        #[doc = concat!("`index * ", byte_width!($ty), "`; if that range is out of bounds, this will error.")]
-        #[doc = ""]
-        #[doc = concat!("(", $ref_name, " vector index)")]
-        #[doc = ""]
-        #[doc = "* vector : bytes?"]
-        #[doc = "* index : (and exact? int?)"]
-        #[doc = ""]
-        #[doc = "# Examples"]
-        #[doc = "```scheme"]
-        #[doc = concat!("(define vec (make-bytes ", byte_width!($ty), " 0))")]
-        #[doc = concat!("(", $set_name, " vec 0 ", $example, ")")]
-        #[doc = concat!("(", $ref_name, " vec 0) ;; => ", $example)]
-        #[doc = "```"]
-        #[function(name = $ref_name)]
-        pub fn $ref_fn(vector: &SteelByteVector, index: usize) -> Result<SteelVal> {
-            const WIDTH: usize = core::mem::size_of::<$ty>();
-            const _: () = assert!(WIDTH == byte_width!($ty));
-
-            let guard = vector.vec.read();
-
-            guard
-                .chunks_exact(WIDTH)
-                .nth(index)
-                .ok_or_else(
-                    throw!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard),
-                )
-                .and_then(|x| {
-                    let mut buf = [0u8; WIDTH];
-                    buf.copy_from_slice(x);
-                    <$ty>::from_ne_bytes(buf).into_steelval()
-                })
-        }
-
-        #[doc = concat!("Writes ", $kind, " into the bytevector at the given element")]
-        #[doc = "index, storing the bytes using the platform's native byte order (endianness)."]
-        #[doc = concat!("The value occupies the ", byte_width!($ty), " bytes starting at offset `index * ", byte_width!($ty), "`;")]
-        #[doc = "will error if the index is out of bounds."]
-        #[doc = ""]
-        #[doc = concat!("(", $set_name, " vector index value)")]
-        #[doc = ""]
-        #[doc = "* vector : bytes?"]
-        #[doc = "* index : (and exact? int?)"]
-        #[doc = concat!("* value : ", $range)]
-        #[doc = ""]
-        #[doc = "# Examples"]
-        #[doc = "```scheme"]
-        #[doc = concat!("(define vec (make-bytes ", byte_width!($ty), " 0))")]
-        #[doc = concat!("(", $set_name, " vec 0 ", $example, ")")]
-        #[doc = concat!("(", $ref_name, " vec 0) ;; => ", $example)]
-        #[doc = "```"]
-        #[function(name = $set_name)]
-        pub fn $set_fn(vector: &SteelByteVector, index: usize, value: $ty) -> Result<SteelVal> {
-            const WIDTH: usize = core::mem::size_of::<$ty>();
-
-            let mut guard = vector.vec.write();
-
-            let Some(slot) = guard.chunks_exact_mut(WIDTH).nth(index) else {
-                stop!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard);
-            };
-
-            slot.copy_from_slice(&value.to_ne_bytes());
-
-            Ok(SteelVal::Void)
-        }
-    };
+    fits.ok_or_else(throw!(ConversionError => "{} does not fit a byte", value))
 }
 
-bytevector_accessor!(
-    u16_bytes_ref => "bytevector-u16-ref",
-    u16_bytes_set => "bytevector-u16-set!",
-    int u16,
-    kind = "a 16-bit unsigned integer",
-    example = "1000",
-);
+// Racket's byte string conversions, which every typed access is written
+// with: the element-indexed `f64vector-ref` (SRFI 4) and the byte-offset
+// `bytevector-u16-ref` (R6RS) in the prelude are both these, and the jit
+// inlines these.
 
-bytevector_accessor!(
-    u32_bytes_ref => "bytevector-u32-ref",
-    u32_bytes_set => "bytevector-u32-set!",
-    int u32,
-    kind = "a 32-bit unsigned integer",
-    example = "100000",
-);
-
-bytevector_accessor!(
-    u64_bytes_ref => "bytevector-u64-ref",
-    u64_bytes_set => "bytevector-u64-set!",
-    int u64,
-    kind = "a 64-bit unsigned integer",
-    example = "1000000",
-);
-
-bytevector_accessor!(
-    f32_bytes_ref => "bytevector-f32-ref",
-    f32_bytes_set => "bytevector-f32-set!",
-    real f32,
-    kind = "a 32-bit floating point number",
-    example = "1.5",
-);
-
-bytevector_accessor!(
-    f64_bytes_ref => "bytevector-f64-ref",
-    f64_bytes_set => "bytevector-f64-set!",
-    real f64,
-    kind = "a 64-bit floating point number",
-    example = "1.5",
-);
-
-bytevector_accessor!(
-    s16_bytes_ref => "bytevector-s16-ref",
-    s16_bytes_set => "bytevector-s16-set!",
-    int i16,
-    kind = "a 16-bit signed (two's complement) integer",
-    example = "-1000",
-);
-
-bytevector_accessor!(
-    s32_bytes_ref => "bytevector-s32-ref",
-    s32_bytes_set => "bytevector-s32-set!",
-    int i32,
-    kind = "a 32-bit signed (two's complement) integer",
-    example = "-100000",
-);
-
-bytevector_accessor!(
-    s64_bytes_ref => "bytevector-s64-ref",
-    s64_bytes_set => "bytevector-s64-set!",
-    int i64,
-    kind = "a 64-bit signed (two's complement) integer",
-    example = "-1000000",
-);
-
-/// Reads an 8-bit signed integer from the bytevector at the given index.
-/// Unlike the wider variants, the index addresses a single byte directly
-/// (offset `index`). If the index is out of bounds, this will error.
+/// Whether this machine stores numbers with the most significant byte first.
 ///
-/// (bytevector-s8-ref vector index)
-///
-/// * vector : bytes?
-/// * index : (and exact? int?)
+/// (system-big-endian?) -> bool?
 ///
 /// # Examples
 /// ```scheme
-/// (define vec (make-bytes 1 0))
-/// (bytevector-s8-set! vec 0 -100)
-/// (bytevector-s8-ref vec 0) ;; => -100
+/// (system-big-endian?) ;; => #false, on x86 and most ARM machines
 /// ```
-#[function(
-    name = "bytevector-s8-ref",
-    returns = Int,
-    args(ByteVector, Number)
-)]
-pub fn s8_bytes_ref(value: &SteelByteVector, index: usize) -> Result<SteelVal> {
-    let guard = value.vec.read();
-    guard
-        .get(index)
-        .ok_or_else(
-            throw!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard),
-        )
-        .map(|x| SteelVal::IntV(*x as i8 as isize))
+#[function(name = "system-big-endian?", returns = Bool, args(), raises = Never, constant = true)]
+pub fn system_big_endian() -> bool {
+    cfg!(target_endian = "big")
 }
 
-/// Writes an 8-bit signed integer into the bytevector at the given index.
-/// Unlike the wider variants, the index addresses a single byte directly
-/// (offset `index`). Will error if the index is out of bounds.
-///
-/// (bytevector-s8-set! vector index value)
-///
-/// * vector : bytes?
-/// * index : (and exact? int?)
-/// * value : int?
-///
-/// # Examples
-/// ```scheme
-/// (define vec (make-bytes 1 0))
-/// (bytevector-s8-set! vec 0 -100)
-/// (bytevector-s8-ref vec 0) ;; => -100
-/// ```
-#[function(
-    name = "bytevector-s8-set!",
-    returns = Void,
-    args(ByteVector, Number, Int)
-)]
-pub fn s8_bytes_set(value: &SteelByteVector, index: usize, byte: i8) -> Result<SteelVal> {
-    let mut guard = value.vec.write();
-
-    if index >= guard.len() {
-        stop!(Generic => "index out of bounds: index: {} of byte vector {:?}", index, guard);
+// The optional arguments after a value: whether it's big-endian (any value
+// but #false is true, as in Racket), then two indexes
+fn order_and_indexes(
+    who: &str,
+    rest: &mut RestArgsIter<'_, &SteelVal>,
+) -> Result<(bool, Option<usize>, Option<usize>)> {
+    let big = match rest.next() {
+        Some(value) => !matches!(value?, SteelVal::BoolV(false)),
+        None => cfg!(target_endian = "big"),
+    };
+    let mut index = || -> Result<Option<usize>> {
+        match rest.next() {
+            None => Ok(None),
+            Some(value) => match value? {
+                SteelVal::IntV(n) if *n >= 0 => Ok(Some(*n as usize)),
+                other => stop!(TypeMismatch => "{}: expected an exact non-negative integer index, found: {}", who, other),
+            },
+        }
+    };
+    let start = index()?;
+    let end = index()?;
+    if rest.next().is_some() {
+        stop!(ArityMismatch => "{}: too many arguments", who);
     }
+    Ok((big, start, end))
+}
 
-    guard[index] = byte as _;
+// The `size` bytes of a number, as `big` says. `bits` is two's complement.
+fn bits_to_bytes(bits: u64, size: usize, big: bool) -> ([u8; 8], core::ops::Range<usize>) {
+    if big {
+        (bits.to_be_bytes(), 8 - size..8)
+    } else {
+        (bits.to_le_bytes(), 0..size)
+    }
+}
 
-    Ok(SteelVal::Void)
+fn bytes_to_bits(bytes: &[u8], big: bool) -> u64 {
+    let mut buf = [0u8; 8];
+    if big {
+        buf[8 - bytes.len()..].copy_from_slice(bytes);
+        u64::from_be_bytes(buf)
+    } else {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(buf)
+    }
+}
+
+// The bytes from `start` to `end`, which have to be one of `sizes` long
+fn read_range<'a>(
+    who: &str,
+    bytes: &'a [u8],
+    start: Option<usize>,
+    end: Option<usize>,
+    sizes: &str,
+    ok: impl Fn(usize) -> bool,
+) -> Result<&'a [u8]> {
+    let start = start.unwrap_or(0);
+    let end = end.unwrap_or(bytes.len());
+    if start > end || end > bytes.len() {
+        stop!(Generic => "{}: index out of bounds: range {}..{} of a bytevector of {} bytes", who, start, end, bytes.len());
+    }
+    if !ok(end - start) {
+        stop!(Generic => "{}: the range has to be {} bytes long, found {}", who, sizes, end - start);
+    }
+    Ok(&bytes[start..end])
+}
+
+// Writes `size` bytes at `start` of `dest`, or into a new bytevector
+fn write_bytes(
+    who: &str,
+    bits: u64,
+    size: usize,
+    big: bool,
+    dest: Option<SteelVal>,
+    start: Option<usize>,
+) -> Result<SteelVal> {
+    let (buf, range) = bits_to_bytes(bits, size, big);
+    let Some(dest) = dest else {
+        if start.is_some() {
+            stop!(ArityMismatch => "{}: a start index needs a bytevector to write into", who);
+        }
+        return Ok(SteelVal::ByteVector(SteelByteVector::new(buf[range].to_vec())));
+    };
+    let SteelVal::ByteVector(vector) = &dest else {
+        stop!(TypeMismatch => "{}: expected a bytevector to write into, found: {}", who, dest);
+    };
+    let start = start.unwrap_or(0);
+    {
+        let mut guard = vector.vec.write();
+        let length = guard.len();
+        match start.checked_add(size) {
+            Some(end) if end <= length => guard[start..end].copy_from_slice(&buf[range]),
+            _ => {
+                let amount = if size == 1 { "a byte does".to_string() } else { format!("{size} bytes do") };
+                stop!(Generic => "{}: index out of bounds: {} not fit at index {} of a bytevector of {} bytes", who, amount, start, length)
+            }
+        }
+    }
+    Ok(dest)
+}
+
+// The optional arguments of a write: big-endian?, dest, start
+fn write_options(
+    who: &str,
+    rest: &mut RestArgsIter<'_, &SteelVal>,
+) -> Result<(bool, Option<SteelVal>, Option<usize>)> {
+    let big = match rest.next() {
+        Some(value) => !matches!(value?, SteelVal::BoolV(false)),
+        None => cfg!(target_endian = "big"),
+    };
+    let dest = rest.next().transpose()?.cloned();
+    let start = match rest.next().transpose()? {
+        None => None,
+        Some(SteelVal::IntV(n)) if *n >= 0 => Some(*n as usize),
+        Some(other) => stop!(TypeMismatch => "{}: expected an exact non-negative integer index, found: {}", who, other),
+    };
+    if rest.next().is_some() {
+        stop!(ArityMismatch => "{}: too many arguments", who);
+    }
+    Ok((big, dest, start))
+}
+
+/// Reads an integer from the bytes from `start` to `end`, which have to be
+/// 1, 2, 4 or 8 bytes long. As in Racket.
+///
+/// (integer-bytes->integer bytes signed? [big-endian? start end]) -> int?
+///
+/// * bytes : bytes?
+/// * signed? : any/c - whether the bytes are two's complement
+/// * big-endian? : any/c = (system-big-endian?)
+/// * start : int? = 0
+/// * end : int? = (bytes-length bytes)
+///
+/// # Examples
+/// ```scheme
+/// (integer-bytes->integer (bytes 1 2) #f #t) ;; => 258
+/// (integer-bytes->integer (bytes 255 255 0 0) #t #f 0 2) ;; => -1
+/// ```
+#[function(name = "integer-bytes->integer", args(ByteVector, Any, rest = Any))]
+pub fn integer_bytes_to_integer(
+    bytes: &SteelByteVector,
+    signed: &SteelVal,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    const WHO: &str = "integer-bytes->integer";
+    let (big, start, end) = order_and_indexes(WHO, &mut rest)?;
+    let guard = bytes.vec.read();
+    let range = read_range(WHO, &guard, start, end, "1, 2, 4 or 8", |n| {
+        matches!(n, 1 | 2 | 4 | 8)
+    })?;
+    let bits = bytes_to_bits(range, big);
+    if matches!(signed, SteelVal::BoolV(false)) {
+        bits.into_steelval()
+    } else {
+        let shift = 64 - 8 * range.len() as u32;
+        (((bits << shift) as i64) >> shift).into_steelval()
+    }
+}
+
+/// Writes an exact integer as `size` bytes (1, 2, 4 or 8), into `dest` at
+/// `start` if given, else into a new bytevector, and returns the bytevector.
+/// The integer has to fit. As in Racket.
+///
+/// (integer->integer-bytes n size signed? [big-endian? dest start]) -> bytes?
+///
+/// * n : int?
+/// * size : (or/c 1 2 4 8)
+/// * signed? : any/c - whether to write two's complement
+/// * big-endian? : any/c = (system-big-endian?)
+/// * dest : bytes? - written in place
+/// * start : int? = 0
+///
+/// # Examples
+/// ```scheme
+/// (integer->integer-bytes 258 2 #f #t) ;; => (bytes 1 2)
+/// (define b (make-bytes 4 0))
+/// (integer->integer-bytes -1 2 #t #f b 2) ;; b => (bytes 0 0 255 255)
+/// ```
+#[function(name = "integer->integer-bytes", args(Any, Int, Any, rest = Any))]
+pub fn integer_to_integer_bytes(
+    n: &SteelVal,
+    size: usize,
+    signed: &SteelVal,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    const WHO: &str = "integer->integer-bytes";
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        stop!(Generic => "{}: the size has to be 1, 2, 4 or 8, found {}", WHO, size);
+    }
+    let value: i128 = match n {
+        SteelVal::IntV(n) => *n as i128,
+        SteelVal::BigNum(n) => n.as_ref().try_into().unwrap_or(i128::MAX),
+        _ => stop!(TypeMismatch => "{}: expected an exact integer, found: {}", WHO, n),
+    };
+    let signed = !matches!(signed, SteelVal::BoolV(false));
+    let bits = 8 * size as u32;
+    let fits = if signed {
+        let half = 1i128 << (bits - 1);
+        (-half..half).contains(&value)
+    } else {
+        (0..1i128 << bits).contains(&value)
+    };
+    if !fits {
+        let kind = if signed { "signed" } else { "unsigned" };
+        stop!(Generic => "{}: {} does not fit in {} {} bytes", WHO, n, size, kind);
+    }
+    let (big, dest, start) = write_options(WHO, &mut rest)?;
+    write_bytes(WHO, value as u64, size, big, dest, start)
+}
+
+/// Reads a float from the bytes from `start` to `end`, which have to be 4 or
+/// 8 bytes long. As in Racket.
+///
+/// (floating-point-bytes->real bytes [big-endian? start end]) -> float?
+///
+/// * bytes : bytes?
+/// * big-endian? : any/c = (system-big-endian?)
+/// * start : int? = 0
+/// * end : int? = (bytes-length bytes)
+///
+/// # Examples
+/// ```scheme
+/// (floating-point-bytes->real (real->floating-point-bytes 1.5 8)) ;; => 1.5
+/// ```
+#[function(name = "floating-point-bytes->real", returns = Float, args(ByteVector, rest = Any))]
+pub fn floating_point_bytes_to_real(
+    bytes: &SteelByteVector,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    const WHO: &str = "floating-point-bytes->real";
+    let (big, start, end) = order_and_indexes(WHO, &mut rest)?;
+    let guard = bytes.vec.read();
+    let range = read_range(WHO, &guard, start, end, "4 or 8", |n| matches!(n, 4 | 8))?;
+    let bits = bytes_to_bits(range, big);
+    Ok(SteelVal::NumV(if range.len() == 4 {
+        f32::from_bits(bits as u32) as f64
+    } else {
+        f64::from_bits(bits)
+    }))
+}
+
+/// Writes a real number as a float of `size` bytes (4 or 8), into `dest` at
+/// `start` if given, else into a new bytevector, and returns the bytevector.
+/// Exact numbers are converted. As in Racket.
+///
+/// (real->floating-point-bytes x size [big-endian? dest start]) -> bytes?
+///
+/// * x : real?
+/// * size : (or/c 4 8)
+/// * big-endian? : any/c = (system-big-endian?)
+/// * dest : bytes? - written in place
+/// * start : int? = 0
+///
+/// # Examples
+/// ```scheme
+/// (real->floating-point-bytes 1 4 #t) ;; => (bytes 63 128 0 0)
+/// ```
+#[function(name = "real->floating-point-bytes", args(Any, Int, rest = Any))]
+pub fn real_to_floating_point_bytes(
+    x: &SteelVal,
+    size: usize,
+    mut rest: RestArgsIter<'_, &SteelVal>,
+) -> Result<SteelVal> {
+    const WHO: &str = "real->floating-point-bytes";
+    let Some(value) = crate::primitives::numbers::real_to_f64(x) else {
+        stop!(TypeMismatch => "{}: expected a real number, found: {}", WHO, x);
+    };
+    let bits = match size {
+        4 => (value as f32).to_bits() as u64,
+        8 => value.to_bits(),
+        _ => stop!(Generic => "{}: the size has to be 4 or 8, found {}", WHO, size),
+    };
+    let (big, dest, start) = write_options(WHO, &mut rest)?;
+    write_bytes(WHO, bits, size, big, dest, start)
 }

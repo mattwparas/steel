@@ -585,6 +585,27 @@ impl<T> Vec<T> {
         }
     }
 
+    /// Grows to `len` elements, the new ones copies of `value`, or
+    /// truncates to `len`. Growth is amortized as in [`Vec::reserve`].
+    pub fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        if len <= self.len {
+            self.truncate(len);
+            return;
+        }
+        self.reserve(len - self.len);
+        unsafe {
+            let base = self.as_mut_ptr();
+            for i in self.len..len {
+                base.add(i).write(value.clone());
+                // Kept up to date, so a panicking clone leaks nothing
+                self.len = i + 1;
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         let elems: *mut [T] = &mut self[..];
 

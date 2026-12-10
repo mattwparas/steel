@@ -164,6 +164,22 @@
 (assert-equal! 1/2 (inexact->exact 1/2))
 (assert-equal! 2 (inexact->exact 2))
 
+;; Whole floats past the fixnums become bignums, not the largest fixnum,
+;; both in the primitive and once a caller is jitted
+(define (exacts xs) (map exact xs))
+(define (exacts-hot n)
+  (if (= n 0)
+      (exacts '(1e19 -1e19 1e300 9223372036854775807.0 -9223372036854775808.0 -4.0 0.0))
+      (begin (exacts '(1e19 2.0)) (exacts-hot (- n 1)))))
+(define hot (exacts-hot 3000))
+(assert-equal! (list 10000000000000000000 -10000000000000000000
+                     9223372036854775808 -9223372036854775808 -4 0)
+               (cons (car hot) (cons (cadr hot) (cdddr hot))))
+(assert! (and (exact? (caddr hot)) (= (caddr hot) 1e300)))
+(assert-equal! 10000000000000000000 (exact 1e19))
+(assert-equal! (expt 2 100) (exact (expt 2. 100)))
+(assert-equal! -9223372036854775808 (exact -9223372036854775808.0))
+
 (assert! (finite? 1))
 (assert! (finite? 1.0))
 (assert! (finite? 1/2))

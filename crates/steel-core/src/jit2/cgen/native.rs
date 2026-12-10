@@ -8,130 +8,6 @@ use super::*;
 use crate::values::structs::StructStorage;
 
 // Byte offset from the pointer a HeapRef holds to the boxed value's lock.
-/// The element type of a typed bytevector accessor (`bytevector-u16-ref`
-/// and the like; `u8` is `bytes-ref`'s own path). Elements are in native byte
-/// order, as the primitives read them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ByteElement {
-    S8,
-    U16,
-    S16,
-    U32,
-    S32,
-    U64,
-    S64,
-    F32,
-    F64,
-}
-
-impl ByteElement {
-    // log2 of the width
-    fn shift(self) -> i64 {
-        match self {
-            ByteElement::S8 => 0,
-            ByteElement::U16 | ByteElement::S16 => 1,
-            ByteElement::U32 | ByteElement::S32 | ByteElement::F32 => 2,
-            ByteElement::U64 | ByteElement::S64 | ByteElement::F64 => 3,
-        }
-    }
-
-    pub(super) fn is_float(self) -> bool {
-        matches!(self, ByteElement::F32 | ByteElement::F64)
-    }
-
-    // The element at `slot`, as the payload of the value it reads as: an
-    // integer's bits, or a float's as an f64
-    fn load(self, ctx: &mut FunctionTranslator<'_>, slot: Value) -> Value {
-        let flags = MemFlagsData::trusted();
-        let ins = ctx.builder.ins();
-        match self {
-            ByteElement::S8 => ins.sload8(types::I64, flags, slot, 0),
-            ByteElement::U16 => ins.uload16(types::I64, flags, slot, 0),
-            ByteElement::S16 => ins.sload16(types::I64, flags, slot, 0),
-            ByteElement::U32 => ins.uload32(flags, slot, 0),
-            ByteElement::S32 => ins.sload32(flags, slot, 0),
-            ByteElement::U64 | ByteElement::S64 | ByteElement::F64 => {
-                ins.load(types::I64, flags, slot, 0)
-            }
-            ByteElement::F32 => {
-                let single = ins.load(types::F32, flags, slot, 0);
-                let double = ctx.builder.ins().fpromote(types::F64, single);
-                ctx.builder
-                    .ins()
-                    .bitcast(types::I64, MemFlagsData::new(), double)
-            }
-        }
-    }
-
-    // Stores a value's payload `bits` into the element at `slot`
-    fn store(self, ctx: &mut FunctionTranslator<'_>, bits: Value, slot: Value) {
-        let flags = MemFlagsData::trusted();
-        match self {
-            ByteElement::S8 => {
-                ctx.builder.ins().istore8(flags, bits, slot, 0);
-            }
-            ByteElement::U16 | ByteElement::S16 => {
-                ctx.builder.ins().istore16(flags, bits, slot, 0);
-            }
-            ByteElement::U32 | ByteElement::S32 => {
-                ctx.builder.ins().istore32(flags, bits, slot, 0);
-            }
-            ByteElement::U64 | ByteElement::S64 | ByteElement::F64 => {
-                ctx.builder.ins().store(flags, bits, slot, 0);
-            }
-            ByteElement::F32 => {
-                let double = ctx
-                    .builder
-                    .ins()
-                    .bitcast(types::F64, MemFlagsData::new(), bits);
-                let single = ctx.builder.ins().fdemote(types::F32, double);
-                ctx.builder.ins().store(flags, single, slot, 0);
-            }
-        }
-    }
-
-    // Whether an integer (or float) value fits the element, as the
-    // primitive's argument conversion decides. Negatives are huge unsigned
-    // numbers, so one unsigned comparison checks an unsigned element.
-    fn in_range(self, ctx: &mut FunctionTranslator<'_>, bits: Value) -> Value {
-        let signed = |ctx: &mut FunctionTranslator<'_>, min: i64, max: i64| {
-            let above = ctx
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, min);
-            let below = ctx
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThanOrEqual, bits, max);
-            ctx.builder.ins().band(above, below)
-        };
-        match self {
-            ByteElement::S8 => signed(ctx, i8::MIN as i64, i8::MAX as i64),
-            ByteElement::S16 => signed(ctx, i16::MIN as i64, i16::MAX as i64),
-            ByteElement::S32 => signed(ctx, i32::MIN as i64, i32::MAX as i64),
-            ByteElement::U16 => {
-                ctx.builder
-                    .ins()
-                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u16::MAX as i64)
-            }
-            ByteElement::U32 => {
-                ctx.builder
-                    .ins()
-                    .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, bits, u32::MAX as i64)
-            }
-            ByteElement::U64 => {
-                ctx.builder
-                    .ins()
-                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0)
-            }
-            ByteElement::S64 | ByteElement::F32 | ByteElement::F64 => {
-                let one = ctx.builder.ins().iconst(types::I8, 1);
-                one
-            }
-        }
-    }
-}
-
 // A strong box is `Gc<SpinLock<SteelVal>>`: the lock word, then the value, in
 // the BiasedRc box's data.
 const fn strong_box_lock_offset() -> i64 {
@@ -3449,30 +3325,137 @@ impl<'a> FunctionTranslator<'a> {
         )
     }
 
-    /// `bytevector-s8-ref`, `-u16-ref`, ... `-f64-ref` with no call. As
-    /// `inline_bytes_ref`, for an element of `kind`: the index counts elements,
-    /// so the bound is the length over the width and the address the index
-    /// times it. The locked region gives back whether the read happened, and
-    /// the bits through a variable, since every bit pattern is a value. A `u64`
-    /// past the fixnums is a bignum, which the primitive makes.
-    pub(super) fn inline_typed_bytes_ref(
+    // Racket's byte conversions (`integer-bytes->integer` and the rest) with
+    // every argument given, with no call. The size, signedness and byte order
+    // are run time values: the checks on them are a few compares, and a
+    // constant one folds away. Anything the fast path doesn't take (a size it
+    // doesn't allow, an index out of range, a flag that isn't a boolean, a
+    // result that needs a bignum) calls the primitive.
+
+    // Whether `size` is one of `sizes`
+    fn size_is(&mut self, size: Value, sizes: &[i64]) -> Value {
+        let mut any = self.builder.ins().iconst(types::I8, 0);
+        for &n in sizes {
+            let is = self.builder.ins().icmp_imm_s(IntCC::Equal, size, n);
+            any = self.builder.ins().bor(any, is);
+        }
+        any
+    }
+
+    // 64 - 8 * size: how far a `size` byte number is from filling 64 bits
+    fn spare_bits(&mut self, size: Value) -> Value {
+        let bits = self.builder.ins().ishl_imm_u(size, 3);
+        let sixty_four = self.i64_const(64);
+        self.builder.ins().isub(sixty_four, bits)
+    }
+
+    // The low `size` bytes of `bits` in the other byte order when `swap`
+    fn maybe_swap(&mut self, bits: Value, size: Value, swap: Value) -> Value {
+        let spare = self.spare_bits(size);
+        let reversed = self.builder.ins().bswap(bits);
+        let reversed = self.builder.ins().ushr(reversed, spare);
+        self.builder.ins().select(swap, reversed, bits)
+    }
+
+    // Whether a big-endian flag (a boolean's payload) is the other byte order
+    fn swap_for(&mut self, big: Value) -> Value {
+        let cc = if cfg!(target_endian = "big") {
+            IntCC::Equal
+        } else {
+            IntCC::NotEqual
+        };
+        self.builder.ins().icmp_imm_s(cc, big, 0)
+    }
+
+    // The `size` bytes at `slot`, zero extended. `size` is one of `sizes`
+    fn load_sized(&mut self, slot: Value, size: Value, sizes: &[i64]) -> Value {
+        let flags = MemFlagsData::trusted();
+        let (&first, rest) = sizes.split_first().expect("a size");
+        let load = |ctx: &mut Self, n: i64| match n {
+            1 => ctx.builder.ins().uload8(types::I64, flags, slot, 0),
+            2 => ctx.builder.ins().uload16(types::I64, flags, slot, 0),
+            4 => ctx.builder.ins().uload32(flags, slot, 0),
+            _ => ctx.builder.ins().load(types::I64, flags, slot, 0),
+        };
+        if rest.is_empty() {
+            return load(self, first);
+        }
+        let is = self.builder.ins().icmp_imm_s(IntCC::Equal, size, first);
+        let rest = rest.to_vec();
+        self.converging_if(
+            is,
+            |ctx| load(ctx, first),
+            |ctx| ctx.load_sized(slot, size, &rest),
+            types::I64,
+        )
+    }
+
+    // Stores the low `size` bytes of `bits` at `slot`
+    fn store_sized(&mut self, slot: Value, bits: Value, size: Value, sizes: &[i64]) {
+        let flags = MemFlagsData::trusted();
+        let (&first, rest) = sizes.split_first().expect("a size");
+        let store = |ctx: &mut Self, n: i64| {
+            match n {
+                1 => ctx.builder.ins().istore8(flags, bits, slot, 0),
+                2 => ctx.builder.ins().istore16(flags, bits, slot, 0),
+                4 => ctx.builder.ins().istore32(flags, bits, slot, 0),
+                _ => ctx.builder.ins().store(flags, bits, slot, 0),
+            };
+            ctx.i64_const(0)
+        };
+        if rest.is_empty() {
+            store(self, first);
+            return;
+        }
+        let is = self.builder.ins().icmp_imm_s(IntCC::Equal, size, first);
+        let rest = rest.to_vec();
+        self.converging_if(
+            is,
+            |ctx| store(ctx, first),
+            |ctx| {
+                ctx.store_sized(slot, bits, size, &rest);
+                ctx.i64_const(0)
+            },
+            types::I64,
+        );
+    }
+
+    /// `(integer-bytes->integer bv signed? big-endian? start end)`, or with
+    /// `float`, `(floating-point-bytes->real bv big-endian? start end)`
+    pub(super) fn inline_bytes_to_number(
         &mut self,
-        kind: ByteElement,
-        bytevector: Value,
-        index: Value,
+        float: bool,
+        args: &[Value],
         owned: bool,
         fallback: impl Fn(&mut Self) -> Value,
     ) -> Value {
-        let both = self.tags_are(&[
+        let (bytevector, signed, big, start, end) = if float {
+            (args[0], None, args[1], args[2], args[3])
+        } else {
+            (args[0], Some(args[1]), args[2], args[3], args[4])
+        };
+        let sizes: &[i64] = if float { &[8, 4] } else { &[8, 4, 2, 1] };
+
+        let mut checks = vec![
             (bytevector, SteelVal::BYTEVECTOR_TAG),
-            (index, SteelVal::INT_TAG),
-        ]);
+            (big, SteelVal::BOOL_TAG),
+            (start, SteelVal::INT_TAG),
+            (end, SteelVal::INT_TAG),
+        ];
+        if let Some(signed) = signed {
+            checks.push((signed, SteelVal::BOOL_TAG));
+        }
+        let tags_ok = self.tags_are(&checks);
 
         self.converging_if_else_cold(
-            both,
+            tags_ok,
             |ctx| {
                 let ptr = ctx.unbox_value_to_pointer(bytevector);
-                let idx = ctx.unbox_value_to_pointer(index);
+                let from = ctx.unbox_value_to_pointer(start);
+                let to = ctx.unbox_value_to_pointer(end);
+                let big = ctx.unbox_value_to_pointer(big);
+                let size = ctx.builder.ins().isub(to, from);
+                let size_ok = ctx.size_is(size, sizes);
 
                 let bits = ctx.builder.declare_var(types::I64);
                 let zero = ctx.i64_const(0);
@@ -3485,12 +3468,20 @@ impl<'a> FunctionTranslator<'a> {
                         ptr,
                         byte_vec_len_offset(),
                     );
-                    let count = ctx.builder.ins().ushr_imm_u(len, kind.shift());
-                    // Unsigned, so a negative index fails the same comparison
-                    let in_bounds = ctx.builder.ins().icmp(IntCC::UnsignedLessThan, idx, count);
+                    // Unsigned, so a negative index fails too
+                    let ordered = ctx
+                        .builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, from, to);
+                    let inside = ctx
+                        .builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, to, len);
+                    let ok = ctx.builder.ins().band(ordered, inside);
+                    let ok = ctx.builder.ins().band(ok, size_ok);
 
                     ctx.converging_if(
-                        in_bounds,
+                        ok,
                         |ctx| {
                             let buf = ctx.builder.ins().load(
                                 types::I64,
@@ -3498,9 +3489,8 @@ impl<'a> FunctionTranslator<'a> {
                                 ptr,
                                 byte_vec_buf_offset(),
                             );
-                            let offset = ctx.builder.ins().ishl_imm_u(idx, kind.shift());
-                            let slot = ctx.builder.ins().iadd(buf, offset);
-                            let value = kind.load(ctx, slot);
+                            let slot = ctx.builder.ins().iadd(buf, from);
+                            let value = ctx.load_sized(slot, size, sizes);
                             ctx.builder.def_var(bits, value);
                             ctx.i64_const(1)
                         },
@@ -3509,15 +3499,40 @@ impl<'a> FunctionTranslator<'a> {
                     )
                 });
 
-                let value = ctx.builder.use_var(bits);
+                let raw = ctx.builder.use_var(bits);
+                let swap = ctx.swap_for(big);
+                let ordered = ctx.maybe_swap(raw, size, swap);
                 let mut ok = ctx.builder.ins().icmp_imm_s(IntCC::Equal, read, 1);
-                if kind == ByteElement::U64 {
-                    let fixnum =
-                        ctx.builder
-                            .ins()
-                            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, value, 0);
+
+                let (tag, value) = if let Some(signed) = signed {
+                    let signed = ctx.unbox_value_to_pointer(signed);
+                    let signed = ctx.builder.ins().icmp_imm_s(IntCC::NotEqual, signed, 0);
+                    let spare = ctx.spare_bits(size);
+                    let widened = ctx.builder.ins().ishl(ordered, spare);
+                    let widened = ctx.builder.ins().sshr(widened, spare);
+                    let value = ctx.builder.ins().select(signed, widened, ordered);
+                    // Eight unsigned bytes past i64::MAX are a bignum
+                    let negative = ctx.builder.ins().icmp_imm_s(IntCC::SignedLessThan, value, 0);
+                    let unsigned = ctx.builder.ins().bnot(signed);
+                    let bignum = ctx.builder.ins().band(negative, unsigned);
+                    let fixnum = ctx.builder.ins().bnot(bignum);
                     ok = ctx.builder.ins().band(ok, fixnum);
-                }
+                    (discriminant(&SteelVal::IntV(0)), value)
+                } else {
+                    let low = ctx.builder.ins().ireduce(types::I32, ordered);
+                    let single = ctx
+                        .builder
+                        .ins()
+                        .bitcast(types::F32, MemFlagsData::new(), low);
+                    let double = ctx.builder.ins().fpromote(types::F64, single);
+                    let promoted = ctx
+                        .builder
+                        .ins()
+                        .bitcast(types::I64, MemFlagsData::new(), double);
+                    let four = ctx.builder.ins().icmp_imm_s(IntCC::Equal, size, 4);
+                    let value = ctx.builder.ins().select(four, promoted, ordered);
+                    (discriminant(&SteelVal::NumV(0.0)), value)
+                };
 
                 ctx.converging_if_else_cold(
                     ok,
@@ -3525,11 +3540,6 @@ impl<'a> FunctionTranslator<'a> {
                         if owned {
                             ctx.drop_tagged_value(bytevector);
                         }
-                        let tag = if kind.is_float() {
-                            discriminant(&SteelVal::NumV(0.0))
-                        } else {
-                            discriminant(&SteelVal::IntV(0))
-                        };
                         ctx.encode_value(tag as i64, value)
                     },
                     |ctx| fallback(ctx),
@@ -3541,37 +3551,96 @@ impl<'a> FunctionTranslator<'a> {
         )
     }
 
-    /// `bytevector-s8-set!` ... `-f64-set!` with no call. Integers have to fit
-    /// the element, as the primitive's argument conversion checks; a float
-    /// element takes a float (anything else goes to the primitive, which
-    /// converts it). Returns 1 from the locked region when the store happened.
-    pub(super) fn inline_typed_bytes_set(
+    /// `(integer->integer-bytes n size signed? big-endian? dest start)`, or
+    /// with `float`, `(real->floating-point-bytes x size big-endian? dest
+    /// start)`, which writes into `dest` and returns it. A float takes a
+    /// fixnum too, converted as the primitive does.
+    pub(super) fn inline_number_to_bytes(
         &mut self,
-        kind: ByteElement,
-        bytevector: Value,
-        index: Value,
-        value: Value,
+        float: bool,
+        args: &[Value],
         owned: bool,
         fallback: impl Fn(&mut Self) -> Value,
     ) -> Value {
-        let value_tag = if kind.is_float() {
-            SteelVal::FLOAT_TAG
+        let (value, size, signed, big, dest, start) = if float {
+            (args[0], args[1], None, args[2], args[3], args[4])
         } else {
-            SteelVal::INT_TAG
+            (args[0], args[1], Some(args[2]), args[3], args[4], args[5])
         };
-        let tags_ok = self.tags_are(&[
-            (bytevector, SteelVal::BYTEVECTOR_TAG),
-            (index, SteelVal::INT_TAG),
-            (value, value_tag),
-        ]);
+        let sizes: &[i64] = if float { &[8, 4] } else { &[8, 4, 2, 1] };
+
+        let mut checks = vec![
+            (size, SteelVal::INT_TAG),
+            (big, SteelVal::BOOL_TAG),
+            (dest, SteelVal::BYTEVECTOR_TAG),
+            (start, SteelVal::INT_TAG),
+        ];
+        if let Some(signed) = signed {
+            checks.push((signed, SteelVal::BOOL_TAG));
+        }
+        let mut tags_ok = self.tags_are(&checks);
+        let value_is_int = self.is_type(value, SteelVal::INT_TAG);
+        let value_ok = if float {
+            let value_is_float = self.is_type(value, SteelVal::FLOAT_TAG);
+            self.builder.ins().bor(value_is_float, value_is_int)
+        } else {
+            value_is_int
+        };
+        tags_ok = self.builder.ins().band(tags_ok, value_ok);
 
         self.converging_if_else_cold(
             tags_ok,
             |ctx| {
-                let ptr = ctx.unbox_value_to_pointer(bytevector);
-                let idx = ctx.unbox_value_to_pointer(index);
-                let bits = ctx.unbox_value_to_pointer(value);
-                let in_range = kind.in_range(ctx, bits);
+                let payload = ctx.unbox_value_to_pointer(value);
+                let size_v = ctx.unbox_value_to_pointer(size);
+                let big = ctx.unbox_value_to_pointer(big);
+                let ptr = ctx.unbox_value_to_pointer(dest);
+                let at = ctx.unbox_value_to_pointer(start);
+                let mut ok = ctx.size_is(size_v, sizes);
+
+                let bits = if let Some(signed) = signed {
+                    // It fits when shifting the spare bits out and back
+                    // gives it back
+                    let signed = ctx.unbox_value_to_pointer(signed);
+                    let signed = ctx.builder.ins().icmp_imm_s(IntCC::NotEqual, signed, 0);
+                    let spare = ctx.spare_bits(size_v);
+                    let up = ctx.builder.ins().ishl(payload, spare);
+                    let back_signed = ctx.builder.ins().sshr(up, spare);
+                    let back_unsigned = ctx.builder.ins().ushr(up, spare);
+                    let fits_signed = ctx.builder.ins().icmp(IntCC::Equal, back_signed, payload);
+                    let fits_unsigned =
+                        ctx.builder.ins().icmp(IntCC::Equal, back_unsigned, payload);
+                    let not_negative = ctx.builder.ins().icmp_imm_s(
+                        IntCC::SignedGreaterThanOrEqual,
+                        payload,
+                        0,
+                    );
+                    let fits_unsigned = ctx.builder.ins().band(fits_unsigned, not_negative);
+                    let fits = ctx.builder.ins().select(signed, fits_signed, fits_unsigned);
+                    ok = ctx.builder.ins().band(ok, fits);
+                    payload
+                } else {
+                    let converted = ctx.builder.ins().fcvt_from_sint(types::F64, payload);
+                    let converted = ctx
+                        .builder
+                        .ins()
+                        .bitcast(types::I64, MemFlagsData::new(), converted);
+                    let double_bits = ctx.builder.ins().select(value_is_int, converted, payload);
+                    let double = ctx
+                        .builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), double_bits);
+                    let single = ctx.builder.ins().fdemote(types::F32, double);
+                    let single = ctx
+                        .builder
+                        .ins()
+                        .bitcast(types::I32, MemFlagsData::new(), single);
+                    let single = ctx.builder.ins().uextend(types::I64, single);
+                    let four = ctx.builder.ins().icmp_imm_s(IntCC::Equal, size_v, 4);
+                    ctx.builder.ins().select(four, single, double_bits)
+                };
+                let swap = ctx.swap_for(big);
+                let bits = ctx.maybe_swap(bits, size_v, swap);
 
                 let stored = ctx.with_byte_vec_lock(ptr, |ctx| {
                     let len = ctx.builder.ins().load(
@@ -3580,12 +3649,21 @@ impl<'a> FunctionTranslator<'a> {
                         ptr,
                         byte_vec_len_offset(),
                     );
-                    let count = ctx.builder.ins().ushr_imm_u(len, kind.shift());
-                    let in_bounds = ctx.builder.ins().icmp(IntCC::UnsignedLessThan, idx, count);
-                    let ok = ctx.builder.ins().band(in_bounds, in_range);
+                    // A negative start wraps round to past the end
+                    let end = ctx.builder.ins().iadd(at, size_v);
+                    let ordered = ctx
+                        .builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, at, end);
+                    let inside = ctx
+                        .builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, end, len);
+                    let fits = ctx.builder.ins().band(ordered, inside);
+                    let fits = ctx.builder.ins().band(fits, ok);
 
                     ctx.converging_if(
-                        ok,
+                        fits,
                         |ctx| {
                             let buf = ctx.builder.ins().load(
                                 types::I64,
@@ -3593,9 +3671,8 @@ impl<'a> FunctionTranslator<'a> {
                                 ptr,
                                 byte_vec_buf_offset(),
                             );
-                            let offset = ctx.builder.ins().ishl_imm_u(idx, kind.shift());
-                            let slot = ctx.builder.ins().iadd(buf, offset);
-                            kind.store(ctx, bits, slot);
+                            let slot = ctx.builder.ins().iadd(buf, at);
+                            ctx.store_sized(slot, bits, size_v, sizes);
                             ctx.i64_const(1)
                         },
                         |ctx| ctx.i64_const(0),
@@ -3604,14 +3681,14 @@ impl<'a> FunctionTranslator<'a> {
                 });
 
                 let ok = ctx.builder.ins().icmp_imm_s(IntCC::Equal, stored, 1);
-
                 ctx.converging_if_else_cold(
                     ok,
                     |ctx| {
-                        if owned {
-                            ctx.drop_tagged_value(bytevector);
+                        // The result is `dest`, which this call owns
+                        if !owned {
+                            ctx.clone_value(dest);
                         }
-                        ctx.encode_void()
+                        dest
                     },
                     |ctx| fallback(ctx),
                     types::I128,

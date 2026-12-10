@@ -1602,6 +1602,17 @@ fn check_send_sync() {
 /// compile to a load and a store.
 pub type ByteVectorStorage = Gc<SpinLock<steel_vec::Vec<u8>>>;
 
+/// A bytevector. From Rust, read and change its bytes with
+/// [`SteelByteVector::with_bytes`] and [`SteelByteVector::with_bytes_mut`],
+/// or several at once with [`SteelByteVector::with_bytes_all`] and
+/// [`SteelByteVector::with_bytes_mut_and`]. A function registered with
+/// `register_fn` can take and return a `SteelByteVector`.
+///
+/// The bytes are not aligned, so read an `f32` element with
+/// `f32::from_ne_bytes` over `chunks_exact(4)`, or
+/// `ptr::read_unaligned`, not by casting the slice. Loops written that way
+/// are vectorised by the compiler; the typed-array primitives
+/// (`primitives/bytevectors/arrays.rs`) are written like that.
 #[derive(Clone, Debug)]
 pub struct SteelByteVector {
     pub(crate) vec: ByteVectorStorage,
@@ -1668,6 +1679,80 @@ impl SteelByteVector {
         f(&mut self.bytes_mut())
     }
 
+    /// Whether `self` and `other` are the same bytevector, not just equal
+    /// bytes. Two of them can't both be borrowed through [`bytes`] and
+    /// [`bytes_mut`] at once if they're the same; see
+    /// [`SteelByteVector::with_bytes_mut_and`].
+    ///
+    /// [`bytes`]: SteelByteVector::bytes
+    /// [`bytes_mut`]: SteelByteVector::bytes_mut
+    pub fn same(&self, other: &SteelByteVector) -> bool {
+        Gc::ptr_eq(&self.vec, &other.vec)
+    }
+
+    /// Calls `f` with the bytes of every bytevector in `sources`, in order.
+    /// A bytevector given more than once is locked once, and they're locked
+    /// in a fixed order, so two calls over the same bytevectors can't wait
+    /// on each other forever. The same rules as [`SteelByteVector::bytes`]
+    /// apply inside `f`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use steel::rvals::SteelByteVector;
+    /// let a = SteelByteVector::new(vec![1, 2]);
+    /// let b = SteelByteVector::new(vec![3, 4]);
+    /// let dot = SteelByteVector::with_bytes_all([&a, &b, &a], |[a, b, _]| {
+    ///     a.iter().zip(b).map(|(x, y)| x * y).sum::<u8>()
+    /// });
+    /// assert_eq!(dot, 11);
+    /// ```
+    pub fn with_bytes_all<const N: usize, R>(
+        sources: [&SteelByteVector; N],
+        f: impl FnOnce([&[u8]; N]) -> R,
+    ) -> R {
+        let (_, guards, links) = lock_in_order(None, sources);
+        f(core::array::from_fn(|i| match links[i] {
+            Link::Dest => unreachable!(),
+            Link::Guard(j) => &guards[j].as_ref().unwrap()[..],
+        }))
+    }
+
+    /// Calls `f` with the bytes of `self` to change, as
+    /// [`SteelByteVector::with_bytes_mut`], and the bytes of each of
+    /// `sources` to read, locked as in [`SteelByteVector::with_bytes_all`].
+    /// A source that is `self` can't be borrowed twice, so it is given as
+    /// [`ByteSource::Dest`]: read it from the bytes being changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use steel::rvals::{ByteSource, SteelByteVector};
+    /// let dest = SteelByteVector::new(vec![1, 2]);
+    /// let other = SteelByteVector::new(vec![10, 20]);
+    /// // dest[i] += other[i] + dest[i]
+    /// dest.with_bytes_mut_and([&other, &dest], |dest, [other, again]| {
+    ///     let ByteSource::Bytes(other) = other else { unreachable!() };
+    ///     assert!(matches!(again, ByteSource::Dest));
+    ///     for (d, o) in dest.iter_mut().zip(other) {
+    ///         *d += o + *d;
+    ///     }
+    /// });
+    /// assert_eq!(dest.to_vec(), vec![12, 24]);
+    /// ```
+    pub fn with_bytes_mut_and<const N: usize, R>(
+        &self,
+        sources: [&SteelByteVector; N],
+        f: impl FnOnce(&mut [u8], [ByteSource<'_>; N]) -> R,
+    ) -> R {
+        let (dest, guards, links) = lock_in_order(Some(self), sources);
+        let places = core::array::from_fn(|i| match links[i] {
+            Link::Dest => ByteSource::Dest,
+            Link::Guard(j) => ByteSource::Bytes(&guards[j].as_ref().unwrap()[..]),
+        });
+        f(&mut dest.unwrap()[..], places)
+    }
+
     /// A copy of the bytes.
     pub fn to_vec(&self) -> Vec<u8> {
         self.bytes().to_vec()
@@ -1681,6 +1766,83 @@ impl SteelByteVector {
     /// Whether there are no bytes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// A bytevector read in [`SteelByteVector::with_bytes_mut_and`]
+#[derive(Clone, Copy, Debug)]
+pub enum ByteSource<'a> {
+    /// The bytevector being changed: read from its bytes
+    Dest,
+    /// Another one's bytes
+    Bytes(&'a [u8]),
+}
+
+// Where a source's bytes are once locked: the destination's, or the guard
+// at an index
+#[derive(Clone, Copy)]
+enum Link {
+    Dest,
+    Guard(usize),
+}
+
+type ByteGuard<'a> = crate::values::lock::SpinGuard<'a, steel_vec::Vec<u8>>;
+
+// Locks `dest` (for writing) and `sources` (for reading), each bytevector
+// once, in address order. The guard for a source is at the index of its
+// first appearance.
+fn lock_in_order<'a, const N: usize>(
+    dest: Option<&'a SteelByteVector>,
+    sources: [&'a SteelByteVector; N],
+) -> (Option<ByteGuard<'a>>, [Option<ByteGuard<'a>>; N], [Link; N]) {
+    let links: [Link; N] = core::array::from_fn(|i| {
+        if dest.is_some_and(|d| d.same(sources[i])) {
+            Link::Dest
+        } else {
+            Link::Guard((0..i).find(|&j| sources[j].same(sources[i])).unwrap_or(i))
+        }
+    });
+    let address = |x: &SteelByteVector| Gc::as_ptr(&x.vec) as usize;
+    let mut order: [usize; N] = core::array::from_fn(|i| i);
+    order.sort_unstable_by_key(|&i| address(sources[i]));
+
+    let mut dest_guard = None;
+    let mut guards: [Option<ByteGuard<'a>>; N] = core::array::from_fn(|_| None);
+    for i in order {
+        if let Some(d) = dest {
+            if dest_guard.is_none() && address(d) < address(sources[i]) {
+                dest_guard = Some(d.vec.write());
+            }
+        }
+        if matches!(links[i], Link::Guard(j) if j == i) {
+            guards[i] = Some(sources[i].vec.read());
+        }
+    }
+    if let Some(d) = dest {
+        if dest_guard.is_none() {
+            dest_guard = Some(d.vec.write());
+        }
+    }
+    (dest_guard, guards, links)
+}
+
+impl FromSteelVal for SteelByteVector {
+    const ARG_TYPE: crate::value_type::ArgType =
+        crate::value_type::ArgType(&[crate::value_type::ValueType::ByteVector]);
+
+    fn from_steelval(val: &SteelVal) -> Result<Self> {
+        match val {
+            SteelVal::ByteVector(bytes) => Ok(bytes.clone()),
+            _ => stop!(ConversionError => "expected a bytevector, found: {}", val),
+        }
+    }
+}
+
+impl IntoSteelVal for SteelByteVector {
+    const RETURN_TYPE: crate::value_type::ValueType = crate::value_type::ValueType::ByteVector;
+
+    fn into_steelval(self) -> Result<SteelVal> {
+        Ok(SteelVal::ByteVector(self))
     }
 }
 

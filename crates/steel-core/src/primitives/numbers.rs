@@ -6,7 +6,9 @@ use core::ops::{BitAnd, BitOr, BitXor, Neg};
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_rational::{BigRational, Ratio, Rational32};
-use num_traits::{pow::Pow, CheckedAdd, CheckedMul, Euclid, One, Signed, ToPrimitive, Zero};
+use num_traits::{
+    pow::Pow, CheckedAdd, CheckedMul, Euclid, FromPrimitive, One, Signed, ToPrimitive, Zero,
+};
 
 /// Checks if the given value is a number
 ///
@@ -1350,16 +1352,23 @@ pub fn inexactp(value: &SteelVal) -> bool {
     }
 }
 
+// A real number as a float, or None for anything else
+pub(crate) fn real_to_f64(number: &SteelVal) -> Option<f64> {
+    match number {
+        SteelVal::IntV(i) => Some(*i as f64),
+        SteelVal::Rational(f) => f.to_f64(),
+        SteelVal::BigRational(f) => f.to_f64(),
+        SteelVal::NumV(n) => Some(*n),
+        SteelVal::BigNum(n) => n.to_f64(),
+        _ => None,
+    }
+}
+
 fn number_to_float(number: &SteelVal) -> Result<f64> {
-    let res = match number {
-        SteelVal::IntV(i) => *i as f64,
-        SteelVal::Rational(f) => f.to_f64().unwrap(),
-        SteelVal::BigRational(f) => f.to_f64().unwrap(),
-        SteelVal::NumV(n) => *n,
-        SteelVal::BigNum(n) => n.to_f64().unwrap(),
-        _ => stop!(TypeMismatch => "number->float expects a real number, found: {}", number),
-    };
-    Ok(res)
+    match real_to_f64(number) {
+        Some(res) => Ok(res),
+        None => stop!(TypeMismatch => "number->float expects a real number, found: {}", number),
+    }
 }
 
 /// Converts a number to an inexact number.
@@ -1421,7 +1430,12 @@ pub fn exact(number: &SteelVal) -> Result<SteelVal> {
         | SteelVal::BigNum(_) => Ok(number.clone()),
         SteelVal::NumV(x) => {
             if x.fract() == 0. {
-                (*x as isize).into_steelval()
+                // `as` would saturate a float outside isize
+                if *x >= isize::MIN as f64 && *x < -(isize::MIN as f64) {
+                    (*x as isize).into_steelval()
+                } else {
+                    BigInt::from_f64(*x).unwrap().into_steelval()
+                }
             } else {
                 BigRational::from_float(*x)
                     .ok_or_else(throw!(ConversionError => "no exact representation for {}", x))?

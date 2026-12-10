@@ -478,8 +478,8 @@
 ;; ---------------------------------------------------------------------------
 ;; lower-rest: a rest argument list a call builds, (#%prim.#%const-list a b ...),
 ;; known where the function was inlined, so the keyword and optional argument
-;; getters (#%prim.plist-...) and (apply (lambda ...) args) that read it are
-;; resolved at compile time and the list goes. Arguments that can't be moved
+;; getters (#%prim.plist-...) and (apply f args) that read it, with f a lambda
+;; or a name, are resolved at compile time and the list goes. Arguments that can't be moved
 ;; (effects, set! variables, globals) are bound to names first.
 ;; Rust version: LowerRestArguments (passes/analysis.rs).
 (define (lower-rest exprs)
@@ -787,6 +787,25 @@
            (unless (ormap-name key names)
              (set! lowered-from-outer key))
            (datum->syntax stx (list 'let (zip params arguments) function-body)))]
+        ;; A named function, such as a case-lambda clause lifted to a global,
+        ;; becomes a plain call. The arguments can move, so evaluating them
+        ;; can't change what the name refers to, and a wrong count still
+        ;; raises when the call runs.
+        [(list head function list-name)
+         #:when (and (not (core-form? new-body))
+                     (equal? (identifier-name head) '#%prim.apply)
+                     (identifier? function)
+                     (identifier? list-name)
+                     (defined? bindings (identifier-name list-name))
+                     (let ([info (binding-info list-name)])
+                       (and info (hash-ref info 'refers-to) (eqv? (hash-ref info 'uses) 1)))
+                     (movable-const-list (identifier-name list-name)))
+         (let* ([key (identifier-name list-name)]
+                [arguments (lookup bindings key)])
+           (use! key)
+           (unless (ormap-name key names)
+             (set! lowered-from-outer key))
+           (datum->syntax stx (cons function arguments)))]
         [_ new-body]))
 
     (define removed (map (lambda (name) (and (identifier? name) (defined? used (identifier-name name)))) names))

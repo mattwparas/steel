@@ -1,4 +1,4 @@
-use super::native::{ByteElement, CharClass};
+use super::native::CharClass;
 use super::*;
 
 type PushLowering = Box<dyn for<'a> Fn(&mut FunctionTranslator<'a>, usize) + Send + Sync>;
@@ -150,16 +150,20 @@ impl PrimitiveInline {
 
 // A typed bytevector accessor: `arity` 2 reads, 3 writes. The fallback calls
 // the primitive itself.
-fn typed_bytes_entry(
+// Racket's byte conversions, with every argument given. `write` is
+// `integer->integer-bytes` / `real->floating-point-bytes`, `float` the two on
+// floats.
+fn byte_conversion_entry(
     name: &'static str,
     target: FunctionSignature,
-    kind: ByteElement,
+    write: bool,
+    float: bool,
     arity: usize,
 ) -> PrimitiveInline {
     inline(
         name,
         target as *const (),
-        returns(move |t, arity| Some(t.inline_typed_byte_vector_op(target, kind, arity))),
+        returns(move |t, arity| Some(t.inline_byte_conversion(target, write, float, arity))),
     )
     .arity(arity)
     .operand(bytevector)
@@ -222,11 +226,8 @@ pub(super) fn inline_primitives() -> &'static [PrimitiveInline] {
         #[state(Constant)]
         static TABLE: std::sync::LazyLock<Vec<PrimitiveInline>> = std::sync::LazyLock::new(|| {
             use crate::primitives::bytevectors::{
-                steel_f32_bytes_ref, steel_f32_bytes_set, steel_f64_bytes_ref, steel_f64_bytes_set,
-                steel_s16_bytes_ref, steel_s16_bytes_set, steel_s32_bytes_ref, steel_s32_bytes_set,
-                steel_s64_bytes_ref, steel_s64_bytes_set, steel_s8_bytes_ref, steel_s8_bytes_set,
-                steel_u16_bytes_ref, steel_u16_bytes_set, steel_u32_bytes_ref, steel_u32_bytes_set,
-                steel_u64_bytes_ref, steel_u64_bytes_set,
+                steel_floating_point_bytes_to_real, steel_integer_bytes_to_integer,
+                steel_integer_to_integer_bytes, steel_real_to_floating_point_bytes,
             };
             use crate::primitives::lists::{steel_cdr, steel_reverse};
             use crate::primitives::vectors::{list_vec_null, mut_vec_construct};
@@ -570,25 +571,36 @@ pub(super) fn inline_primitives() -> &'static [PrimitiveInline] {
                 .arity(3)
                 .operand(bytevector)
                 .guard(|t, arity| t.byte_vector_shape_ok(arity)),
-                // The typed accessors, `bytevector-s8-ref` to `bytevector-f64-set!`
-                typed_bytes_entry("bytevector-s8-ref", steel_s8_bytes_ref, ByteElement::S8, 2),
-                typed_bytes_entry("bytevector-s8-set!", steel_s8_bytes_set, ByteElement::S8, 3),
-                typed_bytes_entry("bytevector-u16-ref", steel_u16_bytes_ref, ByteElement::U16, 2),
-                typed_bytes_entry("bytevector-u16-set!", steel_u16_bytes_set, ByteElement::U16, 3),
-                typed_bytes_entry("bytevector-s16-ref", steel_s16_bytes_ref, ByteElement::S16, 2),
-                typed_bytes_entry("bytevector-s16-set!", steel_s16_bytes_set, ByteElement::S16, 3),
-                typed_bytes_entry("bytevector-u32-ref", steel_u32_bytes_ref, ByteElement::U32, 2),
-                typed_bytes_entry("bytevector-u32-set!", steel_u32_bytes_set, ByteElement::U32, 3),
-                typed_bytes_entry("bytevector-s32-ref", steel_s32_bytes_ref, ByteElement::S32, 2),
-                typed_bytes_entry("bytevector-s32-set!", steel_s32_bytes_set, ByteElement::S32, 3),
-                typed_bytes_entry("bytevector-u64-ref", steel_u64_bytes_ref, ByteElement::U64, 2),
-                typed_bytes_entry("bytevector-u64-set!", steel_u64_bytes_set, ByteElement::U64, 3),
-                typed_bytes_entry("bytevector-s64-ref", steel_s64_bytes_ref, ByteElement::S64, 2),
-                typed_bytes_entry("bytevector-s64-set!", steel_s64_bytes_set, ByteElement::S64, 3),
-                typed_bytes_entry("bytevector-f32-ref", steel_f32_bytes_ref, ByteElement::F32, 2),
-                typed_bytes_entry("bytevector-f32-set!", steel_f32_bytes_set, ByteElement::F32, 3),
-                typed_bytes_entry("bytevector-f64-ref", steel_f64_bytes_ref, ByteElement::F64, 2),
-                typed_bytes_entry("bytevector-f64-set!", steel_f64_bytes_set, ByteElement::F64, 3),
+                // Every typed access in the prelude (`f64vector-ref`,
+                // `bytevector-u16-ref`, ...) is one of these
+                byte_conversion_entry(
+                    "integer-bytes->integer",
+                    steel_integer_bytes_to_integer,
+                    false,
+                    false,
+                    5,
+                ),
+                byte_conversion_entry(
+                    "floating-point-bytes->real",
+                    steel_floating_point_bytes_to_real,
+                    false,
+                    true,
+                    4,
+                ),
+                byte_conversion_entry(
+                    "integer->integer-bytes",
+                    steel_integer_to_integer_bytes,
+                    true,
+                    false,
+                    6,
+                ),
+                byte_conversion_entry(
+                    "real->floating-point-bytes",
+                    steel_real_to_floating_point_bytes,
+                    true,
+                    true,
+                    5,
+                ),
                 // Integer division, in both operand and tail position.
                 divmod_entry("quotient", quotient, DivMode::TruncQuotient),
                 divmod_entry(

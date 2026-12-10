@@ -1006,6 +1006,35 @@ impl Engine {
             .register_source_module_resolver(resolver);
     }
 
+    /// Hands every `require` that isn't of Steel's own modules, a Rust module or one registered
+    /// by name to `loader`, which finds the module and gives its source. Steel then never looks
+    /// for module files on the disk itself: no search directories, no cogs, no paths relative
+    /// to the working directory. See [`ModuleLoader`](crate::compiler::modules::ModuleLoader).
+    pub fn set_module_loader<T: crate::compiler::modules::ModuleLoader + 'static>(
+        &mut self,
+        loader: T,
+    ) {
+        self.virtual_machine
+            .compiler
+            .write()
+            .set_module_loader(Some(std::sync::Arc::new(loader)));
+    }
+
+    /// Goes back to finding required modules on the disk.
+    pub fn clear_module_loader(&mut self) {
+        self.virtual_machine.compiler.write().set_module_loader(None);
+    }
+
+    /// The module that code compiled without a path, such as `eval-string` or a program run
+    /// without one, requires from: what a relative `require` in it is relative to. With a
+    /// module loader it is the id passed as `from`. `None` goes back to the working directory.
+    pub fn set_require_base(&mut self, base: Option<impl Into<PathBuf>>) {
+        self.virtual_machine
+            .compiler
+            .write()
+            .set_require_base(base.map(Into::into));
+    }
+
     /// Register a module resolver. This is used for creating references to modules
     /// that don't exist within the compiler. Without this, you wouldn't be able to
     /// pre-compile or analyze code that is run within another host application, without

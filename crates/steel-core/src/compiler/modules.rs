@@ -140,10 +140,16 @@ declare_builtins!(
     "steel/async" => "../scheme/modules/async.scm",
     "steel/sync" => "../scheme/modules/sync.scm",
     "steel/fibers" => "../scheme/modules/fibers.scm",
+    "steel/coroutines" => "../scheme/modules/coroutines.scm",
     "#%private/steel/contract" => "../scheme/modules/contracts.scm",
     "#%private/steel/print" => "../scheme/print.scm",
     "#%private/steel/ports" => "../scheme/modules/ports.scm",
     "#%private/steel/control" => "../scheme/modules/parameters.scm",
+    "#%private/steel/switch" => "../scheme/modules/switch.scm",
+    "#%private/steel/bytevectors" => "../scheme/modules/bytevectors.scm",
+    "srfi/4" => "../scheme/modules/srfi-4.scm",
+    "rnrs/bytevectors" => "../scheme/modules/rnrs-bytevectors.scm",
+    "steel/typed-arrays" => "../scheme/modules/typed-arrays.scm",
     "#%private/steel/reader" => "../scheme/modules/reader.scm",
     "#%private/steel/stdlib" => "../scheme/stdlib.scm",
     "#%private/steel/let" => "../scheme/modules/let.scm",
@@ -200,6 +206,7 @@ create_prelude!(
     "#%private/steel/sort",
     "#%private/steel/streams",
     "#%private/steel/transducers",
+    "#%private/steel/bytevectors",
 );
 
 /// Takes a fully qualified path, and resolves it to a relative path,
@@ -476,7 +483,7 @@ pub struct ModuleManager {
     top_level_instances: FxHashMap<PathBuf, String>,
     pub(crate) template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
     // #[serde(skip_serializing, skip_deserializing)]
-    module_resolvers: Vec<Arc<dyn SourceModuleResolver>>,
+    module_resolvers: Resolvers,
 
     prelude_string: Cow<'static, str>,
 
@@ -584,6 +591,72 @@ pub trait SourceModuleResolver: Send + Sync {
     fn exists(&self, key: &str) -> bool;
 }
 
+/// Answers every `require` that isn't of Steel's own modules, a Rust module or a module
+/// registered by name, in place of the file system: with a loader set, Steel never looks for
+/// or reads module files itself. Set with `Engine::set_module_loader`.
+pub trait ModuleLoader: Send + Sync {
+    /// The id of the module `spec` names when the module `from` requires it, or `None` if
+    /// there is no such module. `from` is the requiring module's id, or for code compiled
+    /// without one (`eval-string`, a program run without a path) the engine's require base,
+    /// `None` if that isn't set either. The id is the module's identity: two requires that
+    /// resolve to the same id get the same module, and its own requires come back here with
+    /// it as `from`.
+    fn resolve(&self, from: Option<&str>, spec: &str) -> Option<String>;
+
+    /// The source of the module `id`.
+    fn read(&self, id: &str) -> std::io::Result<String>;
+
+    /// A value that changes whenever the source of `id` does, so that a module required
+    /// again is compiled again only if it changed. Hashes the source by default.
+    fn version(&self, id: &str) -> std::io::Result<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.read(id)?.hash(&mut hasher);
+        Ok(hasher.finish())
+    }
+}
+
+// Where required modules come from besides Steel's own and Rust's
+#[derive(Clone, Default)]
+pub(crate) struct Resolvers {
+    sources: Vec<Arc<dyn SourceModuleResolver>>,
+    loader: Option<Arc<dyn ModuleLoader>>,
+    // The requiring module of code compiled without a path
+    base: Option<PathBuf>,
+}
+
+impl Resolvers {
+    fn exists(&self, key: &str) -> bool {
+        self.sources.iter().any(|x| x.exists(key))
+    }
+
+    // A module's id as the loader's `from`
+    fn from(name: &Path) -> Option<&str> {
+        name.to_str().filter(|x| !x.is_empty())
+    }
+
+    // When the file or the loader's module `path` last changed
+    fn stamp(&self, path: &Path) -> std::io::Result<SystemTime> {
+        match &self.loader {
+            Some(loader) => {
+                let version = loader.version(&path.to_string_lossy())?;
+                Ok(crate::time::UNIX_EPOCH + crate::time::Duration::from_nanos(version))
+            }
+            None => std::fs::metadata(path)?.modified(),
+        }
+    }
+}
+
+/// Whether requires are answered by a `ModuleLoader`, so that nothing about them is looked
+/// up on the disk.
+pub(crate) fn module_loader_in_use() -> bool {
+    REQUIRE_CONTEXTS.with(|x| {
+        x.borrow()
+            .last()
+            .is_some_and(|context| context.resolvers.loader.is_some())
+    })
+}
+
 impl ModuleManager {
     pub(crate) fn new(
         compiled_modules: crate::HashMap<PathBuf, CompiledModule>,
@@ -599,7 +672,7 @@ impl ModuleManager {
             late_require: false,
             top_level_instances: FxHashMap::default(),
             template_imports: Vec::new(),
-            module_resolvers: Vec::new(),
+            module_resolvers: Resolvers::default(),
             prelude_string: Cow::Borrowed(PRELUDE_STRING),
             origins: ModuleOrigins::default(),
         }
@@ -730,7 +803,15 @@ impl ModuleManager {
         &mut self,
         resolver: impl SourceModuleResolver + 'static,
     ) {
-        self.module_resolvers.push(Arc::new(resolver));
+        self.module_resolvers.sources.push(Arc::new(resolver));
+    }
+
+    pub(crate) fn set_module_loader(&mut self, loader: Option<Arc<dyn ModuleLoader>>) {
+        self.module_resolvers.loader = loader;
+    }
+
+    pub(crate) fn set_require_base(&mut self, base: Option<PathBuf>) {
+        self.module_resolvers.base = base;
     }
 
     // Add the module directly to the compiled module cache
@@ -792,8 +873,9 @@ impl ModuleManager {
         path: Option<&Path>,
         search_dirs: &[PathBuf],
     ) -> RequireContext {
-        let dir = match path {
+        let dir = match path.or(self.module_resolvers.base.as_deref()) {
             Some(path) => path.to_path_buf(),
+            None if self.module_resolvers.loader.is_some() => PathBuf::new(),
             None => std::env::current_dir().unwrap_or_default(),
         };
         RequireContext::new(
@@ -2010,7 +2092,7 @@ pub(crate) struct RequireContext {
     dir: PathBuf,
     file: Option<PathBuf>,
     custom_builtins: Vec<String>,
-    resolvers: Vec<Arc<dyn SourceModuleResolver>>,
+    resolvers: Resolvers,
     search_dirs: Vec<PathBuf>,
 }
 
@@ -2018,11 +2100,16 @@ impl RequireContext {
     fn new(
         location: &Path,
         custom_builtins: &HashMap<String, String>,
-        resolvers: &[Arc<dyn SourceModuleResolver>],
+        resolvers: &Resolvers,
         search_dirs: &[PathBuf],
     ) -> Self {
         let mut dir = location.to_path_buf();
-        let file = dir.is_file().then(|| dir.clone());
+        // A loader's ids aren't files on this disk
+        let file = if resolvers.loader.is_some() {
+            Resolvers::from(&dir).map(|_| dir.clone())
+        } else {
+            dir.is_file().then(|| dir.clone())
+        };
         if file.is_some() {
             dir.pop();
         }
@@ -2030,7 +2117,7 @@ impl RequireContext {
             dir,
             file,
             custom_builtins: custom_builtins.keys().cloned().collect(),
-            resolvers: resolvers.to_vec(),
+            resolvers: resolvers.clone(),
             search_dirs: search_dirs.to_vec(),
         }
     }
@@ -2060,9 +2147,14 @@ pub(crate) fn module_exists(path: &str) -> bool {
         let Some(context) = contexts.last() else {
             return Path::new(path).is_file();
         };
-        context.custom_builtins.iter().any(|x| x == path)
-            || context.resolvers.iter().any(|x| x.exists(path))
-            || context.dir.join(path).is_file()
+        if context.custom_builtins.iter().any(|x| x == path) || context.resolvers.exists(path) {
+            return true;
+        }
+        if let Some(loader) = &context.resolvers.loader {
+            let from = context.file.as_deref().and_then(Resolvers::from);
+            return loader.resolve(from, path).is_some();
+        }
+        context.dir.join(path).is_file()
             || cogs_home().is_some_and(|home| home.join(path).is_file())
             || context.search_dirs.iter().any(|x| x.join(path).is_file())
     })
@@ -3599,7 +3691,7 @@ fn find_in_dir(dir: &Path, spec: &str) -> Option<(PathBuf, String)> {
 fn resolve_require_spec<'b>(
     name: &Path,
     custom_builtins: &HashMap<String, String>,
-    module_resolvers: &[Arc<dyn SourceModuleResolver>],
+    module_resolvers: &Resolvers,
     builtin_modules: &ModuleContainer,
     search_dirs: &'b [PathBuf],
     home: &'b Option<PathBuf>,
@@ -3610,10 +3702,22 @@ fn resolve_require_spec<'b>(
     // which `load_requires` wraps in a Steel one
     if BUILT_INS.iter().any(|x| x.0 == s)
         || custom_builtins.contains_key(s)
-        || module_resolvers.iter().any(|x| x.exists(s))
+        || module_resolvers.exists(s)
         || builtin_modules.get(s).is_some()
     {
         return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
+    }
+
+    // Everything else is the loader's, when there is one
+    if let Some(loader) = &module_resolvers.loader {
+        let from = Resolvers::from(name);
+        return match loader.resolve(from, s) {
+            Some(id) => Ok((PathOrBuiltIn::Path(PathBuf::from(id)), None)),
+            None => stop!(Generic => format!(
+                "Module not found: {s:?}: no builtin module by that name, and the module loader has none{}",
+                from.map_or(String::new(), |x| format!(" for {x:?}"))
+            ); span),
+        };
     }
 
     if cfg!(target_family = "wasm") {
@@ -3957,7 +4061,7 @@ struct ModuleBuilder<'a> {
     global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
     custom_builtins: &'a HashMap<String, String>,
     search_dirs: &'a [PathBuf],
-    module_resolvers: &'a [Arc<dyn SourceModuleResolver>],
+    module_resolvers: &'a Resolvers,
     prelude_string: &'a str,
     origins: &'a mut ModuleOrigins,
 }
@@ -5022,7 +5126,7 @@ impl<'a> ModuleBuilder<'a> {
         global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
         custom_builtins: &'a HashMap<String, String>,
         search_dirs: &'a [PathBuf],
-        module_resolvers: &'a [Arc<dyn SourceModuleResolver>],
+        module_resolvers: &'a Resolvers,
         prelude_string: &'a str,
         origins: &'a mut ModuleOrigins,
     ) -> Result<Self> {
@@ -5030,17 +5134,20 @@ impl<'a> ModuleBuilder<'a> {
         // change the path to not always be required
         // if its not required we know its not coming in
 
-        #[cfg(not(target_family = "wasm"))]
-        let name = if let Some(p) = name {
+        let name = name.or_else(|| module_resolvers.base.clone());
+
+        // A loader's ids are used as given
+        let name = if module_resolvers.loader.is_some() {
+            name.unwrap_or_default()
+        } else if cfg!(target_family = "wasm") {
+            PathBuf::new()
+        } else if let Some(p) = name {
             // Falls back to the path as given where canonicalize isn't
             // available (Hermit's std doesn't implement it)
             try_canonicalize(p)
         } else {
             std::env::current_dir()?
         };
-
-        #[cfg(target_family = "wasm")]
-        let name = PathBuf::new();
 
         Ok(ModuleBuilder {
             name,
@@ -5572,6 +5679,7 @@ impl<'a> ModuleBuilder<'a> {
                 })
                 .or_else(|| {
                     self.module_resolvers
+                        .sources
                         .iter()
                         .find_map(|x| x.resolve(module.to_str().unwrap()))
                         // Insert the prelude
@@ -5645,17 +5753,15 @@ impl<'a> ModuleBuilder<'a> {
             .collect();
         for (module, require_statement_span) in required {
             let module: Cow<'_, PathBuf> = Cow::Owned(module);
-            if cfg!(target_family = "wasm") {
+            if cfg!(target_family = "wasm") && self.module_resolvers.loader.is_none() {
                 stop!(Generic => "requiring modules is not supported for wasm");
             }
 
-            let last_modified = std::fs::metadata(module.as_ref())
-                .map_err(|err| {
-                    let mut err = crate::SteelErr::from(err);
-                    err.prepend_message(&format!("Attempting to load module from: {:?} ", module));
-                    err.set_span(require_statement_span)
-                })?
-                .modified()?;
+            let last_modified = self.module_resolvers.stamp(module.as_ref()).map_err(|err| {
+                let mut err = crate::SteelErr::from(err);
+                err.prepend_message(&format!("Attempting to load module from: {:?} ", module));
+                err.set_span(require_statement_span)
+            })?;
 
             // Check if we should compile based on the last time modified
             // If we're unable to get information, we want to compile
@@ -5687,10 +5793,10 @@ impl<'a> ModuleBuilder<'a> {
                     let mut stack = m.downstream.clone();
 
                     while let Some(next) = stack.pop() {
-                        let meta = std::fs::metadata(&next)?;
+                        let modified = self.module_resolvers.stamp(&next)?;
 
                         if let Some(prev) = self.file_metadata.get(&next) {
-                            if *prev != meta.modified()? {
+                            if *prev != modified {
                                 // println!(
                                 //     "Detected change in {:?}, recompiling root starting from {:?}",
                                 //     next,
@@ -5721,7 +5827,11 @@ impl<'a> ModuleBuilder<'a> {
             // There is quite the opportunity to parallelize a chunk
             // of the compilation.
 
-            if !for_syntax_only && crate::compiler::module_cache::enabled() {
+            // The disk cache is keyed by and reads files
+            if !for_syntax_only
+                && crate::compiler::module_cache::enabled()
+                && self.module_resolvers.loader.is_none()
+            {
                 let (mut code, read) = self.read_cached_module(module.as_ref(), None)?;
                 new_exprs.append(&mut code);
                 if read {
@@ -7691,7 +7801,7 @@ impl<'a> ModuleBuilder<'a> {
         builtin_modules: ModuleContainer,
         global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
         custom_builtins: &'a HashMap<String, String>,
-        module_resolvers: &'a [Arc<dyn SourceModuleResolver>],
+        module_resolvers: &'a Resolvers,
         prelude_string: &'a str,
         origins: &'a mut ModuleOrigins,
     ) -> Result<Self> {
@@ -7725,7 +7835,7 @@ impl<'a> ModuleBuilder<'a> {
         global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
         custom_builtins: &'a HashMap<String, String>,
         search_dirs: &'a [PathBuf],
-        module_resolvers: &'a [Arc<dyn SourceModuleResolver>],
+        module_resolvers: &'a Resolvers,
         prelude_string: &'a str,
         origins: &'a mut ModuleOrigins,
     ) -> Result<Self> {
@@ -7741,7 +7851,7 @@ impl<'a> ModuleBuilder<'a> {
             custom_builtins,
             search_dirs,
             module_resolvers,
-            true,
+            module_resolvers.loader.is_none(),
             prelude_string,
             origins,
         )
@@ -7759,7 +7869,7 @@ impl<'a> ModuleBuilder<'a> {
         global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
         custom_builtins: &'a HashMap<String, String>,
         search_dirs: &'a [PathBuf],
-        module_resolvers: &'a [Arc<dyn SourceModuleResolver>],
+        module_resolvers: &'a Resolvers,
         canonicalize: bool,
         prelude_string: &'a str,
         origins: &'a mut ModuleOrigins,
@@ -7840,18 +7950,23 @@ impl<'a> ModuleBuilder<'a> {
     fn parse_from_path(mut self) -> Result<Self> {
         log::info!("Opening: {:?}", self.name);
         let mut exprs = String::new();
-
-        // If we were unable to resolve it via any of the built in module resolvers,
-        // then we check the file system.
-        let mut file = std::fs::File::open(&self.name).map_err(|err| {
+        let attempting = |err| {
             let mut err = crate::SteelErr::from(err);
             err.prepend_message(&format!("Attempting to load module from: {:?}", self.name));
             err
-        })?;
-        self.file_metadata
-            .insert(self.name.clone(), file.metadata()?.modified()?);
+        };
 
-        file.read_to_string(&mut exprs)?;
+        // From the loader if there is one, else the file system
+        if let Some(loader) = &self.module_resolvers.loader {
+            exprs = loader.read(&self.name.to_string_lossy()).map_err(attempting)?;
+            let modified = self.module_resolvers.stamp(&self.name).map_err(attempting)?;
+            self.file_metadata.insert(self.name.clone(), modified);
+        } else {
+            let mut file = std::fs::File::open(&self.name).map_err(attempting)?;
+            self.file_metadata
+                .insert(self.name.clone(), file.metadata()?.modified()?);
+            file.read_to_string(&mut exprs)?;
+        }
 
         let mut expressions = Parser::new(self.prelude_string, SourceId::none())
             .without_lowering()
@@ -7905,7 +8020,7 @@ impl ModuleManager {
             ),
             (
                 "module_resolvers".to_string(),
-                self.module_resolvers.len().to_string(),
+                self.module_resolvers.sources.len().to_string(),
             ),
             (
                 "cache_dir".to_string(),
@@ -7947,7 +8062,7 @@ mod resolve_require_spec_tests {
         let (path, found) = resolve_require_spec(
             requirer,
             &HashMap::new(),
-            &[],
+            &Resolvers::default(),
             builtins,
             search,
             home,

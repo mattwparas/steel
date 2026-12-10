@@ -3759,6 +3759,10 @@ fn path_to_source_id(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<Steel
 }
 
 fn path_up(relative: SteelString) -> SteelVal {
+    // Modules from a loader aren't on the disk
+    if crate::compiler::modules::module_loader_in_use() {
+        return SteelVal::BoolV(false);
+    }
     let (dir, _) = crate::compiler::modules::requiring_location();
     dir.ancestors()
         .map(|dir| dir.join(relative.as_str()))
@@ -3790,6 +3794,9 @@ fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
 
 // The files matching the pattern from the requiring module's directory, without the module itself
 fn glob(pattern: SteelString) -> SteelVal {
+    if crate::compiler::modules::module_loader_in_use() {
+        return SteelVal::ListV(Default::default());
+    }
     let (dir, own) = crate::compiler::modules::requiring_location();
     let parts: Vec<&str> = pattern.as_str().split('/').collect();
     let mut found = vec![std::path::PathBuf::new()];

@@ -608,7 +608,14 @@ fn register(body: &InstructionPointer<[DenseInstruction]>, environment: Option<u
     if body.is_empty() {
         return None;
     }
+    // The registry is the process's, and outlives the engine running this
+    crate::memory::unscoped(|| register_unscoped(body, environment))
+}
 
+fn register_unscoped(
+    body: &InstructionPointer<[DenseInstruction]>,
+    environment: Option<u64>,
+) -> Option<u64> {
     let mut registry = BODIES.lock().unwrap_or_else(|e| e.into_inner());
     let serial = registry.next_serial;
     let entry = registry
@@ -741,11 +748,13 @@ pub(crate) fn with_registry<T>(environment: u64, f: impl FnOnce(&RegistryView) -
 
 /// `copy` holds the functions `original` did
 pub(crate) fn environment_copied(original: u64, copy: u64) {
-    BODIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .parents
-        .insert(copy, original);
+    crate::memory::unscoped(|| {
+        BODIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .parents
+            .insert(copy, original);
+    });
 }
 
 /// How many references each registered body has, the registry's not counted.

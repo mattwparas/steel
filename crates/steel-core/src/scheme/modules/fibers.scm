@@ -1,5 +1,6 @@
 (require-builtin steel/polling)
 (require-builtin steel/time)
+(require "#%private/steel/switch")
 
 (provide run-fibers
          spawn-fiber
@@ -21,9 +22,9 @@
 ;; waits is a continuation, resumed by the scheduler once what it waits for
 ;; has happened.
 ;;
-;; Switching uses the raw `#%prim.call/cc`, not `call/cc`: a switch is not
-;; leaving the fiber's `dynamic-wind`s, and it doesn't change its
-;; `parameterize` bindings. Each fiber keeps its own of both.
+;; Switching is `#%suspend` from `#%private/steel/switch`, not `call/cc`: a
+;; switch is not leaving the fiber's `dynamic-wind`s, and it doesn't change
+;; its `parameterize` bindings. Each fiber keeps its own of both.
 
 (struct scheduler
         (poller
@@ -102,14 +103,9 @@
 ;; Suspends this fiber. `register` gets the continuation to resume it with,
 ;; which is called with the value `park!` returns.
 (define (park! sched register)
-  (let* ([winders (get-tls #%winders)]
-         [parameterization (get-tls #%parameterization)]
-         [value (#%prim.call/cc (lambda (k)
-                                  (register k)
-                                  ((scheduler-back sched) #f)))])
-    (set-tls! #%winders winders)
-    (set-tls! #%parameterization parameterization)
-    value))
+  (#%suspend (lambda (k)
+               (register k)
+               ((scheduler-back sched) #f))))
 
 (define (resume! sched waiting value)
   (when (wait-waiting? waiting)
@@ -272,11 +268,10 @@
 (define (spawn-fiber thunk)
   (define sched (scheduler-here "spawn-fiber"))
   (define started (fiber 'running #f '()))
-  (define parameterization (get-tls #%parameterization))
+  (define parameterization (#%current-parameterization))
   (enqueue! sched
             (lambda ()
-              (set-tls! #%winders (scheduler-winders sched))
-              (set-tls! #%parameterization parameterization)
+              (#%enter-dynamic-state! (scheduler-winders sched) parameterization)
               (finish! sched started (outcome thunk))))
   started)
 
@@ -343,11 +338,10 @@
 (define (run-scheduler! sched)
   ;; A fiber that parks jumps back here through `back`, which is taken once
   ;; and not on every turn: taking it copies the stack.
-  (#%prim.call/cc (lambda (back) (set-scheduler-back! sched back)))
+  (#%suspend (lambda (back) (set-scheduler-back! sched back)))
   (let loop ()
     ;; Whichever fiber was running has finished or parked
-    (set-tls! #%winders (scheduler-winders sched))
-    (set-tls! #%parameterization (scheduler-parameterization sched))
+    (#%enter-dynamic-state! (scheduler-winders sched) (scheduler-parameterization sched))
     (let ([next (dequeue! sched)])
       (cond
         [(resumption? next)
@@ -388,8 +382,8 @@
                (channels-sender channel)
                (channels-receiver channel)
                0
-               (get-tls #%winders)
-               (get-tls #%parameterization)))
+               (#%current-winders)
+               (#%current-parameterization)))
   (set-tls! current-scheduler sched)
   (define main #f)
   (define result

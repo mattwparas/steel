@@ -2,7 +2,6 @@
 #![allow(unpredictable_function_pointer_comparisons)]
 
 mod native;
-use native::ByteElement;
 
 use core::{mem::offset_of, ptr::NonNull};
 use cranelift::{
@@ -7202,12 +7201,12 @@ impl FunctionTranslator<'_> {
         }
     }
 
-    /// `bytevector-s8-ref` ... `bytevector-f64-set!` with no call: as
-    /// `inline_byte_vector_op`, for an element of `kind`
-    fn inline_typed_byte_vector_op(
+    /// Racket's byte conversions with no call: as `inline_byte_vector_op`
+    fn inline_byte_conversion(
         &mut self,
         function: FunctionSignature,
-        kind: ByteElement,
+        write: bool,
+        float: bool,
         arity: usize,
     ) -> Value {
         let owned = true;
@@ -7218,7 +7217,6 @@ impl FunctionTranslator<'_> {
             .map(|x| x.0)
             .collect::<Vec<_>>();
 
-        let bytevector_value = args[0];
         let ip = self.ip;
 
         let fallback = {
@@ -7240,10 +7238,10 @@ impl FunctionTranslator<'_> {
             }
         };
 
-        if arity == 2 {
-            self.inline_typed_bytes_ref(kind, bytevector_value, args[1], owned, fallback)
+        if write {
+            self.inline_number_to_bytes(float, &args, owned, fallback)
         } else {
-            self.inline_typed_bytes_set(kind, bytevector_value, args[1], args[2], owned, fallback)
+            self.inline_bytes_to_number(float, &args, owned, fallback)
         }
     }
 
@@ -7474,6 +7472,14 @@ impl FunctionTranslator<'_> {
                         let fraction = ctx.builder.ins().fsub(x, whole);
                         let zero = ctx.builder.ins().f64const(0.0);
                         let integral = ctx.builder.ins().fcmp(FloatCC::Equal, fraction, zero);
+                        // A whole float outside the fixnums is a bignum,
+                        // which the primitive makes
+                        let low = ctx.builder.ins().f64const(isize::MIN as f64);
+                        let high = ctx.builder.ins().f64const(-(isize::MIN as f64));
+                        let above = ctx.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, x, low);
+                        let below = ctx.builder.ins().fcmp(FloatCC::LessThan, x, high);
+                        let fits = ctx.builder.ins().band(above, below);
+                        let integral = ctx.builder.ins().band(integral, fits);
                         let fast = ctx.builder.ins().band(float, integral);
                         ctx.converging_if(
                             fast,

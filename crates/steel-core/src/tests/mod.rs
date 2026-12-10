@@ -9,6 +9,7 @@ mod compiled_shape;
 mod continuations_from_host;
 mod core_form_bindings;
 mod debugger;
+mod module_loader;
 #[cfg(all(feature = "sync", feature = "jit2"))]
 mod counted_loops;
 mod cross_module_macros;
@@ -162,7 +163,11 @@ test_harness_success_sync! {
 }
 
 test_harness_success! {
+    coroutines,
     bytevector_typed_access,
+    bytevector_byte_order,
+    bytevector_whole_array,
+    bytevector_buffers,
     exact_and_float_comparisons,
     identifier_macros,
     comparisons_of_nan_and_non_numbers,

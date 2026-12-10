@@ -4782,20 +4782,31 @@ impl<'a> LowerRestArguments<'a> {
                 if original_ident.usage_count == 1 {
                     let ty = *ty;
 
-                    // Only lower when the argument count matches the
-                    // parameters. Otherwise leave it to apply.
-                    let ExprKind::LambdaFunction(function) = apply_body.args.get(1)? else {
+                    if apply_body.args.len() != 3 {
                         return None;
-                    };
+                    }
                     let given = self.bindings.get(&ty).and_then(|x| x.list())?.len();
-                    if apply_body.args.len() != 3 || function.rest || function.args.len() != given {
-                        return None;
+                    match apply_body.args.get(1)? {
+                        // Only lower when the argument count matches the
+                        // parameters. Otherwise leave it to apply.
+                        ExprKind::LambdaFunction(function) => {
+                            if function.rest || function.args.len() != given {
+                                return None;
+                            }
+                        }
+                        // A named function, such as a case-lambda clause that
+                        // was lifted to a global, becomes a plain call. The
+                        // arguments can move, so evaluating them can't change
+                        // what the name refers to, and a wrong count still
+                        // raises when the call runs.
+                        function if function.atom_identifier().is_some() => {}
+                        _ => return None,
                     }
 
                     self.movable_const_list(&ty)?;
 
                     let func = apply_body.args.get_mut(1);
-                    if let Some(f @ ExprKind::LambdaFunction(_)) = func {
+                    if let Some(f) = func {
                         return Some((ty, std::mem::take(f)));
                     }
                 }
@@ -5172,7 +5183,24 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
                                 .and_then(|x| x.list())
                                 .map(|x| x.args.clone());
 
-                            if let (Some(arguments), ExprKind::LambdaFunction(f)) =
+                            if let (Some(arguments), ExprKind::Atom(_)) = (&arguments, &func) {
+                                self.used_bindings.define(list_name);
+
+                                let bound_here = l
+                                    .bindings
+                                    .iter()
+                                    .any(|(key, _)| key.atom_identifier() == Some(&list_name));
+                                if !bound_here {
+                                    lowered_from_outer = Some(list_name);
+                                }
+
+                                let mut call = ThinVec::with_capacity(arguments.len() + 1);
+                                call.push(func);
+                                call.extend(arguments.iter().cloned());
+                                l.body_expr = ExprKind::List(List::new(call));
+
+                                self.changed = true;
+                            } else if let (Some(arguments), ExprKind::LambdaFunction(f)) =
                                 (arguments, func)
                             {
                                 self.used_bindings.define(list_name);
@@ -9409,6 +9437,10 @@ impl<'a> SemanticAnalysis<'a> {
                 None => {
                     if refresh {
                         self.inline_into_definition(top, None, &funcs, &walked, &defined_here);
+                        // Judged by the body its callers will get, with its own
+                        // callees inlined: a wrapper of an inlined function is
+                        // as small and as primitive as that function
+                        estimator.visit(&self.exprs[top]);
                     }
                     if let ExprKind::Define(d) = &self.exprs[top] {
                         let _ = self.inline_handle_define(
@@ -9430,6 +9462,9 @@ impl<'a> SemanticAnalysis<'a> {
                                 &walked,
                                 &defined_here,
                             );
+                            if let ExprKind::Begin(b) = &self.exprs[top] {
+                                estimator.visit(&b.exprs[inner]);
+                            }
                         }
                         if let ExprKind::Begin(b) = &self.exprs[top] {
                             if let ExprKind::Define(d) = &b.exprs[inner] {
