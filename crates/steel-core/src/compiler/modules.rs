@@ -472,10 +472,10 @@ fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
 #[derive(Clone)]
 pub struct ModuleManager {
     pub(crate) compiled_modules: CompiledModuleCache,
-    pub(crate) file_metadata: crate::HashMap<PathBuf, SystemTime>,
+    pub(crate) file_metadata: crate::HashMap<PathBuf, Stamp>,
     visited: FxHashSet<PathBuf>,
     custom_builtins: HashMap<String, String>,
-    rollback_metadata: crate::HashMap<PathBuf, SystemTime>,
+    rollback_metadata: crate::HashMap<PathBuf, Stamp>,
     // Phase 0 code that modules had kept when the last compile began
     rollback_deferred: crate::HashMap<PathBuf, DeferredCode>,
     pub(crate) late_require: bool,
@@ -609,10 +609,7 @@ pub trait ModuleLoader: Send + Sync {
     /// A value that changes whenever the source of `id` does, so that a module required
     /// again is compiled again only if it changed. Hashes the source by default.
     fn version(&self, id: &str) -> std::io::Result<u64> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.read(id)?.hash(&mut hasher);
-        Ok(hasher.finish())
+        Ok(hash_source(&self.read(id)?))
     }
 }
 
@@ -625,6 +622,38 @@ pub(crate) struct Resolvers {
     base: Option<PathBuf>,
 }
 
+fn hash_source(source: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// When a module last changed: a file's modification time, or the version of a module from
+/// anywhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    Modified(SystemTime),
+    Version(u64),
+}
+
+// What goes in front of a module's source
+#[derive(Clone, Copy)]
+enum Front {
+    Nothing,
+    Prelude,
+    Stdlib,
+}
+
+// A module's source as its require finds it. No stamp for a module that never changes.
+struct ModuleText {
+    source: Cow<'static, str>,
+    front: Front,
+    stamp: Option<Stamp>,
+}
+
+// Requires past the named modules go to the loader, or by default to the disk: beside the
+// requiring file, in the search directories, in the cogs
 impl Resolvers {
     fn exists(&self, key: &str) -> bool {
         self.sources.iter().any(|x| x.exists(key))
@@ -635,14 +664,113 @@ impl Resolvers {
         name.to_str().filter(|x| !x.is_empty())
     }
 
-    // When the file or the loader's module `path` last changed
-    fn stamp(&self, path: &Path) -> std::io::Result<SystemTime> {
+    // The main program's name, from the path it was given if any
+    fn main_name(&self, path: Option<PathBuf>) -> Result<PathBuf> {
+        let path = path.or_else(|| self.base.clone());
+        Ok(if self.loader.is_some() {
+            // A loader's ids are used as given
+            path.unwrap_or_default()
+        } else if cfg!(target_family = "wasm") {
+            PathBuf::new()
+        } else if let Some(path) = path {
+            // Falls back to the path as given where canonicalize isn't
+            // available (Hermit's std doesn't implement it)
+            try_canonicalize(path)
+        } else {
+            std::env::current_dir()?
+        })
+    }
+
+    // Whether `path` names a module rather than a directory
+    fn is_module(&self, path: &Path) -> bool {
         match &self.loader {
+            Some(_) => Self::from(path).is_some(),
+            None => path.is_file(),
+        }
+    }
+
+    // The module `s` names when `name` requires it, and how a file was found
+    fn locate<'b>(
+        &self,
+        name: &Path,
+        search_dirs: &'b [PathBuf],
+        home: &'b Option<PathBuf>,
+        s: &str,
+        span: Span,
+    ) -> Result<(PathBuf, Option<(Found<'b>, String)>)> {
+        if let Some(loader) = &self.loader {
+            let from = Self::from(name);
+            return match loader.resolve(from, s) {
+                Some(id) => Ok((PathBuf::from(id), None)),
+                None => stop!(Generic => format!(
+                    "Module not found: {s:?}: no builtin module by that name, and the module loader has none{}",
+                    from.map_or(String::new(), |x| format!(" for {x:?}"))
+                ); span),
+            };
+        }
+
+        if cfg!(target_family = "wasm") {
+            stop!(Generic => "requiring modules is not supported for wasm");
+        }
+
+        let mut beside = name.to_path_buf();
+        if beside.is_file() {
+            beside.pop();
+        }
+
+        let found = find_in_dir(&beside, s)
+            .map(|(path, spec)| (path, Found::Beside, spec))
+            .or_else(|| {
+                search_dirs.iter().find_map(|dir| {
+                    find_in_dir(dir, s).map(|(path, spec)| (path, Found::Search(dir), spec))
+                })
+            })
+            .or_else(|| {
+                let home = home.as_ref()?;
+                log::info!("Searching STEEL_HOME for {:?}", s);
+                find_in_dir(home, s).map(|(path, spec)| (path, Found::Home(home), spec))
+            });
+
+        let Some((current, found, spec)) = found else {
+            let cogs = home
+                .as_ref()
+                .map_or(String::new(), |x| format!(", or in {}", x.display()));
+            stop!(Generic => format!(
+                "Module not found: {s:?}: no builtin module by that name, and no file beside {}, in the search directories{cogs}",
+                beside.display()
+            ); span)
+        };
+
+        Ok((try_canonicalize(current), Some((found, spec))))
+    }
+
+    // A located module's source
+    fn read(&self, path: &Path) -> std::io::Result<ModuleText> {
+        let (source, stamp) = match &self.loader {
             Some(loader) => {
-                let version = loader.version(&path.to_string_lossy())?;
-                Ok(crate::time::UNIX_EPOCH + crate::time::Duration::from_nanos(version))
+                let id = path.to_string_lossy();
+                (loader.read(&id)?, Stamp::Version(loader.version(&id)?))
             }
-            None => std::fs::metadata(path)?.modified(),
+            None => {
+                let mut file = std::fs::File::open(path)?;
+                let modified = file.metadata()?.modified()?;
+                let mut source = String::new();
+                file.read_to_string(&mut source)?;
+                (source, Stamp::Modified(modified))
+            }
+        };
+        Ok(ModuleText {
+            source: source.into(),
+            front: Front::Prelude,
+            stamp: Some(stamp),
+        })
+    }
+
+    // A located module's stamp, without reading it from the disk
+    fn stamp(&self, path: &Path) -> std::io::Result<Stamp> {
+        match &self.loader {
+            Some(loader) => Ok(Stamp::Version(loader.version(&path.to_string_lossy())?)),
+            None => Ok(Stamp::Modified(std::fs::metadata(path)?.modified()?)),
         }
     }
 }
@@ -660,7 +788,7 @@ pub(crate) fn module_loader_in_use() -> bool {
 impl ModuleManager {
     pub(crate) fn new(
         compiled_modules: crate::HashMap<PathBuf, CompiledModule>,
-        file_metadata: crate::HashMap<PathBuf, SystemTime>,
+        file_metadata: crate::HashMap<PathBuf, Stamp>,
     ) -> Self {
         ModuleManager {
             compiled_modules: CompiledModuleCache::new(compiled_modules),
@@ -744,11 +872,8 @@ impl ModuleManager {
         &self.origins
     }
 
-    pub fn add_builtin_module(&mut self, module_name: String, mut text: String) {
-        // Custom external builtins should be loaded with the prelude first, otherwise
-        // they'll need to handle a bunch of imports
-        text.insert_str(0, &self.prelude_string);
-
+    pub fn add_builtin_module(&mut self, module_name: String, text: String) {
+        // Compiled with the prelude in front, like a file
         self.custom_builtins.insert(module_name, text);
     }
 
@@ -827,8 +952,9 @@ impl ModuleManager {
 
         // TODO: Expand macros on the fly when visiting a module. Don't wait till the end
         // Macro expansion should happen as we enter a module.
-        let mut module_builder = ModuleBuilder::new_from_path(
-            path,
+        let path = self.module_resolvers.main_name(Some(path))?;
+        let builder = ModuleBuilder::raw(
+            path.clone(),
             &mut self.compiled_modules,
             &mut self.visited,
             &mut self.file_metadata,
@@ -841,7 +967,9 @@ impl ModuleManager {
             &self.module_resolvers,
             &self.prelude_string,
             &mut self.origins,
-        )?;
+        );
+        let text = builder.module_text(&path, false)?;
+        let mut module_builder = builder.parse(text)?;
 
         module_builder.compile()?;
 
@@ -2105,11 +2233,7 @@ impl RequireContext {
     ) -> Self {
         let mut dir = location.to_path_buf();
         // A loader's ids aren't files on this disk
-        let file = if resolvers.loader.is_some() {
-            Resolvers::from(&dir).map(|_| dir.clone())
-        } else {
-            dir.is_file().then(|| dir.clone())
-        };
+        let file = resolvers.is_module(&dir).then(|| dir.clone());
         if file.is_some() {
             dir.pop();
         }
@@ -2150,13 +2274,13 @@ pub(crate) fn module_exists(path: &str) -> bool {
         if context.custom_builtins.iter().any(|x| x == path) || context.resolvers.exists(path) {
             return true;
         }
-        if let Some(loader) = &context.resolvers.loader {
-            let from = context.file.as_deref().and_then(Resolvers::from);
-            return loader.resolve(from, path).is_some();
-        }
-        context.dir.join(path).is_file()
-            || cogs_home().is_some_and(|home| home.join(path).is_file())
-            || context.search_dirs.iter().any(|x| x.join(path).is_file())
+        // Where a require would find it
+        let from = context.file.as_ref().unwrap_or(&context.dir);
+        let home = cogs_home();
+        context
+            .resolvers
+            .locate(from, &context.search_dirs, &home, path, Span::default())
+            .is_ok()
     })
 }
 
@@ -3615,7 +3739,7 @@ impl DependencyGraph {
     pub fn check_downstream_changes(
         &self,
         root: &PathBuf,
-        updated_at: &crate::HashMap<PathBuf, SystemTime>,
+        updated_at: &crate::HashMap<PathBuf, Stamp>,
     ) -> std::io::Result<bool> {
         let mut stack = vec![root];
 
@@ -3708,54 +3832,8 @@ fn resolve_require_spec<'b>(
         return Ok((PathOrBuiltIn::BuiltIn(s.to_string().into()), None));
     }
 
-    // Everything else is the loader's, when there is one
-    if let Some(loader) = &module_resolvers.loader {
-        let from = Resolvers::from(name);
-        return match loader.resolve(from, s) {
-            Some(id) => Ok((PathOrBuiltIn::Path(PathBuf::from(id)), None)),
-            None => stop!(Generic => format!(
-                "Module not found: {s:?}: no builtin module by that name, and the module loader has none{}",
-                from.map_or(String::new(), |x| format!(" for {x:?}"))
-            ); span),
-        };
-    }
-
-    if cfg!(target_family = "wasm") {
-        stop!(Generic => "requiring modules is not supported for wasm");
-    }
-
-    let mut beside = name.to_path_buf();
-    if beside.is_file() {
-        beside.pop();
-    }
-
-    let found = find_in_dir(&beside, s)
-        .map(|(path, spec)| (path, Found::Beside, spec))
-        .or_else(|| {
-            search_dirs.iter().find_map(|dir| {
-                find_in_dir(dir, s).map(|(path, spec)| (path, Found::Search(dir), spec))
-            })
-        })
-        .or_else(|| {
-            let home = home.as_ref()?;
-            log::info!("Searching STEEL_HOME for {:?}", s);
-            find_in_dir(home, s).map(|(path, spec)| (path, Found::Home(home), spec))
-        });
-
-    let Some((current, found, spec)) = found else {
-        let cogs = home
-            .as_ref()
-            .map_or(String::new(), |x| format!(", or in {}", x.display()));
-        stop!(Generic => format!(
-            "Module not found: {s:?}: no builtin module by that name, and no file beside {}, in the search directories{cogs}",
-            beside.display()
-        ); span)
-    };
-
-    Ok((
-        PathOrBuiltIn::Path(try_canonicalize(current)),
-        Some((found, spec)),
-    ))
+    let (path, found) = module_resolvers.locate(name, search_dirs, home, s, span)?;
+    Ok((PathOrBuiltIn::Path(path), found))
 }
 
 #[derive(Clone)]
@@ -4054,7 +4132,7 @@ struct ModuleBuilder<'a> {
     provides_for_syntax: Vec<ExprKind>,
     compiled_modules: &'a mut CompiledModuleCache,
     visited: &'a mut FxHashSet<PathBuf>,
-    file_metadata: &'a mut crate::HashMap<PathBuf, SystemTime>,
+    file_metadata: &'a mut crate::HashMap<PathBuf, Stamp>,
     sources: &'a mut Sources,
     kernel: &'a mut Option<Kernel>,
     builtin_modules: ModuleContainer,
@@ -5119,7 +5197,7 @@ impl<'a> ModuleBuilder<'a> {
         source_ast: Vec<ExprKind>,
         compiled_modules: &'a mut CompiledModuleCache,
         visited: &'a mut FxHashSet<PathBuf>,
-        file_metadata: &'a mut crate::HashMap<PathBuf, SystemTime>,
+        file_metadata: &'a mut crate::HashMap<PathBuf, Stamp>,
         sources: &'a mut Sources,
         kernel: &'a mut Option<Kernel>,
         builtin_modules: ModuleContainer,
@@ -5134,20 +5212,7 @@ impl<'a> ModuleBuilder<'a> {
         // change the path to not always be required
         // if its not required we know its not coming in
 
-        let name = name.or_else(|| module_resolvers.base.clone());
-
-        // A loader's ids are used as given
-        let name = if module_resolvers.loader.is_some() {
-            name.unwrap_or_default()
-        } else if cfg!(target_family = "wasm") {
-            PathBuf::new()
-        } else if let Some(p) = name {
-            // Falls back to the path as given where canonicalize isn't
-            // available (Hermit's std doesn't implement it)
-            try_canonicalize(p)
-        } else {
-            std::env::current_dir()?
-        };
+        let name = module_resolvers.main_name(name)?;
 
         Ok(ModuleBuilder {
             name,
@@ -5632,6 +5697,121 @@ impl<'a> ModuleBuilder<'a> {
         Ok(())
     }
 
+    // A module the host registered by name or a resolver has
+    fn registered_source(&self, name: &str) -> Option<String> {
+        self.custom_builtins.get(name).cloned().or_else(|| {
+            self.module_resolvers
+                .sources
+                .iter()
+                .find_map(|x| x.resolve(name))
+        })
+    }
+
+    // A required module's source: a named one is Steel's own, registered, a resolver's or a
+    // Rust module's, any other is the loader's
+    fn module_text(&self, module: &Path, named: bool) -> Result<ModuleText> {
+        if !named {
+            return self.module_resolvers.read(module).map_err(|err| {
+                let mut err = crate::SteelErr::from(err);
+                err.prepend_message(&format!("Attempting to load module from: {:?}", module));
+                err
+            });
+        }
+        let name = module.to_string_lossy();
+        if let Some((_, source)) = BUILT_INS.iter().find(|x| x.0 == name) {
+            // Written in the stdlib's language, so they import it like any module does
+            let front = if name == STDLIB_MODULE {
+                Front::Nothing
+            } else {
+                Front::Stdlib
+            };
+            return Ok(ModuleText {
+                source: Cow::Borrowed(source),
+                front,
+                stamp: None,
+            });
+        }
+        if let Some(source) = self.registered_source(&name) {
+            let stamp = Some(Stamp::Version(hash_source(&source)));
+            return Ok(ModuleText {
+                source: source.into(),
+                front: Front::Prelude,
+                stamp,
+            });
+        }
+        match self.builtin_modules.get(&name) {
+            Some(module) => Ok(ModuleText {
+                source: rust_module_source(&module).into(),
+                front: Front::Nothing,
+                stamp: None,
+            }),
+            None => stop!(Generic => "Unable to find builtin module: {:?}", module),
+        }
+    }
+
+    // A required module's stamp, without parsing it. `None` for Steel's own and Rust modules,
+    // which never change.
+    fn module_stamp(&self, module: &Path, named: bool) -> Result<Option<Stamp>> {
+        if !named {
+            return self.module_resolvers.stamp(module).map(Some).map_err(|err| {
+                let mut err = crate::SteelErr::from(err);
+                err.prepend_message(&format!("Attempting to load module from: {:?} ", module));
+                err
+            });
+        }
+        let name = module.to_string_lossy();
+        if BUILT_INS.iter().any(|x| x.0 == name) {
+            return Ok(None);
+        }
+        if let Some(source) = self.registered_source(&name) {
+            return Ok(Some(Stamp::Version(hash_source(&source))));
+        }
+        match self.builtin_modules.get(&name) {
+            Some(_) => Ok(None),
+            None => stop!(Generic => "Unable to find builtin module: {:?}", module),
+        }
+    }
+
+    // Whether nothing the compiled `module` requires, all the way down, changed since it was
+    // compiled. One that can't be found now counts as changed, so compiling it reports why.
+    fn requires_unchanged(&self, module: &Path) -> bool {
+        let children = |module: &CompiledModule| {
+            module
+                .downstream
+                .iter()
+                .map(|x| (x.clone(), false))
+                .chain(module.downstream_builtins.iter().map(|x| (x.clone(), true)))
+                .collect::<Vec<_>>()
+        };
+        let Some(compiled) = self.compiled_modules.compiled_modules.get(module) else {
+            return true;
+        };
+        let mut stack = children(compiled);
+        let mut seen = FxHashSet::default();
+        while let Some((next, named)) = stack.pop() {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            let stamp = match self.module_stamp(&next, named) {
+                Ok(Some(stamp)) => stamp,
+                // Never changes, nor does what it requires
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            if self
+                .file_metadata
+                .get(&next)
+                .is_some_and(|prev| *prev != stamp)
+            {
+                return false;
+            }
+            if let Some(compiled) = self.compiled_modules.compiled_modules.get(&next) {
+                stack.extend(children(compiled));
+            }
+        }
+        true
+    }
+
     fn load_requires(&mut self, start: usize) -> Result<Vec<ExprKind>> {
         let mut new_exprs = Vec::new();
 
@@ -5641,206 +5821,58 @@ impl<'a> ModuleBuilder<'a> {
             .map(|x| x.path.get_path().into_owned())
             .collect();
 
-        // TODO come back for parsing built ins
-        let builtins: Vec<PathBuf> = self.require_objects[start..]
+        // Named modules first, then the others, each in the order required
+        let required: Vec<(PathBuf, bool, Span)> = self.require_objects[start..]
             .iter()
             .filter(|x| matches!(x.path, PathOrBuiltIn::BuiltIn(_)))
-            .map(|x| x.path.get_path().into_owned())
+            .chain(
+                self.require_objects[start..]
+                    .iter()
+                    .filter(|x| matches!(x.path, PathOrBuiltIn::Path(_))),
+            )
+            .map(|x| {
+                let named = matches!(x.path, PathOrBuiltIn::BuiltIn(_));
+                (x.path.get_path().into_owned(), named, x.span)
+            })
             .collect();
-        for module in builtins {
-            let module: Cow<'_, PathBuf> = Cow::Owned(module);
-            // We've established nothing has changed with this file
-            // Check to see if its in the cache first
-            // Otherwise go ahead and compile
-            // If we already have compiled this module, get it from the cache
-            let for_syntax_only =
-                self.for_syntax_only || !required_at_phase0.contains(module.as_ref());
 
-            if self
-                .compiled_modules
-                .compiled_modules
-                .contains_key(module.as_ref())
-            {
-                if !for_syntax_only {
-                    emit_deferred(self.compiled_modules, module.as_ref(), &mut new_exprs);
+        for (module, named, span) in required {
+            let for_syntax_only = self.for_syntax_only || !required_at_phase0.contains(&module);
+
+            let stamp = self
+                .module_stamp(&module, named)
+                .map_err(|err| err.set_span(span))?;
+
+            // Compiled already, and neither it nor anything it requires has changed since
+            let mut downstream_validated = true;
+            let unchanged = match stamp {
+                None => true,
+                Some(stamp) => self.file_metadata.get(&module) == Some(&stamp),
+            };
+            if unchanged && self.compiled_modules.compiled_modules.contains_key(&module) {
+                downstream_validated = self.requires_unchanged(&module);
+                if downstream_validated {
+                    if !for_syntax_only {
+                        emit_deferred(self.compiled_modules, &module, &mut new_exprs);
+                    }
+                    continue;
                 }
-                continue;
             }
 
-            // TODO this is some bad crap here don't do this
-            let input = BUILT_INS
-                .iter()
-                .find(|x| x.0 == module.to_str().unwrap())
-                .map(|x| Cow::Borrowed(x.1))
-                .or_else(|| {
-                    self.custom_builtins
-                        .get(module.to_str().unwrap())
-                        .map(|x| Cow::Owned(x.to_string()))
-                })
-                .or_else(|| {
-                    self.module_resolvers
-                        .sources
-                        .iter()
-                        .find_map(|x| x.resolve(module.to_str().unwrap()))
-                        // Insert the prelude
-                        .map(|mut x| {
-                            x.insert_str(0, self.prelude_string);
-                            x
-                        })
-                        .map(Cow::Owned)
-                })
-                .or_else(|| {
-                    self.builtin_modules
-                        .get(module.to_str().unwrap())
-                        .map(|x| Cow::Owned(rust_module_source(&x)))
-                })
-                .ok_or_else(
-                    crate::throw!(Generic => "Unable to find builtin module: {:?}", module),
-                )?;
+            let text = self
+                .module_text(&module, named)
+                .map_err(|err| err.set_span(span))?;
 
             if !for_syntax_only && crate::compiler::module_cache::enabled() {
-                let (mut code, read) = self.read_cached_module(module.as_ref(), Some(&input))?;
+                let (mut code, read) = self.read_cached_module(&module, &text)?;
                 new_exprs.append(&mut code);
                 if read {
                     continue;
                 }
             }
 
-            let mut new_module = ModuleBuilder::new_built_in(
-                module.into_owned(),
-                input,
-                self.compiled_modules,
-                self.visited,
-                self.file_metadata,
-                self.sources,
-                self.kernel,
-                self.builtin_modules.clone(),
-                self.global_macro_map,
-                self.custom_builtins,
-                self.module_resolvers,
-                self.prelude_string,
-                self.origins,
-            )?;
-
-            new_module.for_syntax_only = for_syntax_only;
-
-            // Walk the tree and compile any dependencies
-            // This will eventually put the module in the cache
-            let mut module_exprs = new_module.compile()?;
-
-            new_exprs.append(&mut module_exprs);
-
-            // Probably want to evaluate a module even if it has no provides?
-            if !new_module.provides.is_empty() {
-                let expr = new_module.compile_module()?;
-                new_module.emit(&mut new_exprs, expr);
-            } else if !new_module
-                .compiled_modules
-                .compiled_modules
-                .contains_key(&new_module.name)
-            {
-                let expr = new_module.compile_module()?;
-                new_module.emit(&mut new_exprs, expr);
-            }
-        }
-
-        // At this point, requires should be fully qualified (absolute) paths
-
-        let required: Vec<_> = self.require_objects[start..]
-            .iter()
-            .filter(|x| matches!(x.path, PathOrBuiltIn::Path(_)))
-            .map(|x| (x.path.get_path().into_owned(), x.span))
-            .collect();
-        for (module, require_statement_span) in required {
-            let module: Cow<'_, PathBuf> = Cow::Owned(module);
-            if cfg!(target_family = "wasm") && self.module_resolvers.loader.is_none() {
-                stop!(Generic => "requiring modules is not supported for wasm");
-            }
-
-            let last_modified = self.module_resolvers.stamp(module.as_ref()).map_err(|err| {
-                let mut err = crate::SteelErr::from(err);
-                err.prepend_message(&format!("Attempting to load module from: {:?} ", module));
-                err.set_span(require_statement_span)
-            })?;
-
-            // Check if we should compile based on the last time modified
-            // If we're unable to get information, we want to compile
-            let should_recompile =
-                if let Some(cached_modified) = self.file_metadata.get(module.as_ref()) {
-                    last_modified != *cached_modified
-                } else {
-                    true
-                };
-
-            let mut downstream_validated = true;
-
-            let for_syntax_only =
-                self.for_syntax_only || !required_at_phase0.contains(module.as_ref());
-
-            // We've established nothing has changed with this file
-            // Check to see if its in the cache first
-            // Otherwise go ahead and compile
-            if !should_recompile {
-                // If we already have compiled this module, get it from the cache
-                if let Some(m) = self.compiled_modules.get(module.as_ref(), self.sources) {
-                    // debug!("Getting {:?} from the module cache", module);
-                    // println!("Already found in the cache: {:?}", module);
-                    // new_exprs.push(m.to_module_ast_node());
-                    // No need to do anything
-
-                    // Check the dependencies all the way down.
-                    // if any are invalidated, re-compile the whole thing.
-                    let mut stack = m.downstream.clone();
-
-                    while let Some(next) = stack.pop() {
-                        let modified = self.module_resolvers.stamp(&next)?;
-
-                        if let Some(prev) = self.file_metadata.get(&next) {
-                            if *prev != modified {
-                                // println!(
-                                //     "Detected change in {:?}, recompiling root starting from {:?}",
-                                //     next,
-                                //     module.as_ref()
-                                // );
-                                downstream_validated = false;
-                                break;
-                            }
-                        }
-
-                        if let Some(module) = self.compiled_modules.get(&next, self.sources) {
-                            for child in &module.downstream {
-                                stack.push(child.to_owned());
-                            }
-                        }
-                    }
-
-                    if downstream_validated {
-                        if !for_syntax_only {
-                            emit_deferred(self.compiled_modules, module.as_ref(), &mut new_exprs);
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // TODO: Parallelize this?
-            // There is quite the opportunity to parallelize a chunk
-            // of the compilation.
-
-            // The disk cache is keyed by and reads files
-            if !for_syntax_only
-                && crate::compiler::module_cache::enabled()
-                && self.module_resolvers.loader.is_none()
-            {
-                let (mut code, read) = self.read_cached_module(module.as_ref(), None)?;
-                new_exprs.append(&mut code);
-                if read {
-                    continue;
-                }
-            }
-
-            let mut new_module = ModuleBuilder::new_from_path(
-                module.into_owned(),
+            let mut new_module = ModuleBuilder::raw(
+                module,
                 self.compiled_modules,
                 self.visited,
                 self.file_metadata,
@@ -5853,7 +5885,8 @@ impl<'a> ModuleBuilder<'a> {
                 self.module_resolvers,
                 self.prelude_string,
                 self.origins,
-            )?;
+            )
+            .parse(text)?;
 
             new_module.for_syntax_only = for_syntax_only;
 
@@ -5873,7 +5906,6 @@ impl<'a> ModuleBuilder<'a> {
                 .compiled_modules
                 .contains_key(&new_module.name)
             {
-                // else if !new_module.compiled_modules.contains_key(&new_module.name) {
                 let expr = new_module.compile_module()?;
                 new_module.emit(&mut new_exprs, expr);
             // Something it requires changed, so the cached copy is stale. compile
@@ -5889,25 +5921,15 @@ impl<'a> ModuleBuilder<'a> {
 
     // The module read from the disk cache in place of compiling it, if its entry
     // is for its source and what it requires now. What it requires is loaded
-    // first either way: the code for that, and whether it was read. A builtin
-    // module's source is given, a file's is read.
+    // first either way: the code for that, and whether it was read.
     fn read_cached_module(
         &mut self,
         path: &PathBuf,
-        builtin: Option<&str>,
+        text: &ModuleText,
     ) -> Result<(Vec<ExprKind>, bool)> {
         use crate::compiler::module_cache;
         let debug = crate::config::config().module_cache_debug;
-        let (source, modified) = match builtin {
-            Some(source) => (source.to_string(), None),
-            None => match (
-                std::fs::read_to_string(path),
-                std::fs::metadata(path).and_then(|m| m.modified()),
-            ) {
-                (Ok(source), Ok(modified)) => (source, Some(modified)),
-                _ => return Ok((Vec::new(), false)),
-            },
-        };
+        let source = text.source.to_string();
         // Nothing is loaded for an entry of another version
         let Some((key, requires, bytes)) = module_cache::find(path, &source) else {
             return Ok((Vec::new(), false));
@@ -5931,7 +5953,6 @@ impl<'a> ModuleBuilder<'a> {
             self.custom_builtins,
             self.search_dirs,
             self.module_resolvers,
-            true,
             self.prelude_string,
             self.origins,
         );
@@ -5951,7 +5972,10 @@ impl<'a> ModuleBuilder<'a> {
                 r.span,
             )
             .is_ok_and(|(now, _)| now.get_path() == r.path.get_path()),
-            None => !matches!(&r.path, PathOrBuiltIn::Path(p) if !p.is_file()),
+            None => match &r.path {
+                PathOrBuiltIn::Path(p) => builder.module_resolvers.stamp(p).is_ok(),
+                PathOrBuiltIn::BuiltIn(_) => true,
+            },
         });
         if !same {
             if debug {
@@ -5997,8 +6021,8 @@ impl<'a> ModuleBuilder<'a> {
             }
             return Ok((code, false));
         }
-        if let Some(modified) = modified {
-            builder.file_metadata.insert(path.clone(), modified);
+        if let Some(stamp) = text.stamp {
+            builder.file_metadata.insert(path.clone(), stamp);
         }
 
         module_cache::used(path);
@@ -7790,79 +7814,11 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_built_in(
-        name: PathBuf,
-        input: Cow<'static, str>,
-        compiled_modules: &'a mut CompiledModuleCache,
-        visited: &'a mut FxHashSet<PathBuf>,
-        file_metadata: &'a mut crate::HashMap<PathBuf, SystemTime>,
-        sources: &'a mut Sources,
-        kernel: &'a mut Option<Kernel>,
-        builtin_modules: ModuleContainer,
-        global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
-        custom_builtins: &'a HashMap<String, String>,
-        module_resolvers: &'a Resolvers,
-        prelude_string: &'a str,
-        origins: &'a mut ModuleOrigins,
-    ) -> Result<Self> {
-        ModuleBuilder::raw(
-            name,
-            compiled_modules,
-            visited,
-            file_metadata,
-            sources,
-            kernel,
-            builtin_modules,
-            global_macro_map,
-            custom_builtins,
-            &[],
-            module_resolvers,
-            false,
-            prelude_string,
-            origins,
-        )
-        .parse_builtin(input)
-    }
-
-    fn new_from_path(
-        name: PathBuf,
-        compiled_modules: &'a mut CompiledModuleCache,
-        visited: &'a mut FxHashSet<PathBuf>,
-        file_metadata: &'a mut crate::HashMap<PathBuf, SystemTime>,
-        sources: &'a mut Sources,
-        kernel: &'a mut Option<Kernel>,
-        builtin_modules: ModuleContainer,
-        global_macro_map: &'a FxHashMap<InternedString, SteelMacro>,
-        custom_builtins: &'a HashMap<String, String>,
-        search_dirs: &'a [PathBuf],
-        module_resolvers: &'a Resolvers,
-        prelude_string: &'a str,
-        origins: &'a mut ModuleOrigins,
-    ) -> Result<Self> {
-        ModuleBuilder::raw(
-            name,
-            compiled_modules,
-            visited,
-            file_metadata,
-            sources,
-            kernel,
-            builtin_modules,
-            global_macro_map,
-            custom_builtins,
-            search_dirs,
-            module_resolvers,
-            module_resolvers.loader.is_none(),
-            prelude_string,
-            origins,
-        )
-        .parse_from_path()
-    }
-
     fn raw(
         name: PathBuf,
         compiled_modules: &'a mut CompiledModuleCache,
         visited: &'a mut FxHashSet<PathBuf>,
-        file_metadata: &'a mut crate::HashMap<PathBuf, SystemTime>,
+        file_metadata: &'a mut crate::HashMap<PathBuf, Stamp>,
         sources: &'a mut Sources,
         kernel: &'a mut Option<Kernel>,
         builtin_modules: ModuleContainer,
@@ -7870,18 +7826,9 @@ impl<'a> ModuleBuilder<'a> {
         custom_builtins: &'a HashMap<String, String>,
         search_dirs: &'a [PathBuf],
         module_resolvers: &'a Resolvers,
-        canonicalize: bool,
         prelude_string: &'a str,
         origins: &'a mut ModuleOrigins,
     ) -> Self {
-        // println!("New module found: {:?}", name);
-
-        let name = if canonicalize {
-            try_canonicalize(name)
-        } else {
-            name
-        };
-
         ModuleBuilder {
             name,
             main: false,
@@ -7910,87 +7857,31 @@ impl<'a> ModuleBuilder<'a> {
         }
     }
 
-    fn parse_builtin(mut self, input: Cow<'static, str>) -> Result<Self> {
-        #[cfg(feature = "profiling")]
-        let now = crate::time::Instant::now();
+    // Parses the module's source, after what goes in front of it
+    fn parse(mut self, text: ModuleText) -> Result<Self> {
+        log::info!("Parsing: {:?}", self.name);
+        if let Some(stamp) = text.stamp {
+            self.file_metadata.insert(self.name.clone(), stamp);
+        }
+        let front = match text.front {
+            Front::Nothing => "",
+            Front::Prelude => self.prelude_string,
+            Front::Stdlib => STDLIB_REQUIRE,
+        };
+        let mut exprs = Parser::new(front, SourceId::none())
+            .without_lowering()
+            .map(|x| x.and_then(lower_macro_and_require_definitions))
+            .collect::<core::result::Result<Vec<_>, ParseError>>()?;
 
         let id = self
             .sources
-            .add_source(input.clone(), Some(self.name.clone()));
-
-        let parsed = Parser::new_from_source(&input, self.name.clone(), Some(id))
+            .add_source(text.source.clone(), Some(self.name.clone()));
+        let parsed = Parser::new_from_source(&text.source, self.name.clone(), Some(id))
             .without_lowering()
             .map(|x| x.and_then(lower_macro_and_require_definitions))
             .collect::<core::result::Result<Vec<_>, ParseError>>()?;
-
-        // Steel's own modules are written in the stdlib's language, so they import it like
-        // any module does. Modules from elsewhere had the prelude put in front already.
-        let name = self.name.to_str();
-        self.source_ast = if name != Some(STDLIB_MODULE)
-            && BUILT_INS.iter().any(|(module, _)| Some(*module) == name)
-        {
-            let mut exprs = Parser::new(STDLIB_REQUIRE, SourceId::none())
-                .without_lowering()
-                .map(|x| x.and_then(lower_macro_and_require_definitions))
-                .collect::<core::result::Result<Vec<_>, ParseError>>()?;
-            exprs.extend(parsed);
-            exprs
-        } else {
-            parsed
-        };
-
-        #[cfg(feature = "profiling")]
-        log::debug!(target: "pipeline_time", "Parsing: {:?} - {:?}", self.name, now.elapsed());
-
-        // self.source_ast.pretty_print();
-
-        Ok(self)
-    }
-
-    fn parse_from_path(mut self) -> Result<Self> {
-        log::info!("Opening: {:?}", self.name);
-        let mut exprs = String::new();
-        let attempting = |err| {
-            let mut err = crate::SteelErr::from(err);
-            err.prepend_message(&format!("Attempting to load module from: {:?}", self.name));
-            err
-        };
-
-        // From the loader if there is one, else the file system
-        if let Some(loader) = &self.module_resolvers.loader {
-            exprs = loader.read(&self.name.to_string_lossy()).map_err(attempting)?;
-            let modified = self.module_resolvers.stamp(&self.name).map_err(attempting)?;
-            self.file_metadata.insert(self.name.clone(), modified);
-        } else {
-            let mut file = std::fs::File::open(&self.name).map_err(attempting)?;
-            self.file_metadata
-                .insert(self.name.clone(), file.metadata()?.modified()?);
-            file.read_to_string(&mut exprs)?;
-        }
-
-        let mut expressions = Parser::new(self.prelude_string, SourceId::none())
-            .without_lowering()
-            .map(|x| x.and_then(lower_macro_and_require_definitions))
-            .collect::<core::result::Result<Vec<_>, ParseError>>()?;
-
-        let id = self.sources.add_source(exprs, Some(self.name.clone()));
-
-        {
-            // Fetch the exprs after adding them to the sources
-            // We did _just_ add it, so its fine to unwrap
-            let guard = &self.sources.sources;
-
-            let exprs = guard.get(id).unwrap();
-
-            let mut parsed = Parser::new_from_source(exprs, self.name.clone(), Some(id))
-                .without_lowering()
-                .map(|x| x.and_then(lower_macro_and_require_definitions))
-                .collect::<core::result::Result<Vec<_>, ParseError>>()?;
-
-            expressions.append(&mut parsed);
-
-            self.source_ast = expressions;
-        }
+        exprs.extend(parsed);
+        self.source_ast = exprs;
 
         Ok(self)
     }

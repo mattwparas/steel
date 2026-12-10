@@ -223,3 +223,86 @@ fn read_errors_are_reported() {
         .to_string();
     assert!(err.contains("no file beside"), "{err}");
 }
+
+// Modules registered by name and a resolver's are compiled again when their source changes,
+// like files
+#[test]
+fn named_modules_pick_up_changes() {
+    use crate::compiler::modules::SourceModuleResolver;
+
+    #[derive(Clone, Default)]
+    struct Resolver(Arc<Mutex<String>>);
+    impl SourceModuleResolver for Resolver {
+        fn resolve(&self, key: &str) -> Option<String> {
+            (key == "host/resolved").then(|| self.0.lock().unwrap().clone())
+        }
+        fn exists(&self, key: &str) -> bool {
+            key == "host/resolved"
+        }
+    }
+
+    let resolver = Resolver::default();
+    *resolver.0.lock().unwrap() = "(provide resolved) (define resolved 1)".to_string();
+    let mut engine = Engine::new();
+    engine.register_source_module_resolver(resolver.clone());
+    engine.register_steel_module(
+        "host/registered".to_string(),
+        "(provide registered) (define registered 10)".to_string(),
+    );
+    // A loader module requiring both, so it is compiled again when either changes
+    let files = Files::default();
+    files.put(
+        "/ram/both.scm",
+        r#"(require "host/registered" "host/resolved")
+           (provide both) (define (both) (+ registered resolved))"#,
+    );
+    engine.set_module_loader(files);
+
+    let run = |engine: &mut Engine| {
+        last(
+            engine
+                .run(r#"(require "/ram/both.scm") (both)"#)
+                .unwrap(),
+        )
+    };
+    assert_eq!(run(&mut engine), SteelVal::IntV(11));
+
+    // Unchanged: the same compiled modules
+    let compiled = engine.modules().len();
+    assert_eq!(run(&mut engine), SteelVal::IntV(11));
+    assert_eq!(engine.modules().len(), compiled);
+
+    engine.register_steel_module(
+        "host/registered".to_string(),
+        "(provide registered) (define registered 20)".to_string(),
+    );
+    assert_eq!(run(&mut engine), SteelVal::IntV(21));
+
+    *resolver.0.lock().unwrap() = "(provide resolved) (define resolved 2)".to_string();
+    assert_eq!(run(&mut engine), SteelVal::IntV(22));
+
+    // Required directly too
+    let value = engine
+        .run(r#"(require "host/resolved") resolved"#)
+        .unwrap();
+    assert_eq!(last(value), SteelVal::IntV(2));
+}
+
+// The prelude is parsed apart from a registered module's source, so positions in it are the
+// module's own
+#[test]
+fn registered_module_errors_point_into_the_module() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "host/broken".to_string(),
+        "(provide f)\n(define (f) (car 1))".to_string(),
+    );
+    let err = engine
+        .run(r#"(require "host/broken") (f)"#)
+        .unwrap_err();
+    let span = err.span().expect("a span");
+    let text = "(provide f)\n(define (f) (car 1))";
+    let (start, end) = (span.start as usize, span.end as usize);
+    assert!(start < text.len() && end <= text.len(), "{span:?}");
+    assert_eq!(&text[start..end], "car");
+}

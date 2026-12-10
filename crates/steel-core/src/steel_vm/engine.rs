@@ -3432,13 +3432,21 @@ impl Engine {
         RwLockReadGuard::map(self.virtual_machine.compiler.read(), |x| x.modules())
     }
 
+    /// When each module file compiled was last modified. Modules from a loader or registered
+    /// by name aren't files and are left out.
     pub fn module_metadata(&self) -> crate::HashMap<PathBuf, crate::time::SystemTime> {
+        use crate::compiler::modules::Stamp;
         self.virtual_machine
             .compiler
             .read()
             .module_manager
             .file_metadata
-            .clone()
+            .iter()
+            .filter_map(|(path, stamp)| match stamp {
+                Stamp::Modified(time) => Some((path.clone(), *time)),
+                Stamp::Version(_) => None,
+            })
+            .collect()
     }
 
     pub fn global_exists(&self, ident: &str) -> bool {
