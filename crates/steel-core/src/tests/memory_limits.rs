@@ -1,7 +1,3 @@
-// Engines with a memory limit (`Engine::set_memory_limit`): what they
-// allocate is charged to their budget, and going over stops the running code
-// at its next safepoint, in the interpreter or in jitted code.
-
 use crate::rerrs::ErrorKind;
 use crate::rvals::SteelVal;
 use crate::steel_vm::engine::Engine;
@@ -37,7 +33,6 @@ fn live(engine: &Engine) -> usize {
     engine.memory_budget().unwrap().live()
 }
 
-// It stopped soon after going over
 fn stopped_promptly(engine: &Engine) {
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < LIMIT + (8 << 20), "went {} bytes over", peak - LIMIT);
@@ -51,15 +46,11 @@ fn a_runaway_list_stops() {
         "(define (grow acc) (grow (cons 1 acc))) (grow '())",
     );
     stopped_promptly(&engine);
-    // The list went on the way out, and the engine still runs
     assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
     assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
-// The kick that gets jitted code to a safepoint is the one interrupts use,
-// tested on a loop that calls nothing by
-// `interrupt_reaches_a_loop_that_calls_nothing`. This loop allocates through
-// the jit's cons helper.
+// This loop allocates through the jit's cons helper
 #[test]
 fn a_runaway_list_stops_in_jitted_code() {
     let mut engine = limited();
@@ -75,8 +66,6 @@ fn a_runaway_list_stops_in_jitted_code() {
     assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
 }
 
-// The stacks are made before the budget, and once counted nothing on them
-// escapes it
 #[test]
 fn deep_recursion_stops() {
     for engine in [limited(), limited().clone()] {
@@ -85,15 +74,13 @@ fn deep_recursion_stops() {
             &mut engine,
             "(define (deep n) (+ 1 (deep (+ n 1)))) (deep 0)",
         );
-        // A stack grows by doubling, so its last step can go over by as much
+        // A stack grows by doubling
         let peak = engine.memory_budget().unwrap().peak();
         assert!(peak < 2 * LIMIT, "went {} bytes over", peak - LIMIT);
         assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
     }
 }
 
-// The stacks deep recursion grew are given back even when they're small, as a small
-// limit would stay over them
 #[test]
 fn deep_recursion_under_a_small_limit_leaves_the_engine_usable() {
     let mut probe = limited();
@@ -157,15 +144,11 @@ fn sized_allocations_are_refused_before_they_are_made() {
         let message = over_limit(&mut engine, program);
         assert!(message.contains(who), "{program}: {message}");
     }
-    // None of them got as far as allocating
     let budget = engine.memory_budget().unwrap();
     assert!(budget.peak() < LIMIT, "peak {}", budget.peak());
-    // A size that fits is fine
     run(&mut engine, "(make-vector 1000 0)");
 }
 
-// Copies that can be far bigger than what they are given, when they are
-// given the same value many times
 #[test]
 fn copies_of_shared_values_are_refused_as_they_grow() {
     let mut engine = limited();
@@ -198,19 +181,16 @@ fn copies_of_shared_values_are_refused_as_they_grow() {
             live(&engine)
         );
     }
-    // None got far past the limit: the result grows by doubling, so the
-    // last piece that fits can take it to twice the limit
+    // The result grows by doubling, so it can reach twice the limit
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < 2 * LIMIT, "peak {peak}");
-    // Sizes that fit are fine
     run(
         &mut engine,
         "(string-replace s \"a\" \"bb\") (string-replace s \"x\" s)",
     );
 }
 
-// A value that shares its parts prints each of them every time: this one is
-// a few KB and prints as hundreds of MB. A small limit keeps the test quick.
+// This value is a few KB and prints as hundreds of MB
 #[test]
 fn printing_a_shared_value_stops() {
     const SMALL: usize = 8 << 20;
@@ -225,7 +205,6 @@ fn printing_a_shared_value_stops() {
     assert!(message.contains("to-string"), "{message}");
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < 3 * SMALL, "peak {peak}");
-    // An error message that prints it stops short, ending in "..."
     let message = engine
         .compile_and_run_raw_program("(vector-ref big 0)".to_string())
         .unwrap_err()
@@ -264,9 +243,7 @@ fn a_handler_that_keeps_allocating_is_stopped_again() {
     );
     over_limit(&mut engine, "(with-handler (lambda (e) (hoard)) (hoard))");
     stopped_promptly(&engine);
-    // `kept` holds about the whole limit, so the host gives it room to clear
-    // up. (A run that starts over the limit is in
-    // `the_limit_can_be_lowered_and_raised`.)
+    // `kept` holds about the whole limit, so the limit is raised to clear it
     engine.set_memory_limit(None).unwrap();
     run(&mut engine, "(set! kept '())");
     engine.set_memory_limit(Some(LIMIT)).unwrap();
@@ -274,23 +251,19 @@ fn a_handler_that_keeps_allocating_is_stopped_again() {
     assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
-// Expanding has no safepoint of its own, so it checks the budget as it goes.
-// What a failed expansion made is freed straight away.
+// Expansion has no safepoints, so it checks the budget itself
 #[test]
 fn a_macro_that_keeps_growing_stops() {
     for program in [
-        // Longer each step
         "(define-syntax grow (syntax-rules () [(_ x ...) (grow x ... x ... 1)]))
          (grow 1)",
-        // Deeper each step, through a template repeated for each element
         "(define-syntax grow (syntax-rules () [(_ x ...) (grow (x x) ... 1)]))
          (grow 1)",
     ] {
         let mut engine = limited();
         let message = over_limit(&mut engine, program);
         assert!(message.contains("expanding macros"), "{message}");
-        // The step that goes over copies what it was given, at most about
-        // as much again
+        // The step that goes over can copy what it was given once more
         let peak = engine.memory_budget().unwrap().peak();
         assert!(peak < 2 * LIMIT, "peak {peak}");
         assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
@@ -298,8 +271,7 @@ fn a_macro_that_keeps_growing_stops() {
     }
 }
 
-// A macro written in Steel runs on the kernel's thread, charged to the
-// engine expanding it, and stops at a safepoint like any other code
+// Macros run in the kernel's engine and are charged to the engine expanding them
 #[test]
 fn a_macro_written_in_steel_is_stopped() {
     let mut engine = limited();
@@ -333,15 +305,13 @@ fn values_outlive_their_engine_and_stay_charged() {
     drop(engine);
     assert!(watch.live() >= 1_000_000, "{}", watch.live());
     drop(big);
-    // What else the engine left charged after it was dropped
     eprintln!(
         "left charged after the engine and its values: {} bytes",
         watch.live()
     );
 }
 
-// Each thread has a stack the memory limit doesn't count, so threads are
-// capped by number
+// The limit doesn't count thread stacks, so threads are capped by number
 #[test]
 fn threads_are_capped() {
     let mut engine = limited();
@@ -356,7 +326,6 @@ fn threads_are_capped() {
     assert_eq!(engine.running_threads(), 2);
     let message = over_limit(&mut engine, "(spawn-native-thread wait)");
     assert!(message.contains("spawn-native-thread"), "{message}");
-    // Finished threads make room again
     run(
         &mut engine,
         "(channel/send (channels-sender ch) 1)
@@ -372,7 +341,6 @@ fn threads_are_capped() {
         ),
         SteelVal::IntV(7)
     );
-    // Threads spawned by threads count against the same limit
     engine.set_thread_limit(Some(1));
     assert_eq!(
         run(
@@ -389,8 +357,7 @@ fn threads_are_capped() {
     assert_eq!(engine.running_threads(), 0);
 }
 
-// A sandboxed engine caps its threads by default, and its macros can't spawn any:
-// they would be the kernel's, out of reach of the engine's limits and interrupts
+// Threads a macro spawned would be the kernel's, outside the engine's limits and interrupts
 #[test]
 fn sandboxed_threads_are_capped() {
     let mut engine = Engine::new_sandboxed();
@@ -415,7 +382,6 @@ fn sandboxed_threads_are_capped() {
     assert!(error.contains("can't spawn threads"), "{error}");
 }
 
-// Limits are per engine, so a copy has its own, with the same values
 #[test]
 fn a_copy_of_an_engine_has_limits_of_its_own() {
     let mut engine = limited();
@@ -432,13 +398,11 @@ fn a_copy_of_an_engine_has_limits_of_its_own() {
     );
     assert_ne!(original.id(), own.id());
     assert_eq!(own.limit(), Some(LIMIT));
-    // The original's running thread isn't the copy's
     assert_eq!(copy.running_threads(), 0);
     run(
         &mut copy,
         "(thread-join! (spawn-native-thread (lambda () 1)))",
     );
-    // What the copy allocates is charged to it alone
     let before = engine.memory_budget().unwrap().live();
     run(&mut copy, "(define kept (make-string 1000000 #\\a))");
     assert!(copy.memory_budget().unwrap().live() >= 1_000_000);
@@ -530,10 +494,7 @@ fn census_what_a_dropped_engine_leaves() {
     }
 }
 
-// A dropped engine leaves nothing charged once what it queued is done, so
-// its budget's slot can be used again. Running the shared pass engine and
-// compiling code (process-wide state) and the tables every engine shares
-// aren't charged to it.
+// The shared pass engine and process-wide tables aren't charged to the engine
 #[test]
 fn a_dropped_engine_releases_its_budget() {
     let mut engine = Engine::new();
@@ -547,8 +508,7 @@ fn a_dropped_engine_releases_its_budget() {
          (read (open-input-string \"a-symbol-only-this-engine-reads\"))",
     );
     drop(engine);
-    // Finished compiles and queued drops are dealt with by the next engine
-    // that runs
+    // The next engine to run finishes queued compiles and drops
     for _ in 0..3 {
         if watch.released() {
             break;
@@ -559,7 +519,7 @@ fn a_dropped_engine_releases_its_budget() {
     assert!(watch.released(), "{} bytes still charged", watch.live());
 }
 
-// The limits were checked every 1024 values, and each can be a copy of one large string
+// Each value can be a copy of one large string
 #[test]
 fn copies_of_one_large_value_stop() {
     let mut engine = limited();
@@ -581,7 +541,6 @@ fn copies_of_one_large_value_stop() {
     }
 }
 
-// Primitives whose result is many times what they're given
 #[test]
 fn primitives_that_grow_their_input_stop() {
     let mut engine = limited();
@@ -604,7 +563,7 @@ fn primitives_that_grow_their_input_stop() {
     }
 }
 
-// Within what one step can make past the limit: a buffer that doubles
+// A buffer that doubles can take one step to twice the limit
 fn stayed_near_limit(engine: &Engine, program: &str) {
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < 3 * LIMIT, "{program}: peaked at {peak} bytes");

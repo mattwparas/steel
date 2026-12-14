@@ -851,9 +851,9 @@ impl BuiltInModuleRepr {
 }
 
 impl BuiltInModule {
-    /// A copy that changing leaves this as it is, with its names in the same order and the
-    /// values its context functions have now
-    pub(crate) fn copied(&self) -> Self {
+    // A separate copy with the names in the same order, and the context functions' current
+    // values
+    pub(crate) fn independent_copy(&self) -> Self {
         let mut repr = self.module.read().clone();
         repr.context_functions.clear();
         Self {
@@ -861,9 +861,8 @@ impl BuiltInModule {
         }
     }
 
-    /// Puts `value` in place of what `name` is, keeping its place among the names. The
-    /// value isn't given the name: functions put in place of several names would have
-    /// whichever name was given first.
+    // Replaces the value of `name` in place. Unlike `register_value` it doesn't record the
+    // function's name, since one function can replace several names.
     pub(crate) fn replace_value(&mut self, name: &str, value: SteelVal) {
         if let Some(slot) = self.module.write().values.get_mut(name) {
             *slot = value;

@@ -290,7 +290,7 @@ enum SavedBootStep {
 /// How to make one engine again
 #[derive(Serialize, Deserialize)]
 struct SavedEngine {
-    // What its code can reach outside it (`Capabilities`)
+    // `Capabilities` bits
     capabilities: u16,
     // The slots the builtin modules' values had
     builtins: SymbolMap,
@@ -428,7 +428,6 @@ pub(crate) struct SavedBootImage {
 }
 
 impl SavedBootImage {
-    /// The image `boot_image(macros)` gives, saved
     pub(crate) fn save(image: &BootImage, macros: Capabilities) -> Result<Self> {
         if !image.steps.is_empty() {
             stop!(Generic => "an image made from another is saved with `SavedDerivedImage`");
@@ -479,7 +478,6 @@ impl SavedBootImage {
 
         let saved = SavedBootImage {
             main: SavedEngine {
-                // Its capabilities go in when an engine is made from it
                 capabilities: Capabilities::ALL.bits(),
                 builtins: image
                     .builtins
@@ -903,7 +901,7 @@ impl DerivedDelta {
 
 /// Boot images kept in a directory, one file per key. The key covers what an
 /// image depends on: this executable (its bytecode format, the builtins and the
-/// layouts of what's saved), the prelude's sources, the capabilities macros have, and
+/// layouts of what's saved), the prelude's sources, the macro capabilities, and
 /// the `STEEL_*` settings, some of which change how code compiles. A file whose
 /// key or contents don't match is not used, and is replaced.
 pub(crate) struct BootImageCache {

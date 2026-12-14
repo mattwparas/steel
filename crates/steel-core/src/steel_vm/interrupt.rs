@@ -8,8 +8,8 @@ use crate::time::Duration;
 
 pub struct InterruptHandler {
     controller: ThreadStateController,
-    // The run being timed, numbered. Held while interrupting, so an interrupt can't
-    // land on a later run, or after the run ended and `resume` was called.
+    // The number of the run being timed. Held while interrupting, so an interrupt can't
+    // reach a later run.
     running: Arc<std::sync::Mutex<Option<u64>>>,
     runs: std::sync::atomic::AtomicU64,
     handle: std::thread::JoinHandle<()>,
@@ -38,14 +38,13 @@ impl InterruptHandler {
             move || {
                 while !dropped.load(Ordering::Relaxed) {
                     std::thread::park();
-                    // Runs that ended as their time ran out
                     while receiver.try_recv().is_ok() {}
                     let Some(run) = *running.lock().unwrap() else {
                         continue;
                     };
 
-                    // Interrupted each `timeout` until the run ends. The second goes past
-                    // handlers, so code that catches the first can't keep it going.
+                    // Interrupt every `timeout` until the run ends. The second interrupt skips
+                    // handlers.
                     while let Err(_) = receiver.recv_timeout(timeout) {
                         let running = running.lock().unwrap();
                         if *running != Some(run) {
@@ -119,7 +118,7 @@ fn a_timeout_stops_code_that_catches_it() {
             "#,
         )
         .unwrap();
-    // Compiled first, so the timer can only go off in the run
+    // Compiled first so the timer goes off during the run
     let program = engine.emit_raw_program_no_path("(forever)").unwrap();
 
     let interrupt_handler = InterruptHandler::new(&mut engine, Duration::from_millis(200));
@@ -133,7 +132,7 @@ fn a_timeout_stops_code_that_catches_it() {
 fn check_engine_does_not_timeout() {
     let mut engine = Engine::new();
 
-    // Far longer than any run, so it never goes off: a run that ends is its own result
+    // Long enough to never go off
     let interrupt_handler = InterruptHandler::new(&mut engine, Duration::from_secs(3600));
 
     let res = interrupt_handler.run_with_timeout(|| {

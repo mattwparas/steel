@@ -2346,7 +2346,7 @@ fn exact_integer_sqrt(number: &SteelVal) -> Result<SteelVal> {
             (ans.into_steelval()?, rem.into_steelval()?).into_steelval()
         }
         SteelVal::BigNum(x) if !x.is_negative() => {
-            let root = bignum::sqrt(x.magnitude());
+            let root = bignum::integer_sqrt(x.magnitude());
             let rem = x.magnitude() - &root * &root;
             (
                 BigInt::from(root).into_steelval()?,
@@ -2408,7 +2408,7 @@ pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
             } else {
                 bits.saturating_add(*m as u64)
             };
-            crate::limits::reserve("arithmetic-shift", (bits / 8) as usize)?;
+            crate::limits::reserve_memory("arithmetic-shift", (bits / 8) as usize)?;
         }
     }
     match (&args[0], &args[1]) {
@@ -2427,8 +2427,7 @@ pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
     }
 }
 
-// Checks there is memory for `base` raised to `exponent`, which has about
-// `exponent * log2(base)` bits
+// The result has about `exponent * log2(base)` bits
 fn reserve_expt(base: &SteelVal, exponent: &SteelVal) -> Result<()> {
     let log2 = match base {
         SteelVal::IntV(l) => log2_magnitude(&BigUint::from(l.unsigned_abs())),
@@ -2444,28 +2443,28 @@ fn reserve_expt(base: &SteelVal, exponent: &SteelVal) -> Result<()> {
     };
     let exponent = match (base, exponent) {
         (_, SteelVal::IntV(r)) => r.unsigned_abs() as f64,
-        // A rational to a bignum power is worked out as a float
+        // A rational to a bignum power is computed as a float
         (SteelVal::Rational(_) | SteelVal::BigRational(_), SteelVal::BigNum(_)) => return Ok(()),
         (_, SteelVal::BigNum(r)) => r.magnitude().to_f64().unwrap_or(f64::INFINITY),
         _ => return Ok(()),
     };
-    // 0 and 1 stay small, whatever the exponent
+    // 0 and 1 stay small for any exponent
     if log2 <= 0.0 {
         return Ok(());
     }
     // The cast saturates
     let bytes = (log2 * exponent / 8.0) as usize;
-    crate::limits::reserve("expt", bytes)
+    crate::limits::reserve_memory("expt", bytes)
 }
 
-// log2 of `n`, from its top 64 bits. Negative infinity for 0.
+// From the top 64 bits. Negative infinity for 0.
 fn log2_magnitude(n: &BigUint) -> f64 {
     let bits = n.bits();
     let shift = bits.saturating_sub(64);
     ((n >> shift).to_u64().unwrap() as f64).log2() + shift as f64
 }
 
-// A big rational as the nearest float. num-rational's `to_f64` divides in full.
+// num-rational's `to_f64` divides in full, which is slow for big rationals
 fn big_ratio_f64(r: &BigRational) -> f64 {
     bignum::ratio_to_f64(r.numer(), r.denom())
 }

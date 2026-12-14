@@ -146,16 +146,15 @@ impl TryFrom<SteelVal> for Value {
     }
 }
 
-// Deeper than this, converting (and dropping the `Value`, and printing it) would
-// overflow the native stack
+// Deeper than this, converting, dropping or printing the `Value` overflows the native stack
 const JSON_DEPTH: usize = 512;
 
 fn to_json(val: SteelVal, depth: usize) -> Result<Value> {
     if depth > JSON_DEPTH {
         stop!(ConversionError => "value nested more than {} deep can't be made into JSON", JSON_DEPTH);
     }
-    // Shared parts are converted each time they're reached, so a small value can make a
-    // lot of JSON
+    // Shared parts are converted each time they're reached, so a small value can make a lot
+    // of JSON
     crate::limits::check_now_and_then("making JSON")?;
     let inner = |x: SteelVal| to_json(x, depth + 1);
     {

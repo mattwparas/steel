@@ -276,7 +276,7 @@ impl SteelPasses {
         if let Some(engine) = &self.engine {
             return Ok(engine.clone());
         }
-        // Loaded once and shared, so the interrupts of the compile that loads it don't apply
+        // Shared, so the loading compile's interrupts don't apply
         let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
         if self.sources.is_empty() {
             let shared = SHARED_ENGINE.with(|shared| shared.borrow().clone());
@@ -625,7 +625,7 @@ impl SteelPasses {
                     for (pass, rust) in group.iter().zip(rusts) {
                         match Self::run_steel(engine, pass, &pass.name, exprs) {
                             Ok(changed) => *exprs = changed,
-                            // The Rust version would only go further over
+                            // The Rust version would only use more memory
                             Err(err) if err.kind() == crate::rerrs::ErrorKind::MemoryLimit => {
                                 return Err(err)
                             }

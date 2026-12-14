@@ -346,7 +346,7 @@ impl TryFrom<Datum<InternedString>> for SteelVal {
             BooleanLiteral(x) => Ok(BoolV(x)),
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
-            // A copy each time, so code that holds a large string many times is checked
+            // Copied each time, so a large string used many times has to be checked
             StringLiteral(x) => {
                 crate::limits::check_memory("converting code")?;
                 Ok(StringV(x.into()))

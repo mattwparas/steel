@@ -326,7 +326,7 @@ impl ConstantMap {
     /// gave it, without a module's prefix. `None` when nothing changes.
     pub(crate) fn written_symbols(&mut self, value: &SteelVal) -> Result<Option<SteelVal>> {
         use crate::compiler::modules::{MANGLER_PREFIX, MANGLER_SEPARATOR};
-        use crate::rvals::rebuild::{rebuild, Part};
+        use crate::rvals::rebuild::{rebuild_value, Part};
 
         let part = |value: &SteelVal| {
             Ok(match value {
@@ -350,7 +350,7 @@ impl ConstantMap {
                 _ => Part::Keep,
             })
         };
-        rebuild(value, Some("syntax->datum"), part, |_, new| new)
+        rebuild_value(value, Some("syntax->datum"), part, |_, new| new)
     }
 
     /// `value` with each symbol in it, including in lists, vectors and hash
@@ -361,9 +361,9 @@ impl ConstantMap {
         self.intern_symbols_checking(value, Some("interning symbols"))
     }
 
-    // With `doing`, checking the limits as it goes
+    // With `doing`, checks the limits as it goes
     fn intern_symbols_checking(&mut self, value: SteelVal, doing: Option<&str>) -> Result<SteelVal> {
-        use crate::rvals::rebuild::{rebuild, Part};
+        use crate::rvals::rebuild::{rebuild_value, Part};
 
         let part = |value: &SteelVal| {
             Ok(match value {
@@ -378,7 +378,7 @@ impl ConstantMap {
                 _ => Part::Keep,
             })
         };
-        Ok(rebuild(&value, doing, part, |_, new| new)?.unwrap_or(value))
+        Ok(rebuild_value(&value, doing, part, |_, new| new)?.unwrap_or(value))
     }
 
     pub fn len(&self) -> usize {

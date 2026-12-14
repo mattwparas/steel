@@ -1,8 +1,4 @@
-// What memory and thread limits keep apart from the checks in `limits`: allocating
-// outside every budget, and counting an engine's threads.
-
-/// Runs `f` with nothing it allocates charged to any budget, for what
-/// outlives every engine
+// For what outlives every engine, which no engine's budget should pay for
 #[inline]
 pub(crate) fn unscoped<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "memory-limits")]
@@ -11,8 +7,7 @@ pub(crate) fn unscoped<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// How many threads an engine's code has spawned that are still running,
-/// and how many it may. Shared by the engine and the threads it spawns.
+// Shared by the engine and the threads it spawns
 #[cfg(feature = "memory-limits")]
 #[derive(Debug)]
 pub(crate) struct Threads {
@@ -44,8 +39,7 @@ impl Threads {
         self.running.load(core::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Counts a thread about to start, or fails if the engine is at its
-    /// limit. The thread holds what this returns until it finishes.
+    // The thread holds what this returns until it finishes
     pub(crate) fn start(self: &alloc::sync::Arc<Self>, who: &str) -> crate::rvals::Result<RunningThread> {
         use core::sync::atomic::Ordering;
         let limit = self.limit.load(Ordering::Relaxed);
@@ -60,7 +54,6 @@ impl Threads {
     }
 }
 
-/// A spawned thread, counted while it runs
 #[cfg(feature = "memory-limits")]
 pub(crate) struct RunningThread(alloc::sync::Arc<Threads>);
 

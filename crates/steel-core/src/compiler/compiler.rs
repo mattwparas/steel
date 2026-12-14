@@ -430,7 +430,7 @@ pub(crate) struct KernelDefMacroSpec {
     pub(crate) name_mangler: NameMangler,
 }
 
-/// The fields and mutability of the structs a top level defines, by name
+// Field names and mutability of the structs a top level defines
 pub(crate) type TopLevelStructs = FxHashMap<InternedString, (Vec<InternedString>, bool)>;
 
 #[derive(Clone)]
@@ -798,7 +798,7 @@ impl Compiler {
             top_level_variables,
             top_level_structs,
             template_imports,
-            // Not saved, as the table it replaces wasn't (its values can't be serialized)
+            // Its values can't be serialized
             function_docs: _,
         } = self;
         SavedCompiler {
@@ -1158,7 +1158,6 @@ impl Compiler {
         self.module_manager.set_require_base(base);
     }
 
-    // Requires find only named modules, or what a module loader gives
     pub(crate) fn forbid_file_requires(&mut self) {
         self.module_manager.forbid_file_requires();
     }

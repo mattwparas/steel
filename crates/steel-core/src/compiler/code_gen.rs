@@ -139,7 +139,7 @@ impl<'a> CodeGenerator<'a> {
         mut self,
         expr: &ExprKind,
     ) -> Result<(Vec<Instruction>, Vec<(usize, Reloc)>)> {
-        crate::limits::check("compiling")?;
+        crate::limits::check_all_limits("compiling")?;
         self.visit(expr)?;
         self.instructions
             .push(LabeledInstruction::builder(OpCode::POPPURE));
@@ -149,8 +149,7 @@ impl<'a> CodeGenerator<'a> {
     }
 
     pub fn top_level_compile(mut self, expr: &ExprKind) -> Result<Vec<Instruction>> {
-        // Once a form, as generating its code takes time in proportion to its size
-        crate::limits::check("compiling")?;
+        crate::limits::check_all_limits("compiling")?;
         self.visit(expr)?;
         self.instructions
             .push(LabeledInstruction::builder(OpCode::POPPURE));
@@ -1163,12 +1162,10 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
     }
 }
 
-// How far into a head with no span of its own `head_span` looks
 const HEAD_SPAN_LEVELS: usize = 3;
 
-// Where a call's head is, for errors: its own span, or for one with none, the spans
-// `levels` deep in it merged. Merging the spans of everything in it went through all of it
-// for each call, which nested calls made quadratic.
+// For a head with no span of its own, merges the spans up to `levels` deep in it. Merging
+// all of it would make nested calls quadratic.
 fn head_span(expr: &ExprKind, levels: usize) -> crate::parser::span::Span {
     match expr {
         ExprKind::List(l) if levels > 0 && l.location.start == l.location.end => {
@@ -1192,8 +1189,6 @@ fn head_span(expr: &ExprKind, levels: usize) -> crate::parser::span::Span {
 mod code_gen_tests {
     use super::*;
 
-    // Only the levels it's given: a span deeper in doesn't count, and nothing past them is
-    // visited, which a head nested as deep as the call made quadratic
     #[test]
     fn a_heads_span_comes_from_a_few_levels() {
         use crate::parser::span::Span;

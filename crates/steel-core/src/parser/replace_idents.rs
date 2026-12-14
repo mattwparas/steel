@@ -560,7 +560,7 @@ impl<'a> ReplaceExpressions<'a> {
                         res
                     };
 
-                    crate::limits::check("expanding macros")?;
+                    crate::limits::check_all_limits("expanding macros")?;
                     let mut list_of_exprs: ThinVec<_> = list_of_exprs.args.clone();
 
                     for expr in list_of_exprs.iter_mut() {
@@ -607,7 +607,7 @@ impl<'a> ReplaceExpressions<'a> {
                     let mut expanded_expressions = SmallVec::<[ExprKind; 6]>::with_capacity(width);
 
                     for i in 0..width {
-                        crate::limits::check("expanding macros")?;
+                        crate::limits::check_all_limits("expanding macros")?;
                         let mut template = variable_to_lookup.clone();
 
                         for (key, value) in self.fallback_bindings.iter() {

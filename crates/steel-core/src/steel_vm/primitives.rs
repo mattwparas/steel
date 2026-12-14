@@ -450,7 +450,7 @@ pub fn prelude() -> BuiltInModule {
     prelude_of(|name| modules.iter().find(|module| module.name().as_ref() == name).cloned())
 }
 
-/// `steel/base`, made of the modules `part` gives for each of its parts' names
+// `steel/base`, built from the modules `part` returns for each name in `PRELUDE_PARTS`
 pub(crate) fn prelude_of(part: impl Fn(&str) -> Option<BuiltInModule>) -> BuiltInModule {
     PRELUDE_PARTS
         .iter()
@@ -598,8 +598,7 @@ pub fn private_prim_module() -> BuiltInModule {
     module
 }
 
-/// Registers every builtin module, as an engine with every capability has it
-/// (`sandbox::restrict` takes away the rest)
+/// Registers every builtin module with all capabilities
 pub fn register_builtin_modules(engine: &mut Engine) {
     let prims = private_prim_module();
     engine.register_module(prims.clone());
@@ -619,7 +618,7 @@ pub fn register_builtin_modules(engine: &mut Engine) {
     engine.register_module(PRELUDE_MODULE.with(|x| x.clone()));
 }
 
-/// Every builtin module but `steel/base`, which is made of some of them
+// Every builtin module except `steel/base`
 pub(crate) fn builtin_modules() -> Vec<BuiltInModule> {
     #[cfg(feature = "sync")]
     let modules = [
@@ -2457,7 +2456,7 @@ fn syntax_case_match(pattern: SteelVal, literals: SteelVal, value: SteelVal) -> 
 
 // Syntax for a datum with the lexical context of `context`, as Racket's `datum->syntax`
 fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
-    use crate::rvals::rebuild::{rebuild, Part};
+    use crate::rvals::rebuild::{rebuild_value, Part};
 
     let SteelVal::SyntaxObject(context) = &context else {
         stop!(TypeMismatch => "datum->syntax expects syntax for its context, found: {}", context);
@@ -2478,7 +2477,7 @@ fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
             .into()
     };
 
-    // Each list is wrapped once its items are, and so is everything else but syntax
+    // Lists are wrapped after their items. Syntax is left as is.
     let part = |datum: &SteelVal| {
         Ok(match datum {
             SteelVal::SyntaxObject(_) => Part::Keep,
@@ -2489,7 +2488,7 @@ fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
     let built = |datum: &SteelVal, items: Option<SteelVal>| {
         Some(wrap(datum, items.unwrap_or_else(|| datum.clone())))
     };
-    let syntax = rebuild(&datum, Some("datum->syntax"), part, built)?;
+    let syntax = rebuild_value(&datum, Some("datum->syntax"), part, built)?;
     Ok(syntax.unwrap_or(datum))
 }
 
@@ -2656,8 +2655,7 @@ pub fn read_one_syntax_object(port: &SteelPort) -> Result<SteelVal> {
     )
 }
 
-// The docs of functions defined with them go in the engine's compiler. The table these
-// are given is one value every engine shares, which nothing writes to.
+// Docs go in the engine's compiler. The shared table argument is unused.
 #[steel_derive::context(name = "#%function-ptr-table-add", arity = Exact(3))]
 fn function_ptr_table_add(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
     let doc = match SteelString::from_steelval(&args[2]) {
@@ -3572,8 +3570,7 @@ fn path_to_source_id(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<Steel
     Some(path_to_source_id_impl(ctx, args))
 }
 
-// The require transformers look for files with these hooks. Modules from a loader aren't on
-// the disk, and outside a require there's no module to look from.
+// Used by the require transformers. Nothing is found outside a require, or with a loader.
 fn finds_files() -> bool {
     crate::compiler::modules::in_require_context()
         && !crate::compiler::modules::module_loader_in_use()

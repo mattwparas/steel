@@ -323,7 +323,6 @@ const REST_AND_LOOPS: &str = r##"
 const REST_AND_LOOPS_RESULT: &str =
     "((1 2 1) (2 2 3) (3 1 3) (1 5 3) (7 10 8) 6 (2 4 6) 3 3 (1 9 2) (1 2 3) (3 2 1) (4 6 5) (#false #true 3 1 (2 3)) 1 4 2)";
 
-// The same program as a module, where definitions are inlined into their callers
 fn rest_and_loops_module(engine: &mut Engine) {
     let source = REST_AND_LOOPS.replacen(
         "(list (use-kw",
@@ -363,8 +362,7 @@ fn lower_rest_and_hoist_car_match_their_rust_versions() {
     );
 }
 
-// (apply f x ... rest) on an inlined rest argument becomes a plain call, and
-// the list goes
+// (apply f x ... rest) on an inlined rest argument becomes a plain call
 #[test]
 fn apply_with_leading_arguments_is_lowered() {
     for mode in [PassMode::Steel, PassMode::Rust] {
@@ -399,7 +397,6 @@ fn apply_with_leading_arguments_is_lowered() {
               (lambda (exprs context) (for-each look exprs) (map answer exprs)))
             "##,
         );
-        // In a module, where definitions are inlined
         engine.register_steel_module(
             "test/wrappers".to_string(),
             r##"

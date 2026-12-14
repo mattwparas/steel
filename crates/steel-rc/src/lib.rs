@@ -941,8 +941,8 @@ where
     try_with_explicit_merge(std::thread::Builder::new(), f).expect("failed to spawn thread")
 }
 
-/// `with_explicit_merge` on a thread made by `builder`, failing as it does when the
-/// system won't make one
+/// `with_explicit_merge` with a thread `builder`, returning an error when the system can't
+/// start the thread
 pub fn try_with_explicit_merge<F, T>(
     builder: std::thread::Builder,
     f: F,

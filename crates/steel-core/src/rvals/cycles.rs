@@ -23,13 +23,11 @@ pub(super) struct CycleDetector {
 
     external: bool,
 
-    // Values printed so far, and whether printing stopped because the memory
-    // budget went over or an interrupt came: a value that shares its parts prints
-    // them each time, so a small one can print as something huge
+    // A value that shares its parts prints them each time, so a small one can print as
+    // something huge. Printing stops when memory runs out or an interrupt comes.
     printed: usize,
     stopped: bool,
 
-    // How many hash maps the one being printed is inside, for its indentation
     indent: usize,
 }
 
@@ -162,8 +160,8 @@ impl CycleDetector {
         self.printed += 1;
         // Stops with what it has printed, rather than an error, which
         // `to_string` would panic on. `to-string` raises the error after.
-        // An interrupt is left for the run to raise. Memory is checked each value, as one
-        // can be a large string printed again and again
+        // An interrupt is left for the run to raise. Memory is checked for each value since
+        // one can be a large string printed many times.
         if crate::limits::check_memory("printing").is_err()
             || (self.printed.is_multiple_of(1024) && crate::limits::interrupt_pending())
         {
@@ -379,8 +377,7 @@ impl CycleDetector {
             HashMapV(hm) => match self.cycles.get(&(hm.0.as_ptr() as usize, 0)) {
                 Some(id) if format_type == FormatType::Normal => write!(f, "#{id}#"),
                 _ => {
-                    // Like `{:#?}` of the map, but in this printer, so its limits and
-                    // what it knows is shared hold for what is inside
+                    // Formats like `{:#?}`, but here so the printer's limits apply inside
                     write!(f, "#<hashmap {{")?;
                     if !hm.is_empty() {
                         self.indent += 1;
@@ -531,7 +528,6 @@ impl CycleDetector {
         res
     }
 
-    // As `{:?}` prints it, in this printer
     fn format_debug(&mut self, val: &SteelVal, f: &mut fmt::Formatter) -> fmt::Result {
         if let SymbolV(_) | ListV(_) | VectorV(_) = val {
             write!(f, "'")?;
@@ -947,9 +943,8 @@ pub fn drop_fields_iteratively(
         .map_err(|_| ())
 }
 
-/// Drops what a container held, for its `Drop` to call. Dropping it in place goes a
-/// level down the stack for every container in a chain of them, so past so many levels
-/// it waits in a list instead, which the outermost of these drops empties.
+// For a container's `Drop`. Dropping in place recurses once per level of nesting, so past
+// 64 levels the contents go on a list that the outermost drop empties.
 pub(crate) fn drop_nested<T: 'static>(contents: T) {
     steel_parser::process_state! {
         #[state(Runtime)]
@@ -961,8 +956,7 @@ pub(crate) fn drop_nested<T: 'static>(contents: T) {
             static WAITING: RefCell<Vec<Box<dyn core::any::Any>>> = const { RefCell::new(Vec::new()) };
         }
     }
-    // Back to where it was when this returns, or a drop panics through it. What's
-    // still waiting then goes with the next drop from the top.
+    // Restores the depth even if a drop panics
     struct Depth(u32);
     impl Drop for Depth {
         fn drop(&mut self) {
@@ -970,7 +964,7 @@ pub(crate) fn drop_nested<T: 'static>(contents: T) {
         }
     }
 
-    // While the thread is being torn down, in place
+    // While the thread is being torn down, drops in place
     let Ok(depth) = DEPTH.try_with(|x| x.replace(x.get() + 1)) else {
         return;
     };
@@ -978,7 +972,6 @@ pub(crate) fn drop_nested<T: 'static>(contents: T) {
     if depth < 64 {
         drop(contents);
         if depth == 0 {
-            // Each from the top again, so it goes as deep before it waits
             while let Some(waiting) = WAITING
                 .try_with(|x| x.borrow_mut().pop())
                 .ok()

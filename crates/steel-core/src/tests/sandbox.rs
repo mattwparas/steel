@@ -21,7 +21,6 @@ fn run(engine: &mut Engine, program: &str) -> SteelVal {
         .unwrap()
 }
 
-// Something added to Steel gets a policy before it gets into a sandbox
 #[test]
 fn every_builtin_module_has_a_policy() {
     let engine = Engine::new();
@@ -36,8 +35,7 @@ fn every_builtin_module_has_a_policy() {
         "builtin modules with no sandbox policy (steel_vm/sandbox.rs): {missing:?}"
     );
 
-    // A name allowed or changed by name that is gone was renamed, and the new name is
-    // denied, or let in unchanged. Builds without these features leave some names out.
+    // A listed name that is gone was probably renamed. Other builds leave some names out.
     if !cfg!(all(feature = "sync", feature = "jit2")) {
         return;
     }
@@ -55,9 +53,8 @@ fn every_builtin_module_has_a_policy() {
     }
 }
 
-// A name added to a module a sandbox lets in whole is in every sandbox, so someone has to
-// look at it: if it reaches outside the engine, deny or replace it in steel_vm/sandbox.rs.
-// Then `STEEL_BLESS=1` writes the new list.
+// New names in modules a sandbox lets in are in every sandbox. Check them against
+// steel_vm/sandbox.rs, then `STEEL_BLESS=1` writes the new list.
 #[test]
 fn names_a_sandbox_lets_in_are_known() {
     let engine = Engine::new();
@@ -67,7 +64,7 @@ fn names_a_sandbox_lets_in_are_known() {
             continue;
         };
         for name in module.names() {
-            if policy.change(&name, Capabilities::NONE).is_none() {
+            if policy.change_for(&name, Capabilities::NONE).is_none() {
                 allowed.push(format!("{module_name} {name}"));
             }
         }
@@ -91,7 +88,7 @@ fn names_a_sandbox_lets_in_are_known() {
 
 #[test]
 fn every_engine_has_the_same_names_in_the_same_places() {
-    // So engines with any capabilities are made from one boot image
+    // Every set of capabilities uses one boot image
     let layout = |engine: &Engine| {
         let globals = engine.virtual_machine.compiler.read().symbol_map.values().clone();
         let base = engine.builtin_modules().get("steel/base").unwrap().names();
@@ -106,22 +103,19 @@ fn every_engine_has_the_same_names_in_the_same_places() {
     assert_eq!(layout(&some), all);
 }
 
-// What an engine has is what its capabilities give it, in any mix
 #[test]
 fn capabilities_mix() {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     let reads_files = format!("(path-exists? {manifest:?})");
 
-    // A sandbox that can use files, and nothing else
     let mut files = Engine::with_config(EngineConfig {
         capabilities: Capabilities::FILES,
-        ..EngineConfig::sandboxed()
+        ..EngineConfig::new_sandboxed()
     });
     assert_eq!(run(&mut files, &reads_files), SteelVal::BoolV(true));
     let error = error_of(&mut files, "(command-line)");
     assert!(error.contains("to know about the host"), "{error}");
 
-    // An engine with everything but files
     let mut no_files = Engine::with_config(EngineConfig {
         capabilities: Capabilities::ALL.without(Capabilities::FILES),
         ..EngineConfig::default()
@@ -132,10 +126,9 @@ fn capabilities_mix() {
     assert!(error.contains("can't require files"), "{error}");
     assert!(matches!(run(&mut no_files, "(command-line)"), SteelVal::ListV(_)));
 
-    // Its macros have their own
     let mut macros = Engine::with_config(EngineConfig {
         macro_capabilities: Capabilities::ENVIRONMENT,
-        ..EngineConfig::sandboxed()
+        ..EngineConfig::new_sandboxed()
     });
     let value = run(
         &mut macros,
@@ -149,7 +142,6 @@ fn capabilities_mix() {
 #[test]
 fn a_sandboxed_engine_cannot_require_files() {
     let mut engine = Engine::new_sandboxed();
-    // A file that is there, whatever the working directory
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
     for program in [
@@ -233,7 +225,7 @@ fn what_reaches_outside_the_engine_raises() {
         assert!(error.contains("sandboxed engine"), "{program}: {error}");
     }
 
-    // Every engine has the same names, so the network's are there, but raise
+    // The network functions are there in a sandbox, but raise
     let error = error_of(&mut engine, "(require-builtin steel/tcp) (tcp-connect \"localhost:1\")");
     assert!(error.contains("the network"), "{error}");
 }
@@ -271,7 +263,7 @@ fn the_rest_works_in_a_sandbox() {
 #[test]
 fn code_that_catches_interrupts_is_stopped_by_the_next_one() {
     let mut engine = Engine::new_sandboxed();
-    interruptible(&mut engine);
+    register_interrupt_functions(&mut engine);
     run(
         &mut engine,
         "(define caught 0)
@@ -281,17 +273,17 @@ fn code_that_catches_interrupts_is_stopped_by_the_next_one() {
              (interrupt!)
              (spin 0)))",
     );
-    interrupted(&mut engine, "(forever)");
-    // The first interrupt went to the handler, the second past it
+    assert_interrupted(&mut engine, "(forever)");
+    // The first interrupt goes to the handler, the second past it
     assert_eq!(run(&mut engine, "caught"), SteelVal::IntV(1));
 }
 
 #[test]
 fn dynamic_wind_exits_run_on_an_interrupt() {
     let mut engine = Engine::new_sandboxed();
-    interruptible(&mut engine);
+    register_interrupt_functions(&mut engine);
     run(&mut engine, "(define left #false) (define (spin n) (spin (+ n 1)))");
-    interrupted(
+    assert_interrupted(
         &mut engine,
         "(dynamic-wind (lambda () #false)
                        (lambda () (interrupt!) (spin 0))
@@ -304,14 +296,14 @@ fn dynamic_wind_exits_run_on_an_interrupt() {
 #[test]
 fn interrupts_reach_spawned_threads() {
     let mut engine = Engine::new_sandboxed();
-    interruptible(&mut engine);
+    register_interrupt_functions(&mut engine);
     run(
         &mut engine,
         "(define (spin n) (spin (+ n 1)))
          (define spinner (spawn-native-thread (lambda () (spin 0))))",
     );
-    interrupted(&mut engine, "(interrupt!) (spin 0)");
-    // Resuming the engine doesn't resume it, so it ended with the interrupt
+    assert_interrupted(&mut engine, "(interrupt!) (spin 0)");
+    // Resuming the engine doesn't resume its threads
     let error = error_of(&mut engine, "(thread-join! spinner)");
     assert!(error.contains("Interrupted"), "{error}");
 }
@@ -331,18 +323,15 @@ fn waits_are_interrupted() {
         "(channel/recv (channels-receiver channel))",
         "(block-on (completer-future completer))",
         "(receivers-select (channels-receiver channel))",
-        // It collected for as long as a collection freed something, and every collection
-        // counted the free slots as freed, so it never got to waiting. Wills need `sync`.
         #[cfg(feature = "sync")]
         "(will-execute (make-will-executor))",
     ] {
-        interrupted_waiting(&mut engine, program);
+        assert_interrupted_once_waiting(&mut engine, program);
     }
 }
 
-// Waiting to join a thread, and for a lock another thread holds, end with an interrupt.
-// The thread holds the lock in a host function that ignores interrupts until the test lets
-// it go, so each wait can only end by its own.
+// The thread holds the lock in a host function that ignores interrupts, so each wait
+// here can only end by its own interrupt check
 #[cfg(feature = "sync")]
 #[test]
 fn joins_and_locks_are_interrupted() {
@@ -380,7 +369,7 @@ fn joins_and_locks_are_interrupted() {
 
     for program in ["(thread-join! holder)", "(lock-acquire! lock)"] {
         let interrupter = interrupt_once_waiting();
-        interrupted(&mut engine, program);
+        assert_interrupted(&mut engine, program);
         interrupter.join().unwrap();
     }
     release.send(()).unwrap();
@@ -413,7 +402,7 @@ fn waits_still_finish() {
     );
 }
 
-// Bytes can be made into any bytecode, which the VM and the JIT trust
+// The VM and the JIT trust bytecode, which these can make
 #[test]
 fn code_cannot_make_bytecode() {
     let mut engine = Engine::new_sandboxed();
@@ -427,7 +416,6 @@ fn code_cannot_make_bytecode() {
         let error = error_of(&mut engine, call);
         assert!(error.contains("sandboxed engine"), "{call}: {error}");
     }
-    // Values still go through serialization in memory
     assert_eq!(
         run(&mut engine, "((deserialize-value (serialize-value (lambda (x) (+ x 1)))) 1)"),
         SteelVal::IntV(2)
@@ -453,7 +441,6 @@ fn code_cannot_change_builtin_modules() {
     assert!(error.contains("sandbox-mark"), "{error}");
 }
 
-// The require transformers' file helpers, called from code outside a require, in any engine
 #[test]
 fn code_cannot_look_for_files() {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
@@ -466,7 +453,6 @@ fn code_cannot_look_for_files() {
     }
 }
 
-// Each was a panic in the host
 #[test]
 fn bad_arguments_to_internal_hooks_are_errors() {
     for mut engine in [Engine::new(), Engine::new_sandboxed()] {
@@ -479,12 +465,12 @@ fn bad_arguments_to_internal_hooks_are_errors() {
     error_of(&mut Engine::new(), "(#%snapshot-stacks 1)");
 }
 
-// It runs on a copy of the thread, which interrupts have to reach too
+// A boxed function runs on a copy of the thread
 #[cfg(feature = "sync")]
 #[test]
 fn boxed_functions_are_interrupted() {
     let mut engine = Engine::new();
-    interruptible(&mut engine);
+    register_interrupt_functions(&mut engine);
     run(
         &mut engine,
         "(require-builtin steel/time)
@@ -492,10 +478,9 @@ fn boxed_functions_are_interrupted() {
          (define spinning (#%closure->boxed-function (lambda () (interrupt!) (spin 0))))
          (define sleeping (#%closure->boxed-function (lambda () (time/sleep-ms 1000000000000000))))",
     );
-    interrupted(&mut engine, "(spinning)");
-    interrupted_waiting(&mut engine, "(sleeping)");
+    assert_interrupted(&mut engine, "(spinning)");
+    assert_interrupted_once_waiting(&mut engine, "(sleeping)");
 
-    // Resumed with the engine, as it runs again on each call
     engine.run("(define quick (#%closure->boxed-function (lambda () 42)))").unwrap();
     let controller = engine.get_thread_state_controller();
     controller.interrupt();
@@ -503,12 +488,11 @@ fn boxed_functions_are_interrupted() {
     assert_eq!(engine.run("(quick)").unwrap(), vec![SteelVal::IntV(42)]);
 }
 
-// Spawned after the interrupt, by the handler that caught it
 #[cfg(feature = "sync")]
 #[test]
 fn threads_spawned_while_interrupted_are_interrupted() {
     let mut engine = Engine::new_sandboxed();
-    interruptible(&mut engine);
+    register_interrupt_functions(&mut engine);
     run(&mut engine, "(define (spin n) (spin (+ n 1))) (define child #false)");
     run(
         &mut engine,
@@ -538,7 +522,7 @@ fn finished_threads_are_forgotten() {
     assert!(kept < 50, "kept {kept} threads");
 }
 
-// The timer could go off as the run ended, and interrupt the next one
+// The timer can go off as a run ends
 #[test]
 fn a_timeout_does_not_reach_the_next_run() {
     use crate::steel_vm::interrupt::InterruptHandler;
@@ -550,7 +534,6 @@ fn a_timeout_does_not_reach_the_next_run() {
     }
 }
 
-// Each was a panic in the host
 #[test]
 fn bad_arguments_are_errors() {
     let mut engine = Engine::new_sandboxed();
@@ -574,7 +557,6 @@ fn bad_arguments_are_errors() {
     }
 }
 
-// Each aborted the process
 #[test]
 fn what_would_abort_the_host_is_an_error() {
     let mut engine = Engine::new_sandboxed();
@@ -589,15 +571,12 @@ fn what_would_abort_the_host_is_an_error() {
     ] {
         error_of(&mut engine, call);
     }
-    // Nested as deep as JSON is
     assert_eq!(
         run(&mut engine, "(value->jsexpr-string (list (list 1)))"),
         SteelVal::StringV("[[1]]".into())
     );
 }
 
-// Every engine's top level is "top-level", where the structs `match` finds were kept
-// for the whole process
 #[test]
 fn structs_of_one_engine_dont_change_another() {
     let mut host = Engine::new();
@@ -616,10 +595,9 @@ fn structs_of_one_engine_dont_change_another() {
     );
 }
 
-// Whether a sandbox has another function in place of `name` than an engine with every
-// capability. Under a test runner the host's stdin is empty and its stdout isn't a
-// terminal, so what the replacements return doesn't show that they're there.
-fn replaced(module: &str, name: &str) -> bool {
+// Under a test runner stdin is empty and stdout isn't a terminal, so the replacements
+// return what the real functions would
+fn replaced_in_sandbox(module: &str, name: &str) -> bool {
     let value = |engine: Engine| {
         engine.builtin_modules().get(module).unwrap().try_get_ref(name).unwrap()
     };
@@ -628,58 +606,50 @@ fn replaced(module: &str, name: &str) -> bool {
 
 #[test]
 fn the_host_stdin_is_not_read() {
-    assert!(replaced("steel/ports", "stdin"));
-    assert!(replaced("steel/ports", "#%default-input-port"));
-    assert!(replaced("steel/io", "read-to-string"));
+    assert!(replaced_in_sandbox("steel/ports", "stdin"));
+    assert!(replaced_in_sandbox("steel/ports", "#%default-input-port"));
+    assert!(replaced_in_sandbox("steel/io", "read-to-string"));
     let mut engine = Engine::new_sandboxed();
     assert_eq!(run(&mut engine, "(eof-object? (read-line (stdin)))"), SteelVal::BoolV(true));
     assert_eq!(run(&mut engine, "(eof-object? (read-char))"), SteelVal::BoolV(true));
     assert_eq!(run(&mut engine, "(read-to-string)"), SteelVal::StringV("".into()));
 }
 
-// Macros run in the kernel's engine, and expanding loops in Rust, neither of which
-// the engine's interrupts reached
 #[test]
 fn expanding_is_interrupted() {
-    // Procedural macros, which run in the kernel's engine, here waiting on what never comes
+    // Procedural macros run in the kernel's engine
     for program in [
         "(define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (m)",
         "(require (for-syntax \"steel/require-transform\"))
          (define-syntax bad (make-require-transformer (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) stx)))
          (require (bad))",
-        // In compiles that running code starts
         "(eval '(begin (define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (m)))",
         "(eval-string \"(define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (m)\")",
         "(#%expand '(begin (define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (m)))",
         "(define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (define (f) (eval '(m))) (f)",
     ] {
-        interrupted_waiting(&mut Engine::new_sandboxed(), program);
+        assert_interrupted_once_waiting(&mut Engine::new_sandboxed(), program);
     }
 
-    // Expanding in Rust, with no code running: a syntax-rules macro that grows without end
+    // Expansion in Rust, with no code running
     #[cfg(feature = "memory-limits")]
-    interrupted_allocating(
+    assert_interrupted_once_allocating(
         &mut Engine::new_sandboxed(),
         "(define-syntax m (syntax-rules () [(_ x) (m (x x))])) (m 1)",
     );
 }
 
-// Visiting each head that was itself a list copied it first, which was quadratic in
-// the nesting, and dropping a deep list overflowed the native stack
 // Without `stacker`, code this deep overflows the native stack
 #[cfg(feature = "stacker")]
 #[test]
 fn deeply_nested_code_is_not_quadratic() {
-    // Deep enough that copying each head, which allocates, would run for hours, past the
-    // test runner's timeout, where linear takes seconds. The span walk is bounded
-    // (`a_heads_span_comes_from_a_few_levels`).
+    // Quadratic work at this depth runs past the test runner's timeout
     let depth = 100_000;
     let mut engine = Engine::new_sandboxed();
     let deep = format!("{}{}", "(".repeat(2 * depth), ")".repeat(2 * depth));
     let error = error_of(&mut engine, &deep);
     assert!(error.contains("empty function application"), "{error}");
 
-    // Each call's head was walked in full for its span
     let deep = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
     let error = error_of(&mut engine, &deep);
     assert!(error.contains("not a procedure"), "{error}");
@@ -692,8 +662,6 @@ fn deeply_nested_code_is_not_quadratic() {
     drop(nested);
 }
 
-// What a transformer escapes to was a thread-local that code could set, which the next
-// engine on the thread read: a closure of a dropped engine, or one of its freed cells
 #[test]
 fn the_transformer_host_is_not_left_for_another_engine() {
     let mut first = Engine::new_sandboxed();
@@ -703,7 +671,6 @@ fn the_transformer_host_is_not_left_for_another_engine() {
     let mut second = Engine::new_sandboxed();
     let error = error_of(&mut second, "(#%transformer-host)");
     assert!(error.contains("no transformer is running"), "{error}");
-    // Transformers that ask still work
     run(
         &mut second,
         "(require (for-syntax \"steel/require-transform\"))
@@ -713,8 +680,7 @@ fn the_transformer_host_is_not_left_for_another_engine() {
     );
 }
 
-// Engines cloned from one share its kernel, which used to keep the interrupts of every
-// compile of any of them
+// Engines cloned from one share its kernel
 #[test]
 fn an_interrupted_copy_does_not_stop_the_others() {
     let mut template = Engine::new_sandboxed();
@@ -723,7 +689,7 @@ fn an_interrupted_copy_does_not_stop_the_others() {
         "(define-syntax m (lambda (stx) (let ([c (make-completer)]) (block-on (completer-future c)) c) #'1)) (m)",
     ] {
         let mut copy = template.clone();
-        interrupted_waiting(&mut copy, program);
+        assert_interrupted_once_waiting(&mut copy, program);
         drop(copy);
         assert_eq!(
             template
@@ -736,7 +702,6 @@ fn an_interrupted_copy_does_not_stop_the_others() {
     }
 }
 
-// Values that contain themselves, or share parts that double at each level
 #[test]
 fn cyclic_and_shared_values_stop() {
     let mut engine = Engine::new_sandboxed();
@@ -753,7 +718,7 @@ fn cyclic_and_shared_values_stop() {
         SteelVal::BoolV(true)
     );
 
-    // Converting each path of a shared value makes 2^40 nodes
+    // Each path of this value is 2^40 nodes
     let shared = "(define (dbl x n) (if (= n 0) x (dbl (list x x) (- n 1))))
                   (define d (dbl \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" 40))";
     for use_it in ["(eval (list 'quote d))", "(value->jsexpr-string d)"] {
@@ -764,16 +729,14 @@ fn cyclic_and_shared_values_stop() {
             engine.set_memory_limit(Some(256 << 20)).unwrap();
             let error = error_of(&mut engine, &program);
             assert!(error.contains("out of memory"), "{use_it}: {error}");
-            // It stopped soon after going over
             let peak = engine.memory_budget().unwrap().peak();
             assert!(peak < 2 * (256 << 20), "{use_it}: peaked at {peak}");
             engine.set_memory_limit(None).unwrap();
-            interrupted_allocating(&mut engine, &program);
+            assert_interrupted_once_allocating(&mut engine, &program);
         }
     }
 }
 
-// Pushing a module context made `current-module-relative` look for the path on disk
 #[test]
 fn the_module_context_does_not_look_at_files() {
     let mut engine = Engine::new_sandboxed();
@@ -789,7 +752,6 @@ fn the_module_context_does_not_look_at_files() {
     }
 }
 
-// Output went to the host's stdout, outside of tests
 #[test]
 fn output_does_not_reach_the_host() {
     for (module, name) in [
@@ -799,7 +761,7 @@ fn output_does_not_reach_the_host() {
         ("steel/io", "stdout-simple-displayln"),
         ("#%private/steel/primitives", "%string->render-markdown"),
     ] {
-        assert!(replaced(module, name), "{name}");
+        assert!(replaced_in_sandbox(module, name), "{name}");
     }
     let mut engine = Engine::new_sandboxed();
     run(
@@ -818,7 +780,6 @@ fn output_does_not_reach_the_host() {
         assert!(error.contains("cannot use this function"), "{program}: {error}");
     }
     assert_eq!(run(&mut engine, "(thread/available-parallelism)"), SteelVal::IntV(1));
-    // What the host sets is still where output goes
     assert_eq!(
         run(
             &mut engine,
@@ -830,7 +791,6 @@ fn output_does_not_reach_the_host() {
     );
 }
 
-// A drop that panicked left the depth where it was, so deep drops after it waited forever
 #[test]
 fn deep_drops_after_a_drop_panics() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -875,8 +835,6 @@ fn deep_drops_after_a_drop_panics() {
     assert_eq!(DROPPED.load(Ordering::SeqCst) - before, 200);
 }
 
-// Dropping a value goes down the stack once per container it is inside, so a deep
-// chain of any of them overflowed it, which aborts the host
 #[test]
 fn deeply_nested_values_drop() {
     let kinds = [
@@ -914,11 +872,8 @@ fn deeply_nested_values_drop() {
     }
 }
 
-// datum->syntax went down the stack once per level, and made a copy of a shared part
-// each time it was met
 #[test]
 fn datum_to_syntax_of_deep_and_shared_data() {
-    // Converting or rebuilding each path of the shared value would never end
     let mut engine = Engine::new_sandboxed();
     run(
         &mut engine,
@@ -939,8 +894,6 @@ fn datum_to_syntax_of_deep_and_shared_data() {
     );
 }
 
-// A hash map or set printed each key and value with a printer of its own, which forgot
-// the depth, what was shared and how much it had printed
 #[test]
 fn printing_deep_and_shared_hash_maps() {
     let mut engine = Engine::new_sandboxed();
@@ -950,18 +903,15 @@ fn printing_deep_and_shared_hash_maps() {
          (define (dbls x n) (if (= n 0) x (dbls (hashset x (list x)) (- n 1))))
          (define (nest n acc) (if (= n 0) acc (nest (- n 1) (hash 1 acc))))",
     );
-    // What they print is far too big, but interrupts stop it: one sent as printing starts,
-    // which only the printer's own checks see, as `value->string` writes to no port
-    interruptible(&mut engine);
-    interrupted(&mut engine, "(value->string (list (tripwire) (dbl 'a 40)))");
-    interrupted(&mut engine, "(value->string (list (tripwire) (dbls 'a 40)))");
-    // Deeper than the printer goes: printed with "..."
+    // Ports check for interrupts themselves, and `value->string` writes to none
+    register_interrupt_functions(&mut engine);
+    assert_interrupted(&mut engine, "(value->string (list (tripwire) (dbl 'a 40)))");
+    assert_interrupted(&mut engine, "(value->string (list (tripwire) (dbls 'a 40)))");
     let message = run(
         &mut engine,
         "(with-handler (lambda (e) (error-object-message e)) (+ 1 (nest 2500 1)))",
     );
     assert!(matches!(&message, SteelVal::StringV(s) if s.contains("...")), "{message}");
-    // Printed as before
     let printed = engine
         .run("(value->string (list (hash \"s\" (hash 1 '(1 2)))))")
         .unwrap()
@@ -973,11 +923,10 @@ fn printing_deep_and_shared_hash_maps() {
     );
 }
 
-// The host's terminal isn't the sandbox's to know about
 #[test]
 fn terminal_is_hidden() {
-    assert!(replaced("#%private/steel/text", "terminal-columns"));
-    assert!(replaced("#%private/steel/text", "stdout-terminal?"));
+    assert!(replaced_in_sandbox("#%private/steel/text", "terminal-columns"));
+    assert!(replaced_in_sandbox("#%private/steel/text", "stdout-terminal?"));
     let mut engine = Engine::new_sandboxed();
     assert_eq!(
         run(

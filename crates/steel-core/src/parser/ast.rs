@@ -51,7 +51,7 @@ pub(crate) struct TryFromSteelValVisitorForExprKind {
     pub(crate) scopes: steel_parser::scopes::ScopeSetId,
     // Inside a procedural macro's definition. Definitions in it stay lists, like in written code
     pub(crate) in_transformer: bool,
-    // The mutable vectors being converted, outermost first. One inside itself has no code.
+    // The mutable vectors being converted, to catch one that contains itself
     pub(crate) vectors: Vec<usize>,
 }
 
@@ -137,8 +137,8 @@ impl TryFromSteelValVisitorForExprKind {
         Some(items.map(|items| ExprKind::List(List::new(items))))
     }
 
-    // Macro output can nest arbitrarily deep. Shared parts are converted each time they're
-    // reached, so a small value can make a lot of code: that has to stop at the limits.
+    // Shared parts are converted each time they're reached, so a small value can make a lot
+    // of code
     pub fn visit(&mut self, value: &SteelVal) -> core::result::Result<ExprKind, SteelErr> {
         crate::limits::check_now_and_then("converting a value to code")?;
         crate::compiler::passes::with_stack(|| self.visit_value(value))

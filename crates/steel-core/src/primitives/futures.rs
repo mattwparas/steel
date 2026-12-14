@@ -76,7 +76,7 @@ pub(crate) fn wait(fut: &FutureResult, timeout: Option<Duration>) -> Option<Resu
             if let Some(result) = poll_with(&mut fut, &waker) {
                 return Some(Some(result));
             }
-            // Woken by the future, or by an interrupt, which the wait looks for
+            // Woken by the future or by an interrupt
             if !state.woken.swap(false, Ordering::AcqRel) {
                 match deadline {
                     None => std::thread::park(),

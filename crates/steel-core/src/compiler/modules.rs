@@ -620,12 +620,10 @@ pub(crate) struct Resolvers {
     loader: Option<Arc<dyn ModuleLoader>>,
     // The requiring module of code compiled without a path
     base: Option<PathBuf>,
-    // The requires of an engine without the files capability never reach the disk: with no
-    // loader, only the named modules are found
+    // Without the files capability and a loader, only named modules are found
     without_files: bool,
 }
 
-// The loader of an engine without the files capability that hasn't been given one
 struct NoFiles;
 
 impl ModuleLoader for NoFiles {
@@ -671,7 +669,7 @@ struct ModuleText {
 // Requires past the named modules go to the loader, or by default to the disk: beside the
 // requiring file, in the search directories, in the cogs
 impl Resolvers {
-    // What answers requires past the named modules, `None` for the disk
+    // `None` for the disk
     fn loader(&self) -> Option<&dyn ModuleLoader> {
         match &self.loader {
             Some(loader) => Some(loader.as_ref()),
@@ -976,8 +974,7 @@ impl ModuleManager {
         self.module_resolvers.without_files = true;
     }
 
-    /// Whether modules come from the disk, rather than a loader (a sandboxed engine has
-    /// one that finds nothing)
+    // An engine without the files capability has a loader that finds nothing
     pub(crate) fn reads_disk(&self) -> bool {
         self.module_resolvers.loader().is_none()
     }

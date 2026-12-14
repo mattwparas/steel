@@ -2333,7 +2333,6 @@ mod futures_tests {
         );
     }
 
-    // Threads, which need `sync`
 
     #[cfg(feature = "sync")]
 
@@ -2391,7 +2390,6 @@ mod futures_tests {
         );
     }
 
-    // Threads, which need `sync`
 
     #[cfg(feature = "sync")]
 
@@ -2428,7 +2426,6 @@ mod futures_tests {
         );
     }
 
-    // Threads, which need `sync`
 
     #[cfg(feature = "sync")]
 
@@ -2479,7 +2476,6 @@ mod futures_tests {
         });
     }
 
-    // Threads, which need `sync`
 
     #[cfg(feature = "sync")]
 
@@ -2508,7 +2504,6 @@ mod futures_tests {
         );
     }
 
-    // Threads, which need `sync`
 
     #[cfg(feature = "sync")]
 

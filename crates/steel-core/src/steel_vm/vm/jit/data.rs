@@ -10,10 +10,8 @@ fn undefined_global_read(ctx: *mut VmCore, index: usize) -> SteelVal {
     SteelVal::Void
 }
 
-// An argument the jit passed, read by halves (see `copy_by_halves`) and put
-// back together in one register, so the code it's passed on to can copy it whole
-// without stalling: a 16 byte load forwards from one 16 byte store, not from two
-// 8 byte ones
+// Reads a jit argument by halves (see `copy_by_halves`) into one value, so later 16 byte
+// loads of it forward from a single 16 byte store
 #[inline(always)]
 fn owned_arg(arg: SteelVal) -> SteelVal {
     let arg = core::mem::ManuallyDrop::new(arg);

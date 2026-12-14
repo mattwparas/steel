@@ -106,8 +106,8 @@ pub(crate) fn host() -> Result<SteelVal> {
     }
 }
 
-// `#%set-transformer-host!`. Only while a transformer that can ask runs: the host is put
-// back as it was when it ends, so nothing is left for another run or engine on this thread.
+// Only while a transformer that can ask runs. The host is restored when it ends, so nothing
+// is left for another engine on this thread.
 pub(crate) fn set_host(host: SteelVal) -> Result<SteelVal> {
     if !SUSPENDABLE.get() {
         stop!(Generic => "#%set-transformer-host!: only available while a require or provide spec expands")
@@ -116,12 +116,11 @@ pub(crate) fn set_host(host: SteelVal) -> Result<SteelVal> {
     Ok(SteelVal::Void)
 }
 
-/// Sets whether the transformer running can ask, until dropped. What it escapes to is put back
-/// as it was too.
+// Sets whether the running transformer can ask until dropped, and restores the host too
 pub(crate) struct Suspendable(bool, Option<SteelVal>);
 
 pub(crate) fn suspendable(can: bool) -> Suspendable {
-    // The transformer sets its own host, an outer one isn't for it
+    // The transformer sets its own host
     Suspendable(
         SUSPENDABLE.replace(can),
         TRANSFORMER_HOST.with(|x| x.borrow_mut().take()),
@@ -139,9 +138,8 @@ impl Drop for Suspendable {
 /// for an answer that compiles modules while an expander holds the kernel. `f` gives the
 /// kernel back in the slot.
 pub(crate) fn lend_kernel<R>(kernel: &mut Kernel, f: impl FnOnce(&mut Option<Kernel>) -> R) -> R {
-    // The kernel's place is empty while `f` runs. Whatever way `f` ends, a kernel goes
-    // back in it: the one in the slot, or if a panic dropped that, a fresh one with the
-    // same capabilities. The panic goes on to the host, which can catch it.
+    // However `f` ends, a kernel goes back: the one in the slot, or if a panic dropped it,
+    // a fresh one with the same capabilities. The panic still reaches the host.
     struct GiveBack<'a> {
         kernel: *mut Kernel,
         slot: &'a mut Option<Kernel>,

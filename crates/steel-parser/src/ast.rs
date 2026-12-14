@@ -1346,16 +1346,14 @@ pub struct List {
     pub scopes: crate::scopes::ScopeSetId,
 }
 
-// Dropping a deeply nested list recursed a level of the native stack per level of
-// nesting, which overflowed it for code nested tens of thousands deep. Cloning grows
-// the stack as it goes, and so does this.
 impl List {
-    /// The list's elements, taken out of it
+    /// Moves the elements out, since `List` has a `Drop`
     pub fn into_args(mut self) -> ThinVec<ExprKind> {
         core::mem::take(&mut self.args)
     }
 }
 
+// Dropping recurses once per level of nesting, so it grows the stack as it goes, like cloning
 impl Drop for List {
     fn drop(&mut self) {
         if self.args.iter().any(|x| !matches!(x, ExprKind::Atom(_))) {

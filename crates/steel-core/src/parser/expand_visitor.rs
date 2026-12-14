@@ -1424,7 +1424,7 @@ pub(crate) fn import_origin(
 
 pub(crate) fn record_struct_info(name: InternedString, fields: Vec<InternedString>, mutable: bool) {
     let module = current_module().unwrap_or_else(|| InternedString::from_static("top-level"));
-    // A top level's go in its compiler, and outside of expanding one, nowhere
+    // A top level's structs are kept in its compiler, and dropped outside an expansion
     if module.resolve() == "top-level" {
         TOP_LEVEL_STRUCTS.with(|x| {
             if let Some(structs) = x.borrow_mut().last_mut() {
@@ -1449,7 +1449,6 @@ pub(crate) fn struct_info(
     STRUCT_INFO.read().unwrap().get(&(module, name)).cloned()
 }
 
-/// Puts `structs` where the top level's structs are recorded, until `take_back`
 pub(crate) struct TopLevelStructs(bool);
 
 impl TopLevelStructs {
@@ -4960,7 +4959,7 @@ impl<'a> Expander<'a> {
                     // A head that expands to just a procedural macro's name is an identifier use
                     // of that macro, not a use of the form it heads. Keep it as written for a
                     // later pass with the kernel. Only a form headed by a name can expand to one,
-                    // and copying every other head made deeply nested heads quadratic.
+                    // and copying every head is quadratic in the nesting.
                     let headed_by_name = matches!(expr, ExprKind::List(l) if matches!(l.first(), Some(ExprKind::Atom(_))));
                     if i == 0 && self.kernel.is_none() && headed_by_name {
                         let written = expr.clone();

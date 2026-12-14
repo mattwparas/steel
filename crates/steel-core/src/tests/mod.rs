@@ -8,7 +8,7 @@ mod bytevectors_from_host;
 mod compiled_shape;
 mod continuations_from_host;
 mod core_form_bindings;
-// Its hooks keep values, which only a sync build can send
+// Debugger hooks hold values, which need `sync` to be sent
 #[cfg(feature = "sync")]
 mod debugger;
 mod module_loader;
@@ -93,7 +93,6 @@ pub(crate) fn assert_script_module<T: AsRef<str> + Into<Cow<'static, str>>>(name
         .unwrap();
 }
 
-// An entry can have attributes, like `#[cfg(feature = "sync")]` for a script that needs threads
 macro_rules! test_harness_success {
     ($($(#[$attr:meta])* $file_name:ident),* $(,)?) => {
         #[cfg(test)]

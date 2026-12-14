@@ -4561,10 +4561,9 @@ pub(crate) fn lower_rest_arguments_with(exprs: &mut [ExprKind], analysis: &Analy
     lower.changed
 }
 
-// Reads of a known rest list, (#%prim.#%const-list a b ...) bound to `name`, are
-// resolved where they are: null?, empty?, pair?, list?, length, and car or first,
-// through any number of cdr or rest. An if whose test becomes a boolean keeps
-// only the branch it takes. The arguments can move, so a car becomes its argument.
+// Folds reads of `name`, bound to `(#%prim.#%const-list a b ...)`: null?, empty?, pair?,
+// list?, length, and car or first after any number of cdr or rest. An `if` whose test
+// folds to a boolean keeps only the branch it takes.
 struct FoldKnownList<'a> {
     name: InternedString,
     args: &'a [ExprKind],
@@ -4572,8 +4571,7 @@ struct FoldKnownList<'a> {
 }
 
 impl FoldKnownList<'_> {
-    // How many elements of the list `expr` is past the start of, if it is the
-    // list or cdrs of it
+    // How many cdrs `expr` is from the list, if it's the list or cdrs of it
     fn offset(&self, expr: &ExprKind) -> Option<usize> {
         match expr {
             ExprKind::Atom(_) => (expr.atom_identifier() == Some(&self.name)).then_some(0),
@@ -5302,7 +5300,7 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
                         };
                         let mut body = l.body_expr.clone();
                         fold.visit(&mut body);
-                        // A list nothing reads goes too
+                        // Also drops a list nothing reads
                         let unused = !mentions(&body, name);
                         if (fold.folds > 0 || unused) && self.movable_const_list(&name).is_some() {
                             l.body_expr = body;

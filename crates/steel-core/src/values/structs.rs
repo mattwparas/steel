@@ -216,8 +216,8 @@ steel_parser::process_state! {
 }
 
 impl StructTypeDescriptor {
-    // How many struct types there are. Without `sync` each thread has its own.
-    fn count() -> usize {
+    // Without `sync` each thread has its own vtable
+    fn type_count() -> usize {
         #[cfg(feature = "sync")]
         return STRUCT_TYPE_COUNT.load(Ordering::Acquire);
         #[cfg(not(feature = "sync"))]
@@ -228,7 +228,7 @@ impl StructTypeDescriptor {
     #[inline]
     pub(crate) fn from_key_value(key: &SteelVal) -> Result<Self> {
         match key {
-            SteelVal::IntV(key) if *key >= 0 && (*key as usize) < Self::count() => {
+            SteelVal::IntV(key) if *key >= 0 && (*key as usize) < Self::type_count() => {
                 Ok(Self(*key as usize))
             }
             _ => stop!(TypeMismatch => "expected a struct type key, found: {}", key),
@@ -1648,7 +1648,7 @@ pub fn make_struct_type(args: &[SteelVal]) -> Result<SteelVal> {
         stop!(TypeMismatch => format!("make-struct-type expected an integer for the field count, found: {}", &args[0]));
     };
 
-    // A getter is made for each field, in a loop nothing interrupts
+    // A getter is made for each field in a loop with no interrupt check
     if !(0..=MAX_STRUCT_FIELDS).contains(field_count) {
         stop!(Generic => "make-struct-type: a struct can have 0 to {} fields, found: {}", MAX_STRUCT_FIELDS, field_count);
     }
@@ -2254,7 +2254,7 @@ steel_parser::process_state! {
         Lazy::new(|| VTable::new_transparent_entry(*NONE_OPTION_LABEL));
 }
 
-/// The struct vtable: the process's with `sync`, else this thread's
+// Process wide with `sync`, per thread without
 pub(crate) fn with_vtable<R>(f: impl FnOnce(&VTable) -> R) -> R {
     #[cfg(feature = "sync")]
     return f(&STATIC_VTABLE.read());

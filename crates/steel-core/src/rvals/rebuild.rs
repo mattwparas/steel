@@ -1,35 +1,27 @@
-// Rebuilding a value part by part, without recursion
-
 use super::{Result, SteelVal};
 use crate::gc::Gc;
 use crate::values::lists::Pair;
 use rustc_hash::FxHashMap;
 
-/// What `rebuild` does with a value it meets
 pub(crate) enum Part {
-    /// Keeps it
     Keep,
-    /// Puts this in its place
     Replace(SteelVal),
-    /// Rebuilds a list, pair, vector or hash map from its rebuilt elements
+    // Rebuild a list, pair, vector or hash map from its rebuilt elements
     Elements,
-    /// Puts this in its place, rebuilt
+    // Replace it with this value, rebuilt
     Rebuild(SteelVal),
 }
 
 enum Step {
     Visit(SteelVal),
-    // A container, once its elements are done
     Build(SteelVal),
-    // What `Part::Rebuild` put in place of the first, once it's done
     Finish(SteelVal, SteelVal),
 }
 
-// Containers met again are rebuilt once past this many values, so small data doesn't pay
-// for the table
+// Shared containers are only remembered past this many values, so small data skips the table
 const SHARING_PAST: usize = 4096;
 
-fn identity(value: &SteelVal) -> Option<(u8, usize, usize)> {
+fn container_identity(value: &SteelVal) -> Option<(u8, usize, usize)> {
     match value {
         SteelVal::ListV(l) if !l.is_empty() => {
             let (run, count) = l.identity_tuple();
@@ -43,8 +35,8 @@ fn identity(value: &SteelVal) -> Option<(u8, usize, usize)> {
     }
 }
 
-// A container's elements, a hash map's as each key then its value
-fn elements(value: &SteelVal) -> Option<Vec<SteelVal>> {
+// A hash map's elements are each key followed by its value
+fn container_elements(value: &SteelVal) -> Option<Vec<SteelVal>> {
     Some(match value {
         SteelVal::ListV(l) => l.iter().cloned().collect(),
         SteelVal::VectorV(v) => v.iter().cloned().collect(),
@@ -54,14 +46,10 @@ fn elements(value: &SteelVal) -> Option<Vec<SteelVal>> {
     })
 }
 
-/// `value` rebuilt from the bottom up, with `part` deciding what happens to each value
-/// met, and `built` given each container once its elements are done, along with the new
-/// one, or `None` when none of its elements changed. `None` when nothing changes.
-///
-/// Without recursion, as data can be deeper than the stack. A part met again is rebuilt
-/// once, so data that shares parts stays as small as it was. With `doing`, the limits are
-/// checked as it goes.
-pub(crate) fn rebuild(
+// Returns `None` when nothing changes. Iterative, since data can be deeper than the stack,
+// and each shared part is rebuilt once so shared data stays small. With `doing`, checks the
+// limits as it goes.
+pub(crate) fn rebuild_value(
     value: &SteelVal,
     doing: Option<&str>,
     mut part: impl FnMut(&SteelVal) -> Result<Part>,
@@ -75,7 +63,7 @@ pub(crate) fn rebuild(
     let remember =
         |rebuilt: &mut FxHashMap<_, _>, seen: usize, value: &SteelVal, new: &Option<SteelVal>| {
             if seen > SHARING_PAST {
-                if let Some(key) = identity(value) {
+                if let Some(key) = container_identity(value) {
                     rebuilt.insert(key, new.clone());
                 }
             }
@@ -90,7 +78,7 @@ pub(crate) fn rebuild(
             Step::Visit(value) => {
                 seen += 1;
                 if seen > SHARING_PAST {
-                    if let Some(new) = identity(&value).and_then(|key| rebuilt.get(&key)) {
+                    if let Some(new) = container_identity(&value).and_then(|key| rebuilt.get(&key)) {
                         done.push(new.clone());
                         continue;
                     }
@@ -104,7 +92,7 @@ pub(crate) fn rebuild(
                         steps.push(Step::Visit(inner));
                     }
                     Part::Elements => {
-                        let Some(elements) = elements(&value) else {
+                        let Some(elements) = container_elements(&value) else {
                             done.push(None);
                             continue;
                         };
@@ -119,7 +107,7 @@ pub(crate) fn rebuild(
                 done.push(new);
             }
             Step::Build(value) => {
-                let elements = elements(&value).expect("only containers are built");
+                let elements = container_elements(&value).expect("only containers are built");
                 let parts = done.split_off(done.len() - elements.len());
                 let new = if parts.iter().any(Option::is_some) {
                     let mut items = elements

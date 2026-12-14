@@ -558,8 +558,7 @@ impl WillExecutor {
         Self { state }
     }
 
-    // Blocks until a collection has made a will ready, or the thread is interrupted.
-    // The timeout covers an interrupt sent between its check and the wait.
+    // The timeout covers an interrupt sent between its check and the wait
     fn wait_until_ready(&self) -> Result<(), SteelErr> {
         let woken = self.state.clone();
         crate::steel_vm::vm::wait_interruptibly(
@@ -1568,8 +1567,7 @@ pub fn will_execute(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelV
     // The registration is only taken once this thread is running again. A
     // collection would not find it in a local.
     let Registration { value, finalizer } = loop {
-        // Collecting goes on while each collection frees something, which can be
-        // for as long as other threads make garbage
+        // Other threads can keep each collection freeing something
         if let Err(e) = ctx.safepoint_or_interrupt() {
             return Some(Err(e));
         }
@@ -2340,7 +2338,7 @@ impl<T: HeapAble + crate::rvals::MaybeSendSyncStatic> FreeList<T> {
                 continue;
             }
             let mut guard = element.lock();
-            // A free slot is unreachable too, and holds the empty value already
+            // Free slots are unreachable too and already hold the empty value
             if !guard.value.is_empty() {
                 released.push(core::mem::replace(&mut guard.value, T::empty()));
             }
@@ -2653,9 +2651,8 @@ pub(crate) struct MutatorState {
     thread: core::sync::atomic::AtomicPtr<SteelThread>,
     // Held to write through `thread`, and to take it away.
     thread_in_use: Mutex<()>,
-    // The thread's interrupt flags, from its `ThreadStateController`
     pub(crate) flags: std::sync::OnceLock<Arc<core::sync::atomic::AtomicU8>>,
-    // Wakes the thread while a builtin waits (`vm::wait_interruptibly`)
+    // Set while a builtin waits in `vm::wait_interruptibly`
     waker: Mutex<Option<Box<dyn Fn() + Send>>>,
     // The heap the thread allocates from, by its address. Threads read
     // each other's cells only if they share one, so those are the only
@@ -2673,7 +2670,6 @@ fn in_my_family(mutator: &Mutator, mine: Option<usize>) -> bool {
     }
 }
 
-/// The state of the run going on on this thread, if one is
 pub(crate) fn current_mutator() -> Option<Arc<MutatorState>> {
     MY_RUNNING
         .try_with(|current| {
@@ -2696,20 +2692,18 @@ fn my_family() -> Option<usize> {
 }
 
 impl MutatorState {
-    /// Wakes the thread if a builtin of it is waiting
     pub(crate) fn wake(&self) {
         if let Some(wake) = self.waker.lock().unwrap().as_ref() {
             wake();
         }
     }
 
-    // Whether the thread is waiting in a builtin that an interrupt wakes
     #[cfg(test)]
     pub(crate) fn is_waiting(&self) -> bool {
         self.waker.lock().unwrap().is_some()
     }
 
-    /// Has `wake` call `waker` instead, returning what it called before
+    // Returns the previous waker
     pub(crate) fn set_waker(
         &self,
         waker: Option<Box<dyn Fn() + Send>>,
@@ -2802,8 +2796,7 @@ struct AwaitedBatch {
     open: bool,
 }
 
-// These two lists are the process's with threads. Without `sync` values never leave the
-// thread that made them, so each thread has its own.
+// Without `sync` values never leave their thread, so each thread has its own list
 #[cfg(feature = "sync")]
 steel_parser::process_state! {
     #[state(Runtime)]
@@ -2817,7 +2810,7 @@ steel_parser::process_state! {
     }
 }
 
-// `None` once this thread's list is gone, as it is while the thread exits
+// `None` once the thread is exiting and its list is gone
 fn with_awaited<R>(f: impl FnOnce(&Mutex<Vec<AwaitedBatch>>) -> R) -> Option<R> {
     #[cfg(feature = "sync")]
     return Some(f(&AWAITED));
@@ -2921,8 +2914,7 @@ fn with_orphans<R>(f: impl FnOnce(&Orphans) -> R) -> Option<R> {
     return ORPHANED_DROPS.try_with(f).ok();
 }
 
-// Notes whether a list holds anything. Without `sync` each thread has its own list and the
-// flag is shared, so it's never cleared: it says one might.
+// Without `sync` the lists are per thread but the flag is shared, so it's never cleared
 fn note_holding(flag: &AtomicBool, holding: bool) {
     if holding || cfg!(feature = "sync") {
         flag.store(holding, Ordering::Release);
@@ -2937,7 +2929,7 @@ fn push_orphans(left: impl IntoIterator<Item = (Option<usize>, Vec<Deferred>)>) 
             note_holding(&ANY_ORPHANED, !orphaned.is_empty());
         }
     });
-    // With the list poisoned or gone, leaking is the only safe thing left to do with them
+    // With the list poisoned or gone, leaking them is the only safe option
     left.into_iter().flatten().for_each(core::mem::forget);
 }
 
@@ -3203,7 +3195,7 @@ pub(crate) struct Running {
     // one; a nested run of an engine without one stays in the outer budget
     #[cfg(feature = "memory-limits")]
     _budget: Option<steel_alloc::Scope>,
-    // Out of reach of the interrupts of the compile this run is inside. The run has its own.
+    // A run inside a compile has its own interrupts
     _compiling: crate::steel_vm::vm::CompileSlot,
 }
 
@@ -3452,8 +3444,7 @@ fn drop_deferred_from(collection: bool) {
                     });
                     let pushed = batch.map(|batch| batch.values);
                     match pushed {
-                        // After the counts were read, so a check in that answers
-                        // this is counted.
+                        // After reading the counts, so a check in that answers this is counted
                         None => request_check_ins(),
                         Some(back) => *values = back,
                     }
@@ -4494,8 +4485,8 @@ impl ParallelMarker {
                 for _ in receiver {
                     let now = crate::time::Instant::now();
 
-                    // A panic here would leave every later collection waiting on a
-                    // worker that's gone, so it's sent back to the collector instead
+                    // A panic here would leave later collections waiting on a dead worker,
+                    // so it's sent back to the collector
                     let marked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut context = MarkAndSweepContextRefQueue {
                             queue: &cloned_queue,
@@ -4538,7 +4529,7 @@ impl ParallelMarker {
     }
 
     pub fn mark(&self, queue: &[SteelVal], roots: Vec<SteelValPointer>) -> MarkAndSweepStats {
-        // A collection that panicked (see below) leaves nothing half done here
+        // A collection that panicked below leaves nothing half done here
         let guard = self
             .senders
             .lock()
@@ -4584,7 +4575,7 @@ impl ParallelMarker {
 pub trait HeapAble: Clone + core::fmt::Debug + PartialEq + Eq {
     fn empty() -> Self;
 
-    /// Whether this is what `empty` gives. Cheaper than `==`, which for a value is `equal?`.
+    // Cheaper than `==`, which for a value is `equal?`
     fn is_empty(&self) -> bool;
 
     /// What `set` returns for a value it swapped out of a cell that other
@@ -4985,7 +4976,7 @@ impl<T: HeapAble> HeapRef<T> {
         self.inner.upgrade().unwrap()
     }
 
-    /// The cell, unless it was freed. A freed cell has nothing to mark.
+    // `None` for a freed cell, which has nothing to mark
     pub(crate) fn live_ptr(&self) -> Option<steel_rc::weak::Arc<SpinLock<HeapAllocated<T>>>> {
         leave_safepoint_for_cells();
         self.inner.upgrade()

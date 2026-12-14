@@ -511,17 +511,16 @@ impl Drop for Engine {
 }
 */
 
-/// How an engine is made (`Engine::with_config`). The default is `Engine::new`'s.
+/// Settings for `Engine::with_config`. The default matches `Engine::new`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// What its code can reach outside the engine
+    /// What the engine's code can reach outside the engine
     pub capabilities: Capabilities,
-    /// What the code of its macros can reach while they expand: their transformers, and
-    /// the modules they require with `(require (for-syntax ...))`
+    /// What macro transformers, and modules required with `(require (for-syntax ...))`,
+    /// can reach
     pub macro_capabilities: Capabilities,
-    /// How many threads its code can have running at once, `None` for no limit. A limit
-    /// also keeps its macros from spawning threads, which would be out of reach of the
-    /// engine's memory budget and interrupts. Needs the `memory-limits` feature.
+    /// How many threads the engine's code can run at once, or `None` for no limit. With a
+    /// limit, macros can't spawn threads. Needs the `memory-limits` feature.
     pub thread_limit: Option<usize>,
 }
 
@@ -536,9 +535,9 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
-    /// `Engine::new_sandboxed`'s: nothing outside the engine, for its code or its macros,
-    /// and 64 threads at once. Each thread has a stack the memory limit doesn't count.
-    pub fn sandboxed() -> Self {
+    /// The settings `Engine::new_sandboxed` uses: no capabilities for code or macros, and
+    /// at most 64 threads, since thread stacks aren't counted by the memory limit.
+    pub fn new_sandboxed() -> Self {
         Self {
             capabilities: Capabilities::NONE,
             macro_capabilities: Capabilities::NONE,
@@ -836,8 +835,8 @@ pub(crate) fn boot_image_cache_requested() -> Option<&'static Option<PathBuf>> {
     BOOT_IMAGE_CACHE.get()
 }
 
-// One boot image for each set of capabilities macros have, made the first time an
-// engine needs it. Programs' capabilities are put in when an engine is made from it.
+// One boot image per set of macro capabilities, made when first needed. The program's
+// capabilities are applied when an engine is made from it.
 fn boot_image(macros: Capabilities) -> Arc<BootImage> {
     #[cfg(feature = "sync")]
     steel_parser::process_state! {
@@ -866,7 +865,7 @@ fn boot_image(macros: Capabilities) -> Arc<BootImage> {
     if let Some(image) = found {
         return image;
     }
-    // Made outside the lock: making one makes engines, which can want another
+    // Made outside the lock, since making it makes engines, which can need another image
     let image = Arc::new(Engine::unscoped_boot_image(macros));
     let mut keep = |images: &mut Vec<(Capabilities, Arc<BootImage>)>| match find(images) {
         Some(first) => first,
@@ -971,7 +970,7 @@ impl Engine {
             "Registering builtin modules",
             register_builtin_modules(&mut vm)
         );
-        super::sandbox::restrict(&mut vm, capabilities);
+        super::sandbox::restrict_builtin_modules(&mut vm, capabilities);
 
         vm
     }
@@ -1067,8 +1066,8 @@ impl Engine {
             .set_module_loader(Some(std::sync::Arc::new(loader)));
     }
 
-    /// Goes back to finding required modules on the disk, or for a sandboxed engine to
-    /// finding only the named ones.
+    /// Removes the module loader. Requires then read the disk, unless the engine lacks the
+    /// files capability.
     pub fn clear_module_loader(&mut self) {
         self.virtual_machine.compiler.write().set_module_loader(None);
     }
@@ -1724,30 +1723,27 @@ impl Engine {
         self
     }
 
-    /// An engine whose code can't reach outside it: no files, processes, network,
-    /// environment variables, dylibs or engines of its own, in its macros too, and
-    /// `require` finds only builtin and registered modules (or what a module loader set
-    /// with `set_module_loader` gives). What each builtin module keeps is in
-    /// `steel_vm/sandbox.rs`; what the host registers is the host's call.
+    /// An engine whose code and macros can't use files, processes, the network,
+    /// environment variables, dylibs or other engines. `require` only finds builtin and
+    /// registered modules, or what a module loader set with `set_module_loader` gives.
+    /// The policy for each builtin module is in `steel_vm/sandbox.rs`.
     ///
-    /// The sandbox doesn't limit time or memory. With the `memory-limits` feature it limits
-    /// threads: 64 at once, and none from macros; without it, threads aren't limited. For
-    /// the rest, see `set_memory_limit`, `set_thread_limit` and `ThreadStateController::interrupt`
-    /// (`get_thread_state_controller`): a second interrupt goes past the handlers of
-    /// code that catches the first.
+    /// It doesn't limit time or memory. With the `memory-limits` feature it allows 64
+    /// threads, and none from macros. See `set_memory_limit`, `set_thread_limit` and
+    /// `ThreadStateController::interrupt`; a second interrupt skips the handlers of code
+    /// that catches the first.
     ///
-    /// The limits hold while the engine runs code. A value it returns can share its parts, so
-    /// formatting it with `{:?}` or `Display` in the host can take far more time and memory
-    /// than it holds: print it with `value->string` in the engine instead.
+    /// The limits only apply while the engine runs code. A returned value can share its
+    /// parts, so formatting it with `{:?}` in the host can take far more time and memory
+    /// than it holds. Use `value->string` in the engine instead.
     ///
-    /// It's `Engine::with_config(EngineConfig::sandboxed())`; to let it reach some of the
-    /// outside, give it more `Capabilities`.
+    /// Same as `Engine::with_config(EngineConfig::new_sandboxed())`.
     #[inline]
     pub fn new_sandboxed() -> Self {
-        Self::with_config(EngineConfig::sandboxed())
+        Self::with_config(EngineConfig::new_sandboxed())
     }
 
-    /// An engine made as `config` says
+    /// An engine made with `config`
     ///
     /// ```
     /// # extern crate steel;
@@ -1755,14 +1751,13 @@ impl Engine {
     /// // A sandboxed engine that can read and write files
     /// let mut vm = Engine::with_config(EngineConfig {
     ///     capabilities: Capabilities::FILES,
-    ///     ..EngineConfig::sandboxed()
+    ///     ..EngineConfig::new_sandboxed()
     /// });
     /// vm.run(r#"(+ 1 2 3)"#).unwrap();
     /// ```
     pub fn with_config(config: EngineConfig) -> Self {
         let mut engine = Self::booted(config.capabilities, config.macro_capabilities);
 
-        // Requires are the compiler's
         if !config.capabilities.contains(Capabilities::FILES) {
             engine.virtual_machine.compiler.write().forbid_file_requires();
         }
@@ -1991,9 +1986,8 @@ impl Engine {
         self.virtual_machine.threads.running()
     }
 
-    // Runs `f`, a compile, charged to the engine's memory budget if it has one, and
-    // stopped by the engine's interrupts. Macros run in the kernel's engine, which the
-    // interrupts reach too, and `resume` with them.
+    // Runs the compile `f` charged to the engine's memory budget and stoppable by its
+    // interrupts
     fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
         #[cfg(feature = "memory-limits")]
         let _scope = self
@@ -2165,11 +2159,10 @@ impl Engine {
         Self::with_config(EngineConfig::default())
     }
 
-    /// Like [`Engine::new`], but macros can do what programs can while they expand. Their
-    /// transformers, and the modules they require with `(require (for-syntax ...))`, can use
-    /// the file system, processes, the network and environment variables. Otherwise
-    /// macros run under the same policy as a sandboxed engine (`new_sandboxed`).
-    /// It's `Engine::with_config` with `macro_capabilities: Capabilities::ALL`.
+    /// Like [`Engine::new`], but macro transformers, and modules required with
+    /// `(require (for-syntax ...))`, can use the file system, processes, the network and
+    /// environment variables. Same as `Engine::with_config` with
+    /// `macro_capabilities: Capabilities::ALL`.
     ///
     /// ```
     /// # extern crate steel;
@@ -2569,9 +2562,8 @@ impl Engine {
         }
 
         let mut engine = image.builtins.deep_clone();
-        // Before the programs read them: the image has every capability's builtins, in the
-        // same slots as any engine's
-        super::sandbox::restrict(&mut engine, capabilities);
+        // Before the programs read the builtins
+        super::sandbox::restrict_builtin_modules(&mut engine, capabilities);
 
         // What a compile analysed is read only by that compile, and the image's
         // compilers still hold the prelude's (MBs), which each engine would copy
@@ -2886,8 +2878,7 @@ impl Engine {
         self
     }
 
-    /// Puts `module` in place of the builtin module of its name, in the slot code already
-    /// compiled reads it from
+    // Replaces the builtin module of the same name, in the slot compiled code already reads
     pub(crate) fn replace_module(&mut self, module: BuiltInModule) {
         self.modules.insert(module.name(), module.clone());
         let global = module.unreadable_name();
@@ -4263,12 +4254,11 @@ mod resolver_tests {
         );
     }
 
-    // Jitted, so the interrupt has to kick it out of native code. It conses, which the jit
-    // inlines, so how much it allocated shows it's running.
+    // The loop is jitted and conses, so allocation shows it's running native code
     #[cfg(feature = "memory-limits")]
     #[test]
     fn interrupt_reaches_a_loop_that_calls_nothing() {
-        use crate::tests::interrupting::interrupted_allocating;
+        use crate::tests::interrupting::assert_interrupted_once_allocating;
         let mut engine = Engine::new();
         engine
             .run(
@@ -4277,15 +4267,14 @@ mod resolver_tests {
                  (#%jit-drain)",
             )
             .unwrap();
-        interrupted_allocating(&mut engine, "(spin 0 '() -1)");
+        assert_interrupted_once_allocating(&mut engine, "(spin 0 '() -1)");
     }
 
-    // Each loop interrupts itself partway through, then the engine runs again
     #[test]
     fn interrupts_come_and_go() {
-        use crate::tests::interrupting::{interrupted, interruptible};
+        use crate::tests::interrupting::{assert_interrupted, register_interrupt_functions};
         let mut engine = Engine::new();
-        interruptible(&mut engine);
+        register_interrupt_functions(&mut engine);
         engine
             .run(
                 "(define (spin n) (when (= n 100000) (interrupt!)) (spin (+ n 1)))
@@ -4297,7 +4286,7 @@ mod resolver_tests {
             .unwrap();
 
         for program in ["(spin 0)", "(ping 0)", "(recurse 0)", "(spin 0)", "(ping 0)"] {
-            interrupted(&mut engine, program);
+            assert_interrupted(&mut engine, program);
             assert!(engine.run("(fib 15)").is_ok());
         }
     }

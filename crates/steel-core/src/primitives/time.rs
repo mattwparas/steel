@@ -189,7 +189,7 @@ fn system_time_lte(left: SystemTime, right: SystemTime) -> bool {
 /// * ms : int?
 #[function(name = "time/sleep-ms", args(Number))]
 fn sleep_millis(millis: usize) -> crate::rvals::Result<SteelVal> {
-    // Past what an `Instant` holds it never ends, short of an interrupt
+    // A duration past what an `Instant` holds sleeps until interrupted
     let deadline = std::time::Instant::now().checked_add(Duration::from_millis(millis as u64));
     let thread = std::thread::current();
     crate::steel_vm::vm::wait_interruptibly(

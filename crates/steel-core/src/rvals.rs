@@ -130,16 +130,16 @@ pub type BoxedFutureResult = Pin<Box<dyn Future<Output = Result<SteelVal>> + Sen
 
 #[derive(Clone)]
 pub struct FutureResult(
-    // Taken as it drops. See `Drop for FutureResult`.
+    // Moved out in `Drop`
     core::mem::ManuallyDrop<Shared<BoxedFutureResult>>,
     // A completer's state, whose value the collector sees before anything has polled it
     Option<crate::primitives::futures::Held>,
 );
 
-// What the future finished with can be a future that finished, and so on
+// The result can be another future, nested arbitrarily deep
 impl Drop for FutureResult {
     fn drop(&mut self) {
-        // Dropped only here
+        // SAFETY: not used again after this
         let future = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
         crate::rvals::cycles::drop_nested((future, self.1.take()));
     }
@@ -157,7 +157,7 @@ impl FutureResult {
     pub fn into_shared(self) -> Shared<BoxedFutureResult> {
         let mut this = core::mem::ManuallyDrop::new(self);
         drop(this.1.take());
-        // It isn't dropped, so nothing else takes it
+        // SAFETY: `this` is never dropped
         unsafe { core::mem::ManuallyDrop::take(&mut this.0) }
     }
 
@@ -1084,9 +1084,9 @@ impl Syntax {
         self.checked_datum(None).expect("only limit checks fail")
     }
 
-    // `syntax_datum`, with `doing` checking the limits as it goes
+    // With `doing`, checks the limits as it goes
     pub(crate) fn checked_datum(&self, doing: Option<&str>) -> Result<SteelVal> {
-        use rebuild::{rebuild, Part};
+        use rebuild::{rebuild_value, Part};
 
         if let Some(raw) = &self.raw {
             return Ok(raw.clone());
@@ -1102,7 +1102,7 @@ impl Syntax {
                 _ => Part::Keep,
             })
         };
-        let datum = rebuild(&self.syntax, doing, part, |_, new| new)?;
+        let datum = rebuild_value(&self.syntax, doing, part, |_, new| new)?;
         Ok(datum.unwrap_or_else(|| self.syntax.clone()))
     }
 
@@ -1393,8 +1393,8 @@ pub enum TypeKind {
 /// What a strong box (`box-strong`) holds its value in
 pub type StrongBox = Gc<crate::values::lock::SpinLock<BoxContents>>;
 
-/// The value in a strong box. Laid out as the value itself, which the jit reads and
-/// writes in place.
+/// The value in a strong box. Has the same layout as `SteelVal`, since the jit reads and
+/// writes it in place.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BoxContents(pub SteelVal);
@@ -2199,7 +2199,7 @@ pub struct OpaqueIterator {
     iterator: BuiltInDataStructureIterator,
 }
 
-// It and what it iterates over can hold an iterator, and so on
+// Can nest arbitrarily deep
 impl Drop for OpaqueIterator {
     fn drop(&mut self) {
         let empty = BuiltInDataStructureIterator::String(Chunks {

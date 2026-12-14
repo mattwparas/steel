@@ -1,46 +1,31 @@
-//! What an engine's code can reach outside it, by the capabilities it's given.
-//!
-//! Each builtin module has a policy here, which says what of it needs which capability.
-//! An engine without a capability has, in place of each name that needs it, a function
-//! that raises, or one that stays inside the engine (`Change`). Every engine has the same
-//! names in the same order, whatever its capabilities, so one boot image serves them all.
-//!
-//! A module allowed by name (`Only`) keeps any name added to it later out of engines
-//! without every capability, until someone looks at it. A module with no policy fails
-//! `every_builtin_module_has_a_policy`; one let in whole has its names in
-//! `tests/sandbox_allowed.txt`.
-//!
-//! Many `#%` names are hooks the stdlib and the expansions of its macros call, so they
-//! have to stay.
-
 use crate::rvals::{Result, SteelVal};
 use crate::steel_vm::builtin::BuiltInModule;
 use crate::steel_vm::engine::Engine;
 
-/// What an engine's code can reach outside the engine. `Capabilities::ALL` is an engine
-/// like `Engine::new` makes, `Capabilities::NONE` one like `Engine::new_sandboxed` makes.
+/// What an engine's code can reach outside the engine. `Engine::new` has `ALL`,
+/// `Engine::new_sandboxed` has `NONE`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Capabilities(u16);
 
 impl Capabilities {
     pub const NONE: Self = Self(0);
-    /// The file system: reading and writing files, loading and requiring them
+    /// Reading, writing, loading and requiring files
     pub const FILES: Self = Self(1);
-    /// Running processes, git included
+    /// Running processes, including git
     pub const PROCESSES: Self = Self(1 << 1);
     /// TCP, HTTP and polling sockets
     pub const NETWORK: Self = Self(1 << 2);
-    /// What the host is: environment variables, the command line, its OS and
-    /// architecture, how many cores it has, and its terminal
+    /// Environment variables, the command line, and the host's OS, architecture,
+    /// core count and terminal
     pub const ENVIRONMENT: Self = Self(1 << 3);
-    /// The host's stdin and stdout, and what prints to them directly
+    /// The host's stdin and stdout
     pub const HOST_IO: Self = Self(1 << 4);
     /// Loading and building dylibs, and the FFI
     pub const DYLIBS: Self = Self(1 << 5);
     /// Making and running other engines
     pub const ENGINES: Self = Self(1 << 6);
-    /// What every engine in the process shares, or what trusts what it's given: builtin
-    /// module tables, the memory profiler, the jit, raw bytecode and heap addresses
+    /// Process-wide state and functions that trust their input, like the jit, raw
+    /// bytecode, builtin module tables and the memory profiler
     pub const INTERNALS: Self = Self(1 << 7);
     pub const ALL: Self = Self((1 << 8) - 1);
 
@@ -75,30 +60,23 @@ impl core::ops::BitOr for Capabilities {
 
 type Native = fn(&[SteelVal]) -> Result<SteelVal>;
 
-/// What an engine without a name's capability has in its place
+// What an engine without the capability a name needs gets instead
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
-    /// A function that raises
     Deny,
-    /// This, which stays inside the engine
     Replace(Native),
 }
 
 use Change::*;
 
-/// A name, the capability it needs, and what's in its place without it
 pub(crate) type Needs = (&'static str, Capabilities, Change);
 
-/// What of one builtin module needs which capability
 pub(crate) enum Policy {
-    /// Every name, but these
     All(&'static [Needs]),
-    /// These names, and those in the list after, which need a capability. Any other name
-    /// needs every capability.
+    // Names not in either list need every capability, so new ones stay out of sandboxes
     Only(&'static [&'static str], &'static [Needs]),
-    /// Every name needs the capability
     Whole(Capabilities, Change),
-    /// Made of other builtin modules, each as its own policy has it
+    // steel/base, made of the other modules
     Parts,
 }
 
@@ -118,12 +96,10 @@ pub(crate) fn policy(module: &str) -> Option<Policy> {
             ("stdout-terminal?", C::ENVIRONMENT, Replace(no_terminal)),
         ]),
         "steel/syntax" => All(&[("#%debug-syntax->exprkind", C::HOST_IO, Deny)]),
-        // A read of the host's stdin can't be interrupted
         "steel/io" => All(&[
             ("read-to-string", C::HOST_IO, Replace(no_input_line)),
             ("stdout-simple-displayln", C::HOST_IO, Replace(no_output_line)),
         ]),
-        // `help` renders markdown to the host's stdout
         "#%private/steel/primitives" => All(&[
             ("#%module-add", C::INTERNALS, Deny),
             ("#%module-add-doc", C::INTERNALS, Deny),
@@ -131,8 +107,7 @@ pub(crate) fn policy(module: &str) -> Option<Policy> {
         ]),
         "steel/threads" => All(&[("thread/available-parallelism", C::ENVIRONMENT, Replace(one_core))]),
         "steel/meta" => Only(META, META_NEEDS),
-        // Without the host's stdin and stdout, ports that are empty and that discard. A
-        // host that wants the output sets `current-output-port` to a port of its own.
+        // A host that wants the output sets `current-output-port` to its own port
         "steel/ports" => Only(
             PORTS,
             &[
@@ -146,7 +121,7 @@ pub(crate) fn policy(module: &str) -> Option<Policy> {
                 ("open-input-output-file", C::FILES, Deny),
             ],
         ),
-        // The profiler is process wide, so it would show what other engines allocate
+        // The profiler is process wide and would show what other engines allocate
         "steel/memory" => Only(
             &["memory-usage", "memory-report", "heap-snapshot", "heap-path"],
             &[
@@ -167,8 +142,7 @@ pub(crate) fn policy(module: &str) -> Option<Policy> {
 }
 
 impl Policy {
-    // What an engine with `capabilities` has in place of `name`, `None` when it has it
-    pub(crate) fn change(&self, name: &str, capabilities: Capabilities) -> Option<(Capabilities, Change)> {
+    pub(crate) fn change_for(&self, name: &str, capabilities: Capabilities) -> Option<(Capabilities, Change)> {
         let needs = |needs: &[Needs]| {
             needs
                 .iter()
@@ -186,7 +160,6 @@ impl Policy {
     }
 }
 
-// What every engine has of `steel/meta`. The rest is in `META_NEEDS`, or new.
 const META: &[&str] = &[
     "active-object-count", "arity?", "arity-object->list", "assert!", "attach-contract-struct!",
     "#%black-box", "block-on", "#%box", "box", "box-strong",
@@ -218,7 +191,6 @@ const META: &[&str] = &[
     "value->iterator", "value->string", "weak-box-value", "will-execute", "will-register",
 ];
 
-// What every engine has of `steel/ports`
 const PORTS: &[&str] = &[
     "#%close-input-port", "#%close-output-port", "#%close-port", "#%custom-port?",
     "#%custom-port-close!", "#%custom-port-feed!", "#%custom-port-procedure",
@@ -236,7 +208,6 @@ const PORTS: &[&str] = &[
     "#%write-byte", "#%write-bytes", "write-line!",
 ];
 
-// What else `steel/meta` has, by what it needs
 const META_NEEDS: &[Needs] = {
     use Capabilities as C;
     &[
@@ -261,22 +232,17 @@ const META_NEEDS: &[Needs] = {
         ("Engine::add-module", C::ENGINES, Deny),
         ("Engine::modules->list", C::ENGINES, Deny),
         ("run!", C::ENGINES, Deny),
-        // Its bytes can be any bytecode
         ("bytes->serialized", C::INTERNALS, Deny),
-        // Trusts the bytecode it's given
         ("#%jit-compile", C::INTERNALS, Deny),
         ("#%jit-compile-2", C::INTERNALS, Deny),
         ("#%jit-drain", C::INTERNALS, Deny),
-        // Runs code on a copy of the thread
         ("#%closure->boxed-function", C::INTERNALS, Deny),
-        // Stops every thread
         ("#%snapshot-stacks", C::INTERNALS, Deny),
         ("memory-address", C::INTERNALS, Deny),
     ]
 };
 
-// In place of a name an engine doesn't have the capability for
-fn denied(needed: Capabilities) -> Native {
+fn denied_function(needed: Capabilities) -> Native {
     macro_rules! denied {
         ($($capability:ident => $what:literal),* $(,)?) => {
             match needed {
@@ -309,7 +275,6 @@ fn denied(needed: Capabilities) -> Native {
     }
 }
 
-// In place of the host's stdin, a port that is already at its end
 fn no_input(_: &[SteelVal]) -> Result<SteelVal> {
     Ok(SteelVal::PortV(crate::values::port::SteelPort::new_input_port_string(String::new())))
 }
@@ -318,7 +283,6 @@ fn no_input_line(_: &[SteelVal]) -> Result<SteelVal> {
     Ok(SteelVal::StringV("".into()))
 }
 
-// What's written to it goes nowhere
 fn no_output(_: &[SteelVal]) -> Result<SteelVal> {
     Ok(SteelVal::PortV(crate::values::port::SteelPort::new(
         crate::values::port::SteelPortRepr::DynWriter(alloc::sync::Arc::new(
@@ -339,13 +303,13 @@ fn no_terminal(_: &[SteelVal]) -> Result<SteelVal> {
     Ok(SteelVal::BoolV(false))
 }
 
-/// `module` as an engine with `capabilities` has it, `None` when it has all of it: a copy
-/// with what it can't use put in place, so its names stay in the same order
-pub(crate) fn restricted(module: &BuiltInModule, capabilities: Capabilities) -> Option<BuiltInModule> {
+// A copy with each value the engine can't have replaced in place. Every engine keeps the
+// same names in the same order, so one boot image works for all of them.
+pub(crate) fn restricted_module(module: &BuiltInModule, capabilities: Capabilities) -> Option<BuiltInModule> {
     let policy = policy(&module.name())?;
     if let Policy::Parts = policy {
         let parts = crate::steel_vm::primitives::builtin_modules();
-        let restricted: Vec<_> = parts.iter().map(|part| restricted(part, capabilities)).collect();
+        let restricted: Vec<_> = parts.iter().map(|part| restricted_module(part, capabilities)).collect();
         if restricted.iter().all(Option::is_none) {
             return None;
         }
@@ -358,15 +322,15 @@ pub(crate) fn restricted(module: &BuiltInModule, capabilities: Capabilities) -> 
     let changes: Vec<_> = module
         .names()
         .into_iter()
-        .filter_map(|name| policy.change(&name, capabilities).map(|change| (name, change)))
+        .filter_map(|name| policy.change_for(&name, capabilities).map(|change| (name, change)))
         .collect();
     if changes.is_empty() {
         return None;
     }
-    let mut copy = module.copied();
+    let mut copy = module.independent_copy();
     for (name, (needed, change)) in changes {
         let value = match change {
-            Deny => denied(needed),
+            Deny => denied_function(needed),
             Replace(replacement) => replacement,
         };
         copy.replace_value(&name, SteelVal::FuncV(value));
@@ -374,18 +338,16 @@ pub(crate) fn restricted(module: &BuiltInModule, capabilities: Capabilities) -> 
     Some(copy)
 }
 
-/// Puts in `engine`'s builtin modules, and the globals they gave it, what an engine with
-/// `capabilities` has, before code runs that reads them
-pub(crate) fn restrict(engine: &mut Engine, capabilities: Capabilities) {
+// Has to run before any code reads the builtin modules
+pub(crate) fn restrict_builtin_modules(engine: &mut Engine, capabilities: Capabilities) {
     if capabilities == Capabilities::ALL {
         return;
     }
     let modules: Vec<BuiltInModule> = engine.builtin_modules().inner().values().cloned().collect();
     for module in modules {
-        let Some(restricted) = restricted(&module, capabilities) else {
+        let Some(restricted) = restricted_module(&module, capabilities) else {
             continue;
         };
-        // Its values are globals too
         if restricted.name().as_ref() == "#%private/steel/primitives" {
             let values: Vec<_> = restricted
                 .inner_map()

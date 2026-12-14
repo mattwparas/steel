@@ -94,8 +94,8 @@ pub fn restore_module_scopes(scopes: &[(String, Scope)]) -> bool {
     true
 }
 
-/// Whether so many scopes were made in this process that expanding should stop. Below
-/// where making one panics, with room for what's being expanded to finish.
+/// Whether expanding should stop because the process has nearly run out of scopes. Leaves
+/// room for the current expansion to finish before making one would panic.
 pub fn scopes_running_out() -> bool {
     SCOPE_COUNTER.load(Ordering::Relaxed) >= (1 << 30) - (1 << 24)
 }

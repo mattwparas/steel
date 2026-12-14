@@ -379,7 +379,7 @@ impl SteelMacro {
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
         // Expanding has no safepoint, so a macro that keeps growing its
         // input is stopped here
-        crate::limits::check("expanding macros").map_err(|e| e.with_span(span))?;
+        crate::limits::check_all_limits("expanding macros").map_err(|e| e.with_span(span))?;
         let case_to_expand = self.match_case(&expr, in_scope, globals)?;
         // Template identifiers get the scope of the macro's module
         let module = self
@@ -659,7 +659,7 @@ impl MacroCase {
                             expr.improper,
                         )?;
                         // Matching copied pieces of the input
-                        crate::limits::check("expanding macros")?;
+                        crate::limits::check_all_limits("expanding macros")?;
 
                         // Mark each identifier in the bindings
                         // as potentially being introduced by a macro:

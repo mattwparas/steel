@@ -806,8 +806,7 @@ const DEBUG_CHECK: u8 = 32;
 // records the Steel code running (`memory_profile`)
 #[cfg(feature = "memory-profile")]
 const PROFILE_SAMPLE: u8 = 64;
-// Interrupted again after the first interrupt was raised: handlers no longer
-// see what is raised, so code that catches the interrupt can't keep running
+// A second interrupt, which handlers don't see
 const HARD_INTERRUPT: u8 = 128;
 
 /// Called from inside the allocator, as `memory_exhausted`: asks the thread to
@@ -845,8 +844,8 @@ pub(crate) unsafe fn memory_exhausted(thread: *mut SteelThread) {
     }
 }
 
-// The interrupt raised on the thread with these flags, which then no longer has one
-// waiting. After a second interrupt it always has one, in case something swallowed it.
+// Clears the pending interrupt and returns it. After a second interrupt one is always
+// returned, in case something swallowed it.
 fn take_interrupt(flags: &std::sync::atomic::AtomicU8) -> Option<SteelErr> {
     if flags.load(AtomicOrdering::SeqCst) & (INTERRUPT_PENDING | HARD_INTERRUPT) == 0 {
         return None;
@@ -862,9 +861,9 @@ fn interrupted() -> SteelErr {
     )
 }
 
-/// The interrupt waiting for the engine compiling, or else for the thread running. With
-/// `take`, a run's is raised once. A compile's stays for every later check: a compile has
-/// no handlers to see it first, and a pass that fails falls back to another way.
+// The interrupt for the current compile, or else the running thread. `take` clears a run's
+// interrupt. A compile's is never cleared, since a pass that fails falls back to another
+// and would swallow it.
 pub(crate) fn pending_interrupt(take: bool) -> Option<SteelErr> {
     let compiling = crate::compiler::session::COMPILE_INTERRUPTS.with(|x| {
         x.borrow()
@@ -883,11 +882,10 @@ pub(crate) fn pending_interrupt(take: bool) -> Option<SteelErr> {
     }
 }
 
-/// See `ThreadStateController::lend_to`
 pub(crate) struct Lent {
     parent: ThreadStateController,
     child: ThreadStateController,
-    // Let go after `drop` has taken back what came from the parent
+    // Released after drop resumes the child
     _lent: parking_lot::ArcMutexGuard<parking_lot::RawMutex, ()>,
 }
 
@@ -903,11 +901,11 @@ impl Drop for Lent {
     }
 }
 
-/// What interrupts the compile running on this thread, put back as it was when dropped
+// The controller whose interrupts stop the compile on this thread. Restored on drop.
 pub(crate) struct CompileSlot(Option<ThreadStateController>);
 
 impl CompileSlot {
-    /// `None` for a run inside a compile, which has interrupts of its own
+    // `None` for a run inside a compile, which has its own interrupts
     pub(crate) fn set(controller: Option<ThreadStateController>) -> Self {
         CompileSlot(crate::compiler::session::COMPILE_INTERRUPTS.with(|x| x.replace(controller)))
     }
@@ -920,18 +918,17 @@ impl Drop for CompileSlot {
     }
 }
 
-/// What makes a compile stoppable by `controller`'s interrupts, as a run would be: macros
-/// run in the kernel's engine, which is lent to it for the compile, and `resume`s with it
-/// after. Every compile goes through this, whether the host or running code starts it.
+// Lets `controller` interrupt a compile. Macros run in the kernel's engine, which is lent
+// to the controller for the compile. Every compile goes through this.
 pub(crate) struct CompileGuard {
-    // Put back before the kernel is
+    // Dropped before the kernel is given back
     _slot: CompileSlot,
     _kernel: Option<Lent>,
 }
 
 impl CompileGuard {
     pub(crate) fn enter(controller: ThreadStateController, compiler: &RwLock<Compiler>) -> Self {
-        // Only for this compile: engines cloned from this one share the kernel
+        // Only for this compile, since cloned engines share the kernel
         let kernel = compiler
             .read()
             .kernel
@@ -945,22 +942,19 @@ impl CompileGuard {
         }
     }
 
-    /// For a compile that code running on `thread` starts
     pub(crate) fn for_thread(thread: &SteelThread) -> Self {
         Self::enter(thread.synchronizer.state.clone(), &thread.compiler)
     }
 
-    /// For what is built once for every engine, like the boot image or a kernel: an
-    /// interrupt meant for the engine whose compile set it off would break it for all
+    // For what's shared by every engine, like the boot image or a kernel. An engine's
+    // interrupt shouldn't break it for the others.
     pub(crate) fn uninterrupted() -> CompileSlot {
         CompileSlot::set(Some(ThreadStateController::default()))
     }
 }
 
-/// Waits in a builtin until `step` has an answer, raising the thread's interrupt if
-/// it gets one meanwhile. `step` blocks until it has an answer or `wake` is called,
-/// and can return `None` early to be called again; `wake` is what an interrupt calls
-/// to cut its wait short. Outside a run there is nothing to interrupt it.
+// Calls `step` until it returns an answer, raising the thread's interrupt if one comes.
+// `step` blocks until it has an answer or `wake` is called; an interrupt calls `wake`.
 pub(crate) fn wait_interruptibly<T>(
     wake: impl Fn() + Send + 'static,
     mut step: impl FnMut() -> Option<T>,
@@ -974,9 +968,8 @@ pub(crate) fn wait_interruptibly<T>(
 
     let mutator = crate::values::closed::current_mutator();
     let flags = mutator.as_ref().and_then(|x| x.flags.get().cloned());
-    // Set before the flags are read, so an interrupt after that finds it. Outside a
-    // run it's kept here instead, since dropping it can drop the other end of a
-    // channel `step` waits on.
+    // Set before the flags are read, so a later interrupt finds it. Outside a run it's
+    // kept here, since dropping it can drop a channel `step` waits on.
     let wake: Box<dyn Fn() + Send> = Box::new(wake);
     let (_waking, _kept) = match mutator {
         Some(mutator) => {
@@ -1000,25 +993,22 @@ pub struct ThreadStateController {
     flags: Arc<std::sync::atomic::AtomicU8>,
     // The thread this controls, once it has run something.
     mutator: Arc<std::sync::OnceLock<Arc<crate::values::closed::MutatorState>>>,
-    // The threads its thread spawned, which interrupts reach too
+    // Threads it spawned or was lent, which its interrupts reach
     spawned: Arc<Mutex<Vec<Spawned>>>,
-    // Held by whoever it's lent to, one at a time
+    // Held by whoever it's lent to
     lending: Arc<parking_lot::Mutex<()>>,
-    // Held while an interrupt is sent, which goes on after the thread sees it, so `resume`
-    // waits for the rest of it rather than have it reach the next run
+    // Held while an interrupt is delivered, so `resume` waits for it to finish
     delivering: Arc<parking_lot::Mutex<()>>,
 }
 
-// A spawned thread's controller, until the thread and its handles are gone. Only
-// controllers hold `mutator`, and a thread's own state holds `flags`.
+// A spawned thread's controller, held weakly. Only controllers hold `mutator`.
 struct Spawned {
     flags: std::sync::Weak<std::sync::atomic::AtomicU8>,
     mutator: std::sync::Weak<std::sync::OnceLock<Arc<crate::values::closed::MutatorState>>>,
     spawned: std::sync::Weak<Mutex<Vec<Spawned>>>,
     lending: std::sync::Weak<parking_lot::Mutex<()>>,
     delivering: std::sync::Weak<parking_lot::Mutex<()>>,
-    // A copy of the thread that runs again on each call (`make_thread`), so `resume`
-    // has to reach it, as it does the thread itself
+    // A copy of the thread that runs on each call (`make_thread`), which `resume` reaches
     reused: bool,
 }
 
@@ -1061,9 +1051,8 @@ impl ThreadStateController {
         self.flags.fetch_and(!SUSPENDED, AtomicOrdering::SeqCst);
     }
 
-    /// Undoes `suspend` and `interrupt`, once an interrupt being sent has been. Not for
-    /// the threads its thread spawned: each of those is one run, which an interrupt it
-    /// hasn't seen yet still has to stop.
+    /// Undoes `suspend` and `interrupt`, waiting for an interrupt that is being delivered.
+    /// Spawned threads stay interrupted.
     pub fn resume(&self) {
         let _sent = self.delivering.lock();
         self.flags.fetch_and(
@@ -1075,10 +1064,9 @@ impl ThreadStateController {
         }
     }
 
-    /// Raises an error in the thread at its next safepoint, and in each thread it
-    /// spawned. Handlers see the first one, so `dynamic-wind` exits run; interrupted
-    /// again after that, the thread unwinds past every handler. Until `resume`, each
-    /// run the thread starts is interrupted too.
+    /// Raises an error in the thread at its next safepoint, and in each thread it spawned.
+    /// Handlers see the first interrupt; a second one skips them. Until `resume`, each new
+    /// run is interrupted too.
     pub fn interrupt(&self) {
         let _sending = self.delivering.lock();
         let before = self
@@ -1090,12 +1078,10 @@ impl ThreadStateController {
         self.deliver_interrupt();
     }
 
-    // Gets the thread to its interrupt, and passes it on to the threads it spawned.
-    // They get the interrupt as it is here: one that went to this thread's handlers
-    // goes to theirs too, however many times they were sent it.
+    // Wakes the thread and passes the interrupt on to its spawned threads, hard or not as
+    // it is here
     fn deliver_interrupt(&self) {
         self.send_to_safepoint();
-        // A builtin of it may be waiting
         if let Some(mutator) = self.mutator.get() {
             mutator.wake();
         }
@@ -1109,18 +1095,16 @@ impl ThreadStateController {
         }
     }
 
-    // Whether errors go past handlers, after a second interrupt
     fn hard_interrupted(&self) -> bool {
         self.flags.load(AtomicOrdering::SeqCst) & HARD_INTERRUPT != 0
     }
 
-    // Keeps the controller of a thread this one spawned, forgetting threads that
-    // are gone. A thread spawned while this one is interrupted starts interrupted.
-    /// Whether it wasn't adopted already
+    // Keeps the controller of a spawned thread, which starts interrupted if this one is.
+    // Returns false if it was adopted already.
     pub(crate) fn adopt(&self, spawned: ThreadStateController, reused: bool) -> bool {
         let mut threads = self.spawned.lock().unwrap();
         threads.retain(|x| x.mutator.strong_count() > 0);
-        // Adopted again, as a kernel's engine is in a compile inside a compile
+        // A kernel lent again, in a nested compile
         if threads
             .iter()
             .any(|x| core::ptr::eq(x.flags.as_ptr(), Arc::as_ptr(&spawned.flags)))
@@ -1128,7 +1112,7 @@ impl ThreadStateController {
             return false;
         }
         threads.push(spawned.downgrade(reused));
-        // After the push, so an interrupt after this load finds it in the list
+        // After the push, so a later interrupt finds it in the list
         let flags = self.flags.load(AtomicOrdering::SeqCst);
         if flags & INTERRUPTED != 0 {
             spawned.flags.fetch_or(
@@ -1139,10 +1123,8 @@ impl ThreadStateController {
         true
     }
 
-    /// Adopts `child` until the guard is dropped, for a thread this one only uses for a
-    /// while, like a kernel's engine other engines share. Its interrupts are its own
-    /// again after: none that came from this thread are left on it. Another thread that
-    /// wants it waits until then, so neither's interrupts reach the other's use of it.
+    // Adopts `child`, such as a shared kernel's engine, until the guard is dropped, which
+    // resumes it. Another controller lending it waits until then.
     pub(crate) fn lend_to(&self, child: ThreadStateController) -> Option<Lent> {
         let flags = Arc::as_ptr(&child.flags);
         if self
@@ -1152,11 +1134,10 @@ impl ThreadStateController {
             .iter()
             .any(|x| core::ptr::eq(x.flags.as_ptr(), flags))
         {
-            // Lent already, by a compile this one is inside
+            // Lent already, by an outer compile
             return None;
         }
         let lent = child.lending.lock_arc();
-        // Anything left on it isn't this thread's
         child.resume();
         self.adopt(child.clone(), true).then(|| Lent {
             parent: self.clone(),
@@ -1165,20 +1146,17 @@ impl ThreadStateController {
         })
     }
 
-    /// Whether its thread waits in a builtin that an interrupt wakes (`wait_interruptibly`),
-    /// for tests to interrupt it there rather than after a while
+    // Whether its thread waits in `wait_interruptibly`
     #[cfg(test)]
     pub(crate) fn is_waiting(&self) -> bool {
         self.mutator.get().is_some_and(|mutator| mutator.is_waiting())
     }
 
-    /// `is_waiting`, for it or a thread it spawned or was lent
     #[cfg(test)]
     pub(crate) fn any_waiting(&self) -> bool {
         self.is_waiting() || self.spawned_waiting()
     }
 
-    /// `is_waiting`, for a thread it spawned or was lent
     #[cfg(test)]
     pub(crate) fn spawned_waiting(&self) -> bool {
         self.spawned_where(|_| true).iter().any(|child| child.any_waiting())
@@ -1238,7 +1216,6 @@ impl ThreadStateController {
         if self.mutator.get().is_none() {
             let _ = self.mutator.set(running.state().clone());
         }
-        // For builtins that wait to find interrupts
         if running.state().flags.get().is_none() {
             let _ = running.state().flags.set(self.flags.clone());
         }
@@ -2103,12 +2080,8 @@ impl SteelThread {
         res
     }
 
-    // If you want to explicitly turn off contracts, you can do so
-    // Hands back what deep recursion grew the stacks to, once a run is over, so
-    // the memory doesn't stay with the engine (or its budget, which would stay
-    // over its limit)
+    // Frees stack capacity deep recursion left behind, so it isn't kept charged to a budget
     fn release_grown_stacks(&mut self) {
-        // Under a memory limit, a small one could stay over it with far less
         #[cfg(feature = "memory-limits")]
         let grown = if self.memory_budget.is_some() { 1 << 10 } else { 1 << 16 };
         #[cfg(not(feature = "memory-limits"))]
@@ -2121,10 +2094,9 @@ impl SteelThread {
         }
     }
 
-    /// Makes the stacks again inside the memory budget. A block stays charged to the
-    /// budget it was made in, and the stacks were made before the budget, so as they
-    /// grew nothing would count them: deep recursion went on past any limit. Only
-    /// while they're empty, between runs, since jitted code holds on to them.
+    // Remakes the stacks inside the memory budget. A block stays charged to the budget it
+    // was allocated in, and the stacks predate the budget. Only while they're empty, since
+    // jitted code holds on to them.
     #[cfg(feature = "memory-limits")]
     pub(crate) fn charge_stacks(&mut self) {
         let Some(budget) = &self.memory_budget else {
@@ -2139,6 +2111,7 @@ impl SteelThread {
         }
     }
 
+    // If you want to explicitly turn off contracts, you can do so
     pub fn with_contracts(&mut self, contracts: bool) -> &mut Self {
         self.runtime_options.contracts_on = contracts;
         self
@@ -2475,8 +2448,8 @@ impl SteelThread {
                     Ok(false) => e,
                     Err(e) => e,
                 };
-                // One headed further out is not for the handlers here, nor is
-                // anything after a second interrupt
+                // Errors escaping to an outer handler, or after a second interrupt, skip
+                // these handlers
                 let escaping = vm_instance.thread.escaping.is_some()
                     || vm_instance.thread.synchronizer.state.hard_interrupted();
                 let e = if escaping || vm_instance.thread.debug_session.is_none() {
@@ -3264,7 +3237,6 @@ impl<'a> VmCore<'a> {
 
         let controller = ThreadStateController::default();
         thread.synchronizer.state = controller.clone();
-        // Interrupts reach it as they do a spawned thread
         self.thread.synchronizer.state.adopt(controller.clone(), true);
         // This thread needs its own context
         thread.synchronizer.ctx = Arc::new(AtomicPtr::new(core::ptr::null_mut()));
@@ -3668,8 +3640,8 @@ impl<'a> VmCore<'a> {
                     Ok(false) => e,
                     Err(e) => e,
                 };
-                // One headed further out is not for the handlers here, nor is
-                // anything after a second interrupt
+                // Errors escaping to an outer handler, or after a second interrupt, skip
+                // these handlers
                 let escaping = self.thread.escaping.is_some()
                     || self.thread.synchronizer.state.hard_interrupted();
                 let e = if escaping || self.thread.debug_session.is_none() {
@@ -7616,7 +7588,7 @@ fn eval_impl(ctx: &mut crate::steel_vm::vm::VmCore, args: &[SteelVal]) -> Result
         .last()
         .map(|x| x.as_str().to_owned())
         .map(PathBuf::from)
-        // A module registered from a string has no file. A loader's ids aren't files.
+        // Registered modules and a loader's ids aren't files
         .filter(|path| ctx.thread.compiler.read().module_manager.reads_disk() && path.exists());
 
     // TODO: Provide a path / context from which to do this? Or grab it implicitly?
@@ -7884,8 +7856,7 @@ fn get_module_relative_context(
         return Some(Ok(SteelVal::StringV(origin.relative.as_str().into())));
     }
 
-    // Finding it under the working directory looks at the disk, which would tell code
-    // that pushed any path whether it's there
+    // Looking it up reads the disk
     let relative = if compiler.module_manager.reads_disk() {
         fully_qualified_to_relative(last.clone(), &compiler.search_dirs).unwrap_or(last)
     } else {
@@ -9703,8 +9674,6 @@ impl SteelThread {
 mod lending_tests {
     use super::*;
 
-    // Engines cloned from one share its kernel. While one compiles with it, another can't
-    // borrow it, so neither's interrupts reach the other's macros.
     #[test]
     fn a_kernel_is_lent_to_one_engine_at_a_time() {
         let kernel = ThreadStateController::default();
@@ -9712,17 +9681,14 @@ mod lending_tests {
 
         let lent = first.lend_to(kernel.clone()).unwrap();
         assert!(kernel.lending.try_lock().is_none(), "lent twice at once");
-        // The other engine's interrupt doesn't reach the kernel the first one has
         second.interrupt();
         assert_eq!(kernel.flags.load(AtomicOrdering::SeqCst) & INTERRUPTED, 0);
         first.interrupt();
         assert_ne!(kernel.flags.load(AtomicOrdering::SeqCst) & INTERRUPTED, 0);
 
-        // Given back with none of the first one's interrupts on it
         drop(lent);
         assert!(kernel.lending.try_lock().is_some());
         assert_eq!(kernel.flags.load(AtomicOrdering::SeqCst) & INTERRUPTED, 0);
-        // Lent to the other, which still has its interrupt, it gets that
         let _lent = second.lend_to(kernel.clone()).unwrap();
         assert_ne!(kernel.flags.load(AtomicOrdering::SeqCst) & INTERRUPTED, 0);
     }

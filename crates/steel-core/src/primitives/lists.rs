@@ -701,8 +701,8 @@ fn first(list: &List<SteelVal>) -> Result<SteelVal> {
 #[steel_derive::function(name = "car", constant = true, args(List | Pair))]
 pub(crate) fn car(list: &SteelVal) -> Result<SteelVal> {
     match list {
-        // Cloned from a reference, straight into the result: an `Option` from
-        // `l.car()` gets copied whole, which stalls on the clone's narrower stores
+        // Clones from a reference. Copying the `Option` from `l.car()` stalls on the clone's
+        // narrower stores.
         SteelVal::ListV(l) => match l.first() {
             Some(value) => Ok(value.clone()),
             None => stop!(Generic => "car resulted in an error - empty list"),

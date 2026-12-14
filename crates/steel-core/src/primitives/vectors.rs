@@ -761,7 +761,7 @@ fn mutable_vector_to_string(vec: &HeapRef<HeapVec>) -> Result<SteelVal> {
                 other => Some(other.clone()),
             })
     };
-    // Printed once the lock is let go: it can be the vector itself
+    // Printed after unlocking, since it can be the vector itself
     if let Some(bad) = bad {
         stop!(TypeMismatch => "mutable-vector->string expected a vector of chars, found: {:?}", bad);
     }

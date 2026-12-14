@@ -27,7 +27,7 @@ pub struct ThreadHandle {
 
     pub(crate) forked_thread_handle: Option<std::sync::Weak<Mutex<SteelThread>>>,
 
-    // Disconnected once the thread is done: the thread holds the other end
+    // Disconnected when the thread finishes
     pub(crate) finished: Option<crossbeam_channel::Receiver<()>>,
 
     // What the thread returned, until it is joined. A collection can't see
@@ -125,8 +125,7 @@ pub fn mutex_unlock(mutex: &SteelVal) -> Result<SteelVal> {
 pub fn thread_join(handle: &SteelVal) -> Result<SteelVal> {
     // The handle is not kept borrowed while waiting, since a collection
     // reads it.
-    // Until the thread is done, the wait can be interrupted, and the thread can
-    // still be joined after
+    // The wait can be interrupted, and the thread joined later
     let finished = ThreadHandle::as_ref(handle)?.finished.clone();
     if let Some(finished) = finished {
         let (wake, woken) = crossbeam_channel::bounded::<()>(1);
@@ -864,8 +863,7 @@ struct Sent {
     forwarding: Vec<(u64, SteelVal)>,
 }
 
-// The channel lets go of what it holds first, so this has the last of it: which can be
-// a channel holding a channel, and so on
+// Dropped through `drop_nested`, since a channel can hold a channel, and so on
 impl Drop for Sent {
     fn drop(&mut self) {
         crate::rvals::cycles::drop_nested((
@@ -984,7 +982,7 @@ pub fn select(values: &[SteelVal]) -> Result<SteelVal> {
         .map(|x| SteelReceiver::as_ref(x))
         .collect::<Result<smallvec::SmallVec<[_; 8]>>>()?;
 
-    // An interrupt wakes the wait through `woken`, the last operation
+    // An interrupt wakes the wait through `woken`
     let (wake, woken) = crossbeam_channel::bounded::<()>(1);
     let ready = super::wait_interruptibly(
         move || {
@@ -1308,7 +1306,6 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     // Let this thread have its own interrupt handler
     let controller = ThreadStateController::default();
     thread.synchronizer.state = controller.clone();
-    // Interrupting this thread interrupts the new one
     ctx.thread.synchronizer.state.adopt(controller.clone(), false);
     // This thread needs its own context
     thread.synchronizer.ctx = Arc::new(std::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
@@ -1343,7 +1340,7 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     let opened = registered.clone();
     let result = Arc::new(Mutex::new(None));
     let returned = result.clone();
-    // The thread drops `done` as it ends, which wakes `thread-join!`
+    // Dropping `done` as the thread ends wakes `thread-join!`
     let (done, finished) = crossbeam_channel::bounded::<()>(0);
 
     #[cfg(feature = "biased")]

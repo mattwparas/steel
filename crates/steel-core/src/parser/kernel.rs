@@ -50,9 +50,7 @@ use super::{
     visitors::VisitorMutRef,
 };
 
-/// A fresh copy of the kernel image for `capabilities`: an engine with the builtin modules
-/// and the code every engine starts with. Each set of capabilities has one, made the first
-/// time an engine needs it.
+// One kernel image per set of capabilities, made the first time an engine needs it
 pub(crate) fn fresh_kernel_image(capabilities: Capabilities) -> Engine {
     #[cfg(feature = "sync")]
     {
@@ -68,7 +66,7 @@ pub(crate) fn fresh_kernel_image(capabilities: Capabilities) -> Engine {
             .find(|(made_for, _)| *made_for == capabilities)
             .map(|(_, image)| image.clone());
         let image = found.unwrap_or_else(|| {
-            // Made outside the lock, which a nested image would wait on
+            // Made outside the lock, since making one can need another
             let image = Arc::new(Engine::new_bootstrap_kernel(capabilities));
             let mut images = KERNEL_IMAGES.lock().unwrap();
             match images.iter().find(|(made_for, _)| *made_for == capabilities) {
@@ -1219,8 +1217,8 @@ fn instance_code(
     code
 }
 
-// A module's code defines every name it imports, and the compiler drops the unused ones at
-// the top level. An instance would look all of them up, so the unused ones are removed here.
+// A module defines every name it imports. The compiler drops unused ones at the top level,
+// but an instance would look them all up.
 fn remove_unused_imports(body: &mut ThinVec<ExprKind>) {
     fn is_import(expr: &ExprKind) -> Option<InternedString> {
         let ExprKind::Define(d) = expr else {
@@ -1798,7 +1796,6 @@ pub struct Kernel {
     phase1_renames: FxHashMap<String, Vec<(String, String)>>,
     // The macros each module's templates refer to by the module's prefix
     macro_modules: FxHashMap<CompactString, MacroModule>,
-    // What its transformer code can reach outside the engine
     pub(crate) capabilities: Capabilities,
     // The macros the kernel defines itself, in the default environment
     builtin_macros: FxHashSet<InternedString>,
@@ -2581,7 +2578,6 @@ impl Kernel {
         Self::with_capabilities(Self::default_capabilities())
     }
 
-    // What macros can reach unless an engine says otherwise: nothing outside the engine
     pub(crate) fn default_capabilities() -> Capabilities {
         match cfg!(feature = "unsandboxed-kernel") {
             true => Capabilities::ALL,
@@ -2590,7 +2586,7 @@ impl Kernel {
     }
 
     pub(crate) fn with_capabilities(capabilities: Capabilities) -> Self {
-        // Made while a program compiles, which its interrupts would leave half made
+        // Made during a compile, whose interrupts would leave it half made
         let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
         let mut engine = fresh_kernel_image(capabilities);
         if RECORD_KERNEL_ENGINE.with(|x| x.get()) {
@@ -3709,8 +3705,8 @@ impl Kernel {
             return;
         }
 
-        // A builtin module as the kernel's capabilities have it; the host's own are its call
-        let module = crate::steel_vm::sandbox::restricted(module, self.capabilities)
+        // Host modules are left as they are
+        let module = crate::steel_vm::sandbox::restricted_module(module, self.capabilities)
             .unwrap_or_else(|| module.clone());
         self.engine.register_module(module);
     }
