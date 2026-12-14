@@ -2333,6 +2333,10 @@ mod futures_tests {
         );
     }
 
+    // Threads, which need `sync`
+
+    #[cfg(feature = "sync")]
+
     #[test]
     fn block_on_is_woken_by_another_thread() {
         let mut engine = Engine::new();
@@ -2387,6 +2391,10 @@ mod futures_tests {
         );
     }
 
+    // Threads, which need `sync`
+
+    #[cfg(feature = "sync")]
+
     #[test]
     fn forwarding_to_a_channel() {
         let mut engine = Engine::new();
@@ -2419,6 +2427,10 @@ mod futures_tests {
             "sending end of a channel",
         );
     }
+
+    // Threads, which need `sync`
+
+    #[cfg(feature = "sync")]
 
     #[test]
     fn spawn_future_runs_on_a_thread() {
@@ -2467,6 +2479,10 @@ mod futures_tests {
         });
     }
 
+    // Threads, which need `sync`
+
+    #[cfg(feature = "sync")]
+
     #[test]
     fn a_forwarded_value_survives_a_collection_before_it_is_sent() {
         let mut engine = Engine::new();
@@ -2491,6 +2507,10 @@ mod futures_tests {
             "(3 4)"
         );
     }
+
+    // Threads, which need `sync`
+
+    #[cfg(feature = "sync")]
 
     #[test]
     fn a_panicking_future_is_forwarded_as_an_error() {

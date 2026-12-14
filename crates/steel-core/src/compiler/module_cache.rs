@@ -226,7 +226,7 @@ impl PlainValue {
             SteelVal::SymbolV(s) => PlainValue::Symbol(s.as_str().to_string()),
             SteelVal::KeywordV(s) => PlainValue::Keyword(s.as_str().to_string()),
             SteelVal::Rational(r) => PlainValue::Rational(*r.numer(), *r.denom()),
-            SteelVal::BigNum(b) => PlainValue::BigNum(b.to_string()),
+            SteelVal::BigNum(b) => PlainValue::BigNum(steel_parser::bignum::int_to_string(b, 10)),
             SteelVal::ListV(l) => PlainValue::List(l.iter().map(Self::of).collect::<Option<_>>()?),
             SteelVal::Pair(p) => PlainValue::Pair(
                 Box::new(Self::of(p.car_ref())?),
@@ -253,7 +253,7 @@ impl PlainValue {
                 SteelVal::Rational(num_rational::Rational32::new_raw(*n, *d))
             }
             PlainValue::BigNum(s) => {
-                SteelVal::BigNum(crate::gc::Gc::new(s.parse::<num_bigint::BigInt>().ok()?))
+                SteelVal::BigNum(crate::gc::Gc::new(steel_parser::bignum::parse_int(s, 10)?))
             }
             PlainValue::List(l) => SteelVal::ListV(
                 l.iter()
@@ -519,7 +519,8 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
             expander: entry.compiled.expander.clone(),
             structs: entry.compiled.structs.clone(),
         };
-        let (body, tables) = steel_parser::tables::writing_tables(|| crate::values::serde::bincode_to_vec(&body));
+        let (body, tables) =
+            steel_parser::tables::writing_tables(|| crate::values::serde::bincode_to_vec(&body));
         let body = body.map_err(|e| e.to_string())?;
 
         let mut prefixes = FxHashMap::default();
@@ -559,7 +560,8 @@ pub(crate) fn keep(entry: Keep<'_>, sources: &Sources) {
                 .collect(),
         };
         let header = crate::values::serde::bincode_to_vec(&header).map_err(|e| e.to_string())?;
-        let numbering = crate::values::serde::bincode_to_vec(&numbering).map_err(|e| e.to_string())?;
+        let numbering =
+            crate::values::serde::bincode_to_vec(&numbering).map_err(|e| e.to_string())?;
         let tables = crate::values::serde::bincode_to_vec(&tables).map_err(|e| e.to_string())?;
         let bytes = file_bytes(&[&header, &numbering, &tables, &body]);
 

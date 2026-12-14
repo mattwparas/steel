@@ -10,6 +10,7 @@ pub mod ffi;
 pub mod host_signature;
 mod meta;
 pub mod primitives;
+pub(crate) mod sandbox;
 
 #[cfg(feature = "op-code-profiling")]
 mod profiling;

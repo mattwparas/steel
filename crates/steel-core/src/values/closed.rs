@@ -3,11 +3,12 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet};
 
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "sync")]
-use std::{sync::Arc, thread::JoinHandle};
+use std::thread::JoinHandle;
 
 #[cfg(feature = "sync")]
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, MutexGuard};
 
 #[cfg(feature = "sync")]
 use std::collections::VecDeque;
@@ -21,7 +22,6 @@ use crate::rvals::cycles::BreadthFirstSearchSteelValReferenceVisitor2;
 #[cfg(feature = "sync")]
 use crate::rvals::SteelValPointer;
 
-#[cfg(feature = "sync")]
 use crate::gc::shared::MutContainer;
 use crate::values::lock::SpinLock;
 use crate::{
@@ -558,16 +558,27 @@ impl WillExecutor {
         Self { state }
     }
 
-    // Blocks until a collection has made a will ready.
-    fn wait_until_ready(&self) {
-        let mut wills = self.state.lock();
-        while wills.ready.is_empty() {
-            wills = self
-                .state
-                .readied
-                .wait(wills)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+    // Blocks until a collection has made a will ready, or the thread is interrupted.
+    // The timeout covers an interrupt sent between its check and the wait.
+    fn wait_until_ready(&self) -> Result<(), SteelErr> {
+        let woken = self.state.clone();
+        crate::steel_vm::vm::wait_interruptibly(
+            move || {
+                let _wills = woken.lock();
+                woken.readied.notify_all();
+            },
+            || {
+                let wills = self.state.lock();
+                if !wills.ready.is_empty() {
+                    return Some(());
+                }
+                let _ = self
+                    .state
+                    .readied
+                    .wait_timeout(wills, core::time::Duration::from_millis(50));
+                None
+            },
+        )
     }
 
     // Takes the will that has been ready the longest.
@@ -1557,6 +1568,11 @@ pub fn will_execute(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelV
     // The registration is only taken once this thread is running again. A
     // collection would not find it in a local.
     let Registration { value, finalizer } = loop {
+        // Collecting goes on while each collection frees something, which can be
+        // for as long as other threads make garbage
+        if let Err(e) = ctx.safepoint_or_interrupt() {
+            return Some(Err(e));
+        }
         if let Some(registration) = executor.take_ready() {
             break registration;
         }
@@ -1566,7 +1582,9 @@ pub fn will_execute(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelV
             continue;
         }
 
-        ctx.thread.enter_safepoint(|_| executor.wait_until_ready());
+        if let Err(e) = ctx.thread.enter_safepoint(|_| executor.wait_until_ready()) {
+            return Some(Err(e));
+        }
     };
 
     apply(ctx, &[finalizer, SteelVal::ListV(vec![value].into())])
@@ -2035,8 +2053,7 @@ fn parallel_mark_counts_each_slot_exactly_once() {
     }
 }
 
-#[cfg(feature = "sync")]
-impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
+impl<T: HeapAble + crate::rvals::MaybeSendSyncStatic> FreeList<T> {
     // TODO: Calculate the overhead!
     // How big is this?
     const EXTEND_CHUNK: usize = 256 * 100;
@@ -2055,7 +2072,9 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
             // forward: Some(forward_sender),
             // #[cfg(feature = "sync")]
             // backward: Some(backward_receiver),
+            #[cfg(feature = "sync")]
             forward: None,
+            #[cfg(feature = "sync")]
             backward: None,
             should_run_weak: true,
         };
@@ -2321,7 +2340,10 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
                 continue;
             }
             let mut guard = element.lock();
-            released.push(core::mem::replace(&mut guard.value, T::empty()));
+            // A free slot is unreachable too, and holds the empty value already
+            if !guard.value.is_empty() {
+                released.push(core::mem::replace(&mut guard.value, T::empty()));
+            }
         }
         released
     }
@@ -2371,296 +2393,6 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
         #[cfg(debug_assertions)]
         {
             assert!(!self.elements[self.cursor].lock().is_reachable());
-        }
-    }
-}
-
-#[cfg(not(feature = "sync"))]
-impl<T: HeapAble + 'static> FreeList<T> {
-    // TODO: Calculate the overhead!
-    // How big is this?
-    const EXTEND_CHUNK: usize = 256 * 100;
-
-    fn new() -> Self {
-        #[cfg(feature = "sync")]
-        let (forward_sender, backward_receiver) = spawn_background_dropper();
-
-        let mut res = FreeList {
-            elements: Vec::new(),
-            cursor: 0,
-            id: next_free_list_id(),
-            alloc_count: 0,
-            grow_count: 0,
-            #[cfg(feature = "sync")]
-            forward: Some(forward_sender),
-            #[cfg(feature = "sync")]
-            backward: Some(backward_receiver),
-            should_run_weak: true,
-        };
-
-        res.grow();
-
-        res
-    }
-
-    // Update the counts for things
-    fn recount(&mut self) {
-        self.alloc_count = 0;
-        for element in &mut self.elements {
-            if slot_is_free(element) {
-                // Replace with an empty value... for now.
-                // Want to keep the memory counts down.
-                // let value = core::mem::replace(&mut guard.value, T::empty());
-                self.alloc_count += 1;
-            }
-        }
-    }
-
-    fn percent_full(&self) -> f64 {
-        let count = self.elements.len() as f64;
-
-        let percent = (count - self.alloc_count as f64) / count;
-
-        assert!(percent < 1.01);
-
-        percent
-    }
-
-    /// `percent_full() > 0.95` without the division, since it is checked on
-    /// every allocation: fewer than 1 in 20 slots free.
-    fn nearly_full(&self) -> bool {
-        self.alloc_count * 20 < self.elements.len()
-    }
-
-    fn is_heap_full(&self) -> bool {
-        self.alloc_count == 0
-    }
-
-    fn grow(&mut self) {
-        let current = self
-            .elements
-            .len()
-            .saturating_mul(GC_GROW_FACTOR - 1)
-            .max(Self::EXTEND_CHUNK);
-
-        self.cursor = self.elements.len();
-
-        self.elements.reserve(current);
-
-        log::debug!(target: "gc", "Time to extend the heap vec");
-
-        // let now = crate::time::Instant::now();
-
-        // Can we pre allocate this somewhere else? Incrementally allocate the values?
-        // So basically we can have the elements be allocated vs not, and just have them
-        // be snatched on demand?
-        self.elements.extend(
-            core::iter::repeat_with(|| {
-                steel_rc::weak::Arc::new(SpinLock::new(HeapAllocated::new(T::empty())))
-            })
-            .take(current),
-        );
-
-        log::debug!(target: "gc", "Growing the heap by: {}", current);
-
-        self.alloc_count += current;
-        self.grow_count += 1;
-
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.elements[self.cursor].read().is_reachable());
-        }
-    }
-
-    // Extend the heap
-    fn extend_heap(&mut self) {
-        self.grow();
-
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.elements[self.cursor].read().is_reachable());
-        }
-    }
-
-    // if it points to another thing, consider marking it as unreachable?
-    fn seek_to_next_free(&mut self) {
-        todo!()
-    }
-
-    fn allocate(&mut self, value: T) -> HeapRef<T> {
-        // Drain, moving values around...
-        // is that expensive?
-        let guard = &mut self.elements[self.cursor];
-
-        // Allocate into this field
-        let mut heap_guard = guard.write();
-
-        // TODO: If the guard is registered with a will executor,
-        // then we shouldn't mark this value as eligible to be
-        // freed?
-        heap_guard.value = value;
-
-        heap_guard.mark_reachable();
-        let weak_ptr = steel_rc::weak::Arc::downgrade(guard);
-        drop(heap_guard);
-
-        // self.elements[self.cursor] = pointer;
-        self.alloc_count -= 1;
-
-        // Find where to assign the next slot optimistically?
-        let next_slot = self.elements[self.cursor..]
-            .iter()
-            .position(|x| slot_is_free(x));
-
-        if let Some(next_slot) = next_slot {
-            self.cursor += next_slot;
-
-            // #[cfg(debug_assertions)]
-            // {
-            // assert!(!self.elements[self.cursor].read().is_reachable());
-            // }
-        } else {
-            // TODO: Handle compaction and moving things around so the
-            // cursor has a chance to actually find stuff that has been
-            // freed. It would also be nice
-            if self.is_heap_full() {
-                log::debug!(target: "gc", "Extending the heap in `allocate`");
-
-                // Extend the heap, move the cursor to the end
-                self.extend_heap();
-
-                // assert!(!self.elements[self.cursor].read().is_reachable());
-            } else {
-                // Move to the beginning, or grow if every unreachable slot
-                // still has handles.
-                match self.elements.iter().position(|x| slot_is_free(x)) {
-                    Some(slot) => self.cursor = slot,
-                    None => self.extend_heap(),
-                }
-
-                // assert!(!self.elements[self.cursor].read().is_reachable());
-            }
-        }
-
-        // assert!(!self.elements[self.cursor].read().is_reachable());
-
-        HeapRef {
-            inner: core::mem::ManuallyDrop::new(weak_ptr),
-        }
-    }
-
-    // Can incrementally collect with the from / to space, assuming that the collections
-    // are done incrementally from the other side.
-    fn collect_on_condition(&mut self, func: fn(&HeapElement<T>) -> bool) -> usize {
-        log::debug!(target: "gc", "Free count before weak collection: {}", self.alloc_count);
-        let mut amount_dropped = 0;
-
-        self.elements.iter_mut().for_each(|x| {
-            // This is... a little gnarly? We don't want to lock each time, but it could
-            // help. Allocations can now be genuinely reused since we're manipulating
-            // what is inside the pointer
-            if func(x) {
-                let dropped = {
-                    let mut guard = x.write();
-
-                    if !guard.is_reachable() {
-                        return;
-                    }
-
-                    guard.reset();
-                    amount_dropped += 1;
-                    core::mem::replace(&mut guard.value, T::empty())
-                };
-
-                drop(dropped);
-            }
-        });
-
-        self.alloc_count += amount_dropped;
-        log::debug!(target: "gc", "Free count after weak collection: {}", self.alloc_count);
-
-        amount_dropped
-    }
-
-    // Full weak collection
-    fn weak_collection(&mut self) -> usize {
-        // Just mark them to be dead
-        let res = self.collect_on_condition(|inner| steel_rc::weak::Arc::weak_count(inner) == 0);
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.elements[self.cursor].read().is_reachable());
-        }
-        res
-    }
-
-    fn mark_all_unreachable(&mut self) {
-        self.elements
-            .iter()
-            .for_each(|x| unsafe { x.get_value().reset() });
-    }
-
-    /// After a mark, takes the contents of every unreachable cell. A cell can
-    /// still have handles, held by garbage, whose cycles through boxes this
-    /// breaks, or by what the mark skips, like weak boxes, which then read
-    /// nothing. Its slot comes free once those handles are dropped, and mostly
-    /// they are in the contents of other unreachable cells.
-    fn take_unreachable(&mut self) -> Vec<T> {
-        let mut released = Vec::new();
-        for element in &self.elements {
-            if slot_is_reachable(element) {
-                continue;
-            }
-            let mut guard = element.write();
-            released.push(core::mem::replace(&mut guard.value, T::empty()));
-        }
-        released
-    }
-
-    // Leaves free slots in proportion to the work the mark just did. Most of
-    // what a mark walks lives outside this list, so sizing on occupancy alone
-    // would re-trace a large live graph every time a small list fills, which is
-    // quadratic in the graph size.
-    fn resize_after_collection(&mut self, marking_work: usize) {
-        let target_free = (marking_work / gc_work_ratio())
-            .max(Self::EXTEND_CHUNK)
-            .min(gc_max_headroom());
-
-        if self.alloc_count >= target_free && self.percent_full() <= HEAP_GROW_OCCUPANCY {
-            return;
-        }
-
-        if self.grow_count > RESET_LIMIT {
-            self.compact();
-        } else {
-            self.grow();
-        }
-    }
-
-    // Compact every once in a while
-    // TODO: Move this on to its own thread
-    fn compact(&mut self) {
-        #[cfg(feature = "sync")]
-        if let Some(sender) = &self.forward {
-            sender.send(core::mem::take(&mut self.elements)).unwrap();
-            self.elements = self.backward.as_ref().unwrap().recv().unwrap();
-        } else {
-            self.elements.retain(slot_is_reachable);
-            self.elements.shrink_to_fit();
-        }
-
-        #[cfg(not(feature = "sync"))]
-        {
-            self.elements.retain(slot_is_reachable);
-            self.elements.shrink_to_fit();
-        }
-
-        log::debug!(target: "gc", "Heap size after compaction: {}", self.elements.len());
-        self.alloc_count = 0;
-        self.grow_count = 0;
-        self.extend_heap();
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.elements[self.cursor].read().is_reachable());
         }
     }
 }
@@ -2921,6 +2653,10 @@ pub(crate) struct MutatorState {
     thread: core::sync::atomic::AtomicPtr<SteelThread>,
     // Held to write through `thread`, and to take it away.
     thread_in_use: Mutex<()>,
+    // The thread's interrupt flags, from its `ThreadStateController`
+    pub(crate) flags: std::sync::OnceLock<Arc<core::sync::atomic::AtomicU8>>,
+    // Wakes the thread while a builtin waits (`vm::wait_interruptibly`)
+    waker: Mutex<Option<Box<dyn Fn() + Send>>>,
     // The heap the thread allocates from, by its address. Threads read
     // each other's cells only if they share one, so those are the only
     // threads that wait on each other. Two engines in one process don't.
@@ -2937,6 +2673,17 @@ fn in_my_family(mutator: &Mutator, mine: Option<usize>) -> bool {
     }
 }
 
+/// The state of the run going on on this thread, if one is
+pub(crate) fn current_mutator() -> Option<Arc<MutatorState>> {
+    MY_RUNNING
+        .try_with(|current| {
+            let current = current.try_borrow().ok()?;
+            current.as_ref().map(|(_, state)| state.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 fn my_family() -> Option<usize> {
     MY_RUNNING
         .try_with(|current| {
@@ -2949,6 +2696,27 @@ fn my_family() -> Option<usize> {
 }
 
 impl MutatorState {
+    /// Wakes the thread if a builtin of it is waiting
+    pub(crate) fn wake(&self) {
+        if let Some(wake) = self.waker.lock().unwrap().as_ref() {
+            wake();
+        }
+    }
+
+    // Whether the thread is waiting in a builtin that an interrupt wakes
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waker.lock().unwrap().is_some()
+    }
+
+    /// Has `wake` call `waker` instead, returning what it called before
+    pub(crate) fn set_waker(
+        &self,
+        waker: Option<Box<dyn Fn() + Send>>,
+    ) -> Option<Box<dyn Fn() + Send>> {
+        core::mem::replace(&mut *self.waker.lock().unwrap(), waker)
+    }
+
     /// Gets the thread to its next safepoint soon, if it is inside a run.
     /// Whoever calls this has already left something for it to find there.
     pub(crate) fn send_to_safepoint(&self) {
@@ -3034,9 +2802,27 @@ struct AwaitedBatch {
     open: bool,
 }
 
+// These two lists are the process's with threads. Without `sync` values never leave the
+// thread that made them, so each thread has its own.
+#[cfg(feature = "sync")]
 steel_parser::process_state! {
     #[state(Runtime)]
     static AWAITED: Mutex<Vec<AwaitedBatch>> = Mutex::new(Vec::new());
+}
+#[cfg(not(feature = "sync"))]
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static AWAITED: Mutex<Vec<AwaitedBatch>> = const { Mutex::new(Vec::new()) };
+    }
+}
+
+// `None` once this thread's list is gone, as it is while the thread exits
+fn with_awaited<R>(f: impl FnOnce(&Mutex<Vec<AwaitedBatch>>) -> R) -> Option<R> {
+    #[cfg(feature = "sync")]
+    return Some(f(&AWAITED));
+    #[cfg(not(feature = "sync"))]
+    return AWAITED.try_with(f).ok();
 }
 
 // Whether `AWAITED` and `ORPHANED_DROPS` may hold anything, so that the usual
@@ -3071,9 +2857,9 @@ fn resolve_awaited(any: bool) {
         .ok()
         .flatten();
 
-    let ready: Vec<AwaitedBatch> = {
-        let Ok(mut awaited) = AWAITED.try_lock() else {
-            return;
+    let ready: Vec<AwaitedBatch> = with_awaited(|awaited| {
+        let Ok(mut awaited) = awaited.try_lock() else {
+            return Vec::new();
         };
         let mut ready = Vec::new();
         let mut index = 0;
@@ -3093,11 +2879,10 @@ fn resolve_awaited(any: bool) {
                 index += 1;
             }
         }
-        if awaited.is_empty() {
-            ANY_AWAITED.store(false, Ordering::Release);
-        }
+        note_holding(&ANY_AWAITED, !awaited.is_empty());
         ready
-    };
+    })
+    .unwrap_or_default();
 
     // Outside the lock, since dropping them can put more aside.
     drop(ready);
@@ -3114,20 +2899,46 @@ steel_parser::process_state! {
 // Values other threads put aside and exited before they could drop, with
 // the family each thread was in. Only that family's threads read them, so
 // only a thread of that family knows when nothing is.
+type Orphans = Mutex<Vec<(Option<usize>, Vec<Deferred>)>>;
+
+#[cfg(feature = "sync")]
 steel_parser::process_state! {
     #[state(Runtime)]
-    static ORPHANED_DROPS: Mutex<Vec<(Option<usize>, Vec<Deferred>)>> = Mutex::new(Vec::new());
+    static ORPHANED_DROPS: Orphans = Mutex::new(Vec::new());
+}
+#[cfg(not(feature = "sync"))]
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        static ORPHANED_DROPS: Orphans = const { Mutex::new(Vec::new()) };
+    }
+}
+
+fn with_orphans<R>(f: impl FnOnce(&Orphans) -> R) -> Option<R> {
+    #[cfg(feature = "sync")]
+    return Some(f(&ORPHANED_DROPS));
+    #[cfg(not(feature = "sync"))]
+    return ORPHANED_DROPS.try_with(f).ok();
+}
+
+// Notes whether a list holds anything. Without `sync` each thread has its own list and the
+// flag is shared, so it's never cleared: it says one might.
+fn note_holding(flag: &AtomicBool, holding: bool) {
+    if holding || cfg!(feature = "sync") {
+        flag.store(holding, Ordering::Release);
+    }
 }
 
 fn push_orphans(left: impl IntoIterator<Item = (Option<usize>, Vec<Deferred>)>) {
-    match ORPHANED_DROPS.lock() {
-        Ok(mut orphaned) => {
-            orphaned.extend(left);
-            ANY_ORPHANED.store(!orphaned.is_empty(), Ordering::Release);
+    let mut left = Some(left);
+    with_orphans(|orphans| {
+        if let Ok(mut orphaned) = orphans.lock() {
+            orphaned.extend(left.take().into_iter().flatten());
+            note_holding(&ANY_ORPHANED, !orphaned.is_empty());
         }
-        // Leaking is the only safe thing left to do with them.
-        Err(_) => left.into_iter().for_each(core::mem::forget),
-    }
+    });
+    // With the list poisoned or gone, leaking is the only safe thing left to do with them
+    left.into_iter().flatten().for_each(core::mem::forget);
 }
 
 // The orphans of `family`, which its threads are now known not to be
@@ -3136,15 +2947,18 @@ fn take_orphans(family: Option<usize>) -> Vec<(Option<usize>, Vec<Deferred>)> {
     if !ANY_ORPHANED.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let Ok(mut orphaned) = ORPHANED_DROPS.lock() else {
-        return Vec::new();
-    };
-    let (mine, others) = core::mem::take(&mut *orphaned)
-        .into_iter()
-        .partition(|(theirs, _)| family.is_none() || *theirs == family);
-    *orphaned = others;
-    ANY_ORPHANED.store(!orphaned.is_empty(), Ordering::Release);
-    mine
+    with_orphans(|orphans| {
+        let Ok(mut orphaned) = orphans.lock() else {
+            return Vec::new();
+        };
+        let (mine, others) = core::mem::take(&mut *orphaned)
+            .into_iter()
+            .partition(|(theirs, _)| family.is_none() || *theirs == family);
+        *orphaned = others;
+        note_holding(&ANY_ORPHANED, !orphaned.is_empty());
+        mine
+    })
+    .unwrap_or_default()
 }
 
 // How many values a thread puts aside between attempts to drop them.
@@ -3389,6 +3203,8 @@ pub(crate) struct Running {
     // one; a nested run of an engine without one stays in the outer budget
     #[cfg(feature = "memory-limits")]
     _budget: Option<steel_alloc::Scope>,
+    // Out of reach of the interrupts of the compile this run is inside. The run has its own.
+    _compiling: crate::steel_vm::vm::CompileSlot,
 }
 
 impl Drop for Running {
@@ -3459,6 +3275,7 @@ pub(crate) fn enter_mutator(
         outer_thread,
         #[cfg(feature = "memory-limits")]
         _budget: budget,
+        _compiling: crate::steel_vm::vm::CompileSlot::set(None),
     }
 }
 
@@ -3626,16 +3443,19 @@ fn drop_deferred_from(collection: bool) {
                         }),
                         open: true,
                     };
-                    match AWAITED.lock() {
-                        Ok(mut awaited) => {
-                            awaited.push(batch);
-                            ANY_AWAITED.store(true, Ordering::Release);
-                            drop(awaited);
-                            // After the counts were read, so a check in that answers
-                            // this is counted.
-                            request_check_ins();
+                    let mut batch = Some(batch);
+                    with_awaited(|awaited| {
+                        if let Ok(mut awaited) = awaited.lock() {
+                            awaited.extend(batch.take());
+                            note_holding(&ANY_AWAITED, true);
                         }
-                        Err(_) => *values = batch.values,
+                    });
+                    let pushed = batch.map(|batch| batch.values);
+                    match pushed {
+                        // After the counts were read, so a check in that answers
+                        // this is counted.
+                        None => request_check_ins(),
+                        Some(back) => *values = back,
                     }
                 }
             }
@@ -4647,7 +4467,8 @@ unsafe impl Send for ParallelMarker {}
 struct MarkerWorker {
     // Tell the thread to wake up
     sender: Sender<()>,
-    ack: Receiver<MarkAndSweepStats>,
+    // `None` when the worker's marking panicked
+    ack: Receiver<Option<MarkAndSweepStats>>,
     handle: JoinHandle<()>,
 }
 
@@ -4673,23 +4494,33 @@ impl ParallelMarker {
                 for _ in receiver {
                     let now = crate::time::Instant::now();
 
-                    let mut context = MarkAndSweepContextRefQueue {
-                        queue: &cloned_queue,
-                        local_queue: &mut local_queue,
-                        stats: MarkAndSweepStats::default(),
-                        watched: watched(),
+                    // A panic here would leave every later collection waiting on a
+                    // worker that's gone, so it's sent back to the collector instead
+                    let marked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut context = MarkAndSweepContextRefQueue {
+                            queue: &cloned_queue,
+                            local_queue: &mut local_queue,
+                            stats: MarkAndSweepStats::default(),
+                            watched: watched(),
+                        };
+                        context.visit();
+                        context.stats
+                    }));
+                    let Ok(stats) = marked else {
+                        local_queue.clear();
+                        while cloned_queue.pop().is_some() {}
+                        let _ = ack_sender.send(None);
+                        continue;
                     };
-
-                    context.visit();
 
                     log::debug!(target: "gc",
                         "{:?}: {:?} -> {:?}",
                         std::thread::current().id(),
                         now.elapsed(),
-                        context.stats
+                        stats
                     );
 
-                    ack_sender.send(context.stats).unwrap();
+                    ack_sender.send(Some(stats)).unwrap();
                 }
             });
 
@@ -4707,7 +4538,11 @@ impl ParallelMarker {
     }
 
     pub fn mark(&self, queue: &[SteelVal], roots: Vec<SteelValPointer>) -> MarkAndSweepStats {
-        let guard = self.senders.lock().unwrap();
+        // A collection that panicked (see below) leaves nothing half done here
+        let guard = self
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut pointers = Vec::new();
         for value in queue.iter() {
@@ -4727,9 +4562,19 @@ impl ParallelMarker {
         }
 
         let mut count = MarkAndSweepStats::default();
+        let mut failed = false;
 
         for worker in guard.iter() {
-            count = count + worker.ack.recv().unwrap();
+            match worker.ack.recv().unwrap() {
+                Some(stats) => count = count + stats,
+                None => failed = true,
+            }
+        }
+        drop(guard);
+
+        // What wasn't marked would be swept while still in use
+        if failed {
+            panic!("the collector's marking panicked");
         }
 
         count
@@ -4738,6 +4583,9 @@ impl ParallelMarker {
 
 pub trait HeapAble: Clone + core::fmt::Debug + PartialEq + Eq {
     fn empty() -> Self;
+
+    /// Whether this is what `empty` gives. Cheaper than `==`, which for a value is `equal?`.
+    fn is_empty(&self) -> bool;
 
     /// What `set` returns for a value it swapped out of a cell that other
     /// threads read without its lock. See `retire_swapped`.
@@ -4764,6 +4612,11 @@ pub trait HeapAble: Clone + core::fmt::Debug + PartialEq + Eq {
 impl HeapAble for SteelVal {
     fn empty() -> Self {
         SteelVal::Void
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, SteelVal::Void)
     }
 
     #[inline]
@@ -4878,6 +4731,11 @@ impl HeapAble for HeapVec {
 
     fn empty() -> Self {
         Self::new()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn release(self) {
@@ -5125,6 +4983,12 @@ impl<T: HeapAble> HeapRef<T> {
     pub(crate) fn strong_ptr(&self) -> steel_rc::weak::Arc<SpinLock<HeapAllocated<T>>> {
         leave_safepoint_for_cells();
         self.inner.upgrade().unwrap()
+    }
+
+    /// The cell, unless it was freed. A freed cell has nothing to mark.
+    pub(crate) fn live_ptr(&self) -> Option<steel_rc::weak::Arc<SpinLock<HeapAllocated<T>>>> {
+        leave_safepoint_for_cells();
+        self.inner.upgrade()
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
@@ -5594,7 +5458,9 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     }
 
     fn visit_heap_allocated(&mut self, heap_ref: HeapRef<SteelVal>) -> Self::Output {
-        self.mark_heap_reference(&heap_ref.strong_ptr());
+        if let Some(ptr) = heap_ref.live_ptr() {
+            self.mark_heap_reference(&ptr);
+        }
     }
 
     fn visit_immutable_vector(&mut self, vector: SteelVector) -> Self::Output {
@@ -5615,7 +5481,9 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_mutable_function(&mut self, _function: MutFunctionSignature) -> Self::Output {}
 
     fn visit_mutable_vector(&mut self, vector: HeapRef<HeapVec>) -> Self::Output {
-        self.mark_heap_vector(&vector.strong_ptr())
+        if let Some(ptr) = vector.live_ptr() {
+            self.mark_heap_vector(&ptr)
+        }
     }
 
     fn visit_port(&mut self, _port: SteelPort) -> Self::Output {}
@@ -5753,7 +5621,7 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
 
     fn visit_boxed_value(
         &mut self,
-        boxed_value: &crate::values::lock::SpinLock<SteelVal>,
+        boxed_value: &crate::values::lock::SpinLock<crate::rvals::BoxContents>,
     ) -> Self::Output {
         let guard = boxed_value.read();
         self.save(guard.clone());
@@ -5860,7 +5728,9 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn visit_heap_allocated(&mut self, heap_ref: HeapRef<SteelVal>) -> Self::Output {
-        self.mark_heap_reference(&heap_ref.strong_ptr());
+        if let Some(ptr) = heap_ref.live_ptr() {
+            self.mark_heap_reference(&ptr);
+        }
     }
 
     fn visit_immutable_vector(&mut self, vector: &Vector<SteelVal>) -> Self::Output {
@@ -5879,7 +5749,9 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn visit_mutable_vector(&mut self, vector: HeapRef<HeapVec>) -> Self::Output {
-        self.mark_heap_vector(&vector.strong_ptr())
+        if let Some(ptr) = vector.live_ptr() {
+            self.mark_heap_vector(&ptr)
+        }
     }
 
     fn visit_reducer(&mut self, reducer: &Reducer) -> Self::Output {

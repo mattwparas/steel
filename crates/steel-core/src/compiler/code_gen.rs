@@ -19,7 +19,6 @@ use crate::{
     parser::{
         ast::{Atom, ExprKind, List},
         parser::SyntaxObject,
-        span_visitor::get_span,
         tokens::Datum,
         tryfrom_visitor::TryFromExprKindForSteelVal,
         visitors::VisitorMut,
@@ -140,6 +139,7 @@ impl<'a> CodeGenerator<'a> {
         mut self,
         expr: &ExprKind,
     ) -> Result<(Vec<Instruction>, Vec<(usize, Reloc)>)> {
+        crate::limits::check("compiling")?;
         self.visit(expr)?;
         self.instructions
             .push(LabeledInstruction::builder(OpCode::POPPURE));
@@ -149,6 +149,8 @@ impl<'a> CodeGenerator<'a> {
     }
 
     pub fn top_level_compile(mut self, expr: &ExprKind) -> Result<Vec<Instruction>> {
+        // Once a form, as generating its code takes time in proportion to its size
+        crate::limits::check("compiling")?;
         self.visit(expr)?;
         self.instructions
             .push(LabeledInstruction::builder(OpCode::POPPURE));
@@ -914,8 +916,8 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
         let contents = if let ExprKind::Atom(Atom { syn: s }) = &l.args[0] {
             s.clone()
         } else {
-            // TODO check span information here by coalescing the entire list
-            SyntaxObject::new(Datum::Identifier("lambda".into()), get_span(&l.args[0]))
+            let span = head_span(&l.args[0], HEAD_SPAN_LEVELS);
+            SyntaxObject::new(Datum::Identifier("lambda".into()), span)
         };
 
         if let Some(call_info) = self.analysis.call_info.get(&l.syntax_object_id) {
@@ -1161,9 +1163,62 @@ impl<'a> VisitorMut for CodeGenerator<'a> {
     }
 }
 
+// How far into a head with no span of its own `head_span` looks
+const HEAD_SPAN_LEVELS: usize = 3;
+
+// Where a call's head is, for errors: its own span, or for one with none, the spans
+// `levels` deep in it merged. Merging the spans of everything in it went through all of it
+// for each call, which nested calls made quadratic.
+fn head_span(expr: &ExprKind, levels: usize) -> crate::parser::span::Span {
+    match expr {
+        ExprKind::List(l) if levels > 0 && l.location.start == l.location.end => {
+            let spans = l
+                .args
+                .iter()
+                .map(|x| head_span(x, levels - 1))
+                .filter(|x| x.start != x.end)
+                .collect::<Vec<_>>();
+            if spans.is_empty() {
+                l.location
+            } else {
+                crate::parser::span::Span::coalesce_span(&spans)
+            }
+        }
+        _ => expr.span(),
+    }
+}
+
 #[cfg(test)]
 mod code_gen_tests {
     use super::*;
+
+    // Only the levels it's given: a span deeper in doesn't count, and nothing past them is
+    // visited, which a head nested as deep as the call made quadratic
+    #[test]
+    fn a_heads_span_comes_from_a_few_levels() {
+        use crate::parser::span::Span;
+        use steel_parser::ast::{Atom, List};
+        use steel_parser::parser::SyntaxObject;
+        use steel_parser::tokens::Datum;
+
+        let named = |at: u32| {
+            ExprKind::Atom(Atom::new(SyntaxObject::new(
+                Datum::Identifier("x".into()),
+                Span::new(at, at + 1, None),
+            )))
+        };
+        let nest = |inner: ExprKind, levels: usize| {
+            (0..levels).fold(inner, |inner, _| {
+                ExprKind::List(List::new(core::iter::once(inner).collect()))
+            })
+        };
+
+        let within = nest(named(5), HEAD_SPAN_LEVELS);
+        assert_eq!(head_span(&within, HEAD_SPAN_LEVELS), Span::new(5, 6, None));
+        let deeper = nest(named(5), HEAD_SPAN_LEVELS + 1);
+        let found = head_span(&deeper, HEAD_SPAN_LEVELS);
+        assert_eq!(found.start, found.end, "looked past {HEAD_SPAN_LEVELS} levels: {found:?}");
+    }
 
     use crate::parser::parser::Parser;
 

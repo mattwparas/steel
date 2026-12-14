@@ -154,7 +154,7 @@ pub fn declared(value: &SteelVal) -> Option<HostSignature> {
 
 #[steel_derive::context(name = "function-signature", arity = Exact(1), args(Any), raises = Never)]
 pub fn function_signature(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
-    Some(Ok(ctx.intern_symbols(signature_clauses(args[0].clone()))))
+    Some(ctx.intern_symbols(signature_clauses(args[0].clone())))
 }
 
 /// What a native or host function declares about its arguments, result and

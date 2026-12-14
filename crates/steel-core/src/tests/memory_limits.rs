@@ -75,6 +75,41 @@ fn a_runaway_list_stops_in_jitted_code() {
     assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
 }
 
+// The stacks are made before the budget, and once counted nothing on them
+// escapes it
+#[test]
+fn deep_recursion_stops() {
+    for engine in [limited(), limited().clone()] {
+        let mut engine = engine;
+        over_limit(
+            &mut engine,
+            "(define (deep n) (+ 1 (deep (+ n 1)))) (deep 0)",
+        );
+        // A stack grows by doubling, so its last step can go over by as much
+        let peak = engine.memory_budget().unwrap().peak();
+        assert!(peak < 2 * LIMIT, "went {} bytes over", peak - LIMIT);
+        assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    }
+}
+
+// The stacks deep recursion grew are given back even when they're small, as a small
+// limit would stay over them
+#[test]
+fn deep_recursion_under_a_small_limit_leaves_the_engine_usable() {
+    let mut probe = limited();
+    run(&mut probe, "(+ 1 2)");
+    let base = live(&probe);
+
+    let mut engine = Engine::new();
+    engine.set_memory_limit(Some(base + (2 << 20))).unwrap();
+    run(&mut engine, "(+ 1 2)");
+    over_limit(
+        &mut engine,
+        "(define (deep n) (+ 1 (deep (+ n 1)))) (deep 0)",
+    );
+    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+}
+
 #[test]
 fn runaway_vectors_and_strings_stop() {
     let mut engine = limited();
@@ -107,6 +142,13 @@ fn sized_allocations_are_refused_before_they_are_made() {
         ("(make-bytes 1000000000)", "make-bytes"),
         ("(range 1000000000)", "range"),
         ("((lambda (n) (expt 3 n)) 10000000000)", "expt"),
+        // About 70 MB: 2.8 bits for each 7
+        ("((lambda (n) (expt 7 n)) 200000000)", "expt"),
+        // A 30 MB number has 72 MB of digits
+        (
+            "(number->string ((lambda (n) (arithmetic-shift 1 n)) 240000000))",
+            "number->string",
+        ),
         (
             "((lambda (n) (arithmetic-shift 1 n)) 100000000000)",
             "arithmetic-shift",
@@ -347,6 +389,32 @@ fn threads_are_capped() {
     assert_eq!(engine.running_threads(), 0);
 }
 
+// A sandboxed engine caps its threads by default, and its macros can't spawn any:
+// they would be the kernel's, out of reach of the engine's limits and interrupts
+#[test]
+fn sandboxed_threads_are_capped() {
+    let mut engine = Engine::new_sandboxed();
+    let error = engine
+        .compile_and_run_raw_program(
+            "(define (f n) (if (= n 0) 0 (+ 1 (thread-join! (spawn-native-thread (lambda () (f (- n 1))))))))
+             (f 100000)"
+                .to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already runs 64 threads"), "{error}");
+    assert_eq!(engine.running_threads(), 0);
+
+    let error = engine
+        .compile_and_run_raw_program(
+            "(define-syntax m (lambda (stx) (spawn-native-thread (lambda () 1)) #'1)) (m)"
+                .to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't spawn threads"), "{error}");
+}
+
 // Limits are per engine, so a copy has its own, with the same values
 #[test]
 fn a_copy_of_an_engine_has_limits_of_its_own() {
@@ -489,4 +557,55 @@ fn a_dropped_engine_releases_its_budget() {
         run(&mut other, "(#%jit-drain)");
     }
     assert!(watch.released(), "{} bytes still charged", watch.live());
+}
+
+// The limits were checked every 1024 values, and each can be a copy of one large string
+#[test]
+fn copies_of_one_large_value_stop() {
+    let mut engine = limited();
+    run(
+        &mut engine,
+        "(define s (make-string 8000000 #\\a))
+         (define l (map (lambda (i) s) (range 0 100)))",
+    );
+    for program in [
+        "(value->string l)",
+        "(value->jsexpr-string l)",
+        "(eval (list 'quote l))",
+        "(#%expand (list 'quote l))",
+        "(serialize-value l)",
+    ] {
+        engine.memory_budget().unwrap().reset_peak();
+        over_limit(&mut engine, program);
+        stayed_near_limit(&engine, program);
+    }
+}
+
+// Primitives whose result is many times what they're given
+#[test]
+fn primitives_that_grow_their_input_stop() {
+    let mut engine = limited();
+    run(
+        &mut engine,
+        "(define s (make-string 20000000 #\\a))
+         (define b (make-bytes 20000000 0))",
+    );
+    for program in [
+        "(string->list s)",
+        "(string->vector s)",
+        "(bytes->list b)",
+        "(split-many s \"\")",
+        "(regexp-replace* \"a\" (substring s 0 1000000) (make-string 2000 #\\&))",
+        "(regexp-replace \".*\" (substring s 0 1000000) (make-string 2000 #\\&))",
+    ] {
+        engine.memory_budget().unwrap().reset_peak();
+        over_limit(&mut engine, program);
+        stayed_near_limit(&engine, program);
+    }
+}
+
+// Within what one step can make past the limit: a buffer that doubles
+fn stayed_near_limit(engine: &Engine, program: &str) {
+    let peak = engine.memory_budget().unwrap().peak();
+    assert!(peak < 3 * LIMIT, "{program}: peaked at {peak} bytes");
 }

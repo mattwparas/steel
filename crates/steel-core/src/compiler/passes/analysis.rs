@@ -4561,6 +4561,112 @@ pub(crate) fn lower_rest_arguments_with(exprs: &mut [ExprKind], analysis: &Analy
     lower.changed
 }
 
+// Reads of a known rest list, (#%prim.#%const-list a b ...) bound to `name`, are
+// resolved where they are: null?, empty?, pair?, list?, length, and car or first,
+// through any number of cdr or rest. An if whose test becomes a boolean keeps
+// only the branch it takes. The arguments can move, so a car becomes its argument.
+struct FoldKnownList<'a> {
+    name: InternedString,
+    args: &'a [ExprKind],
+    folds: usize,
+}
+
+impl FoldKnownList<'_> {
+    // How many elements of the list `expr` is past the start of, if it is the
+    // list or cdrs of it
+    fn offset(&self, expr: &ExprKind) -> Option<usize> {
+        match expr {
+            ExprKind::Atom(_) => (expr.atom_identifier() == Some(&self.name)).then_some(0),
+            ExprKind::List(l) if l.args.len() == 2 => {
+                let op = l.first_ident()?.resolve();
+                if op != "#%prim.cdr" && op != "#%prim.rest" {
+                    return None;
+                }
+                let offset = self.offset(&l.args[1])?;
+                (offset < self.args.len()).then_some(offset + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn fold(&self, expr: &ExprKind) -> Option<ExprKind> {
+        let l = expr.list()?;
+        if l.args.len() != 2 {
+            return None;
+        }
+        let op = l.first_ident()?.resolve();
+        let left = self.args.len() - self.offset(&l.args[1])?;
+        let span = l.location;
+        Some(match op {
+            "#%prim.null?" | "#%prim.empty?" => ExprKind::bool_lit(left == 0),
+            "#%prim.pair?" => ExprKind::bool_lit(left > 0),
+            "#%prim.list?" => ExprKind::bool_lit(true),
+            "#%prim.length" => ExprKind::integer_literal(left as isize, span),
+            "#%prim.car" | "#%prim.first" if left > 0 => {
+                self.args[self.args.len() - left].clone()
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl VisitorMutRefUnit for FoldKnownList<'_> {
+    fn visit(&mut self, expr: &mut ExprKind) {
+        super::with_stack(|| {
+            match expr {
+                ExprKind::Quote(_) => return,
+                ExprKind::If(f) => {
+                    let before = self.folds;
+                    self.visit(&mut f.test_expr);
+                    let test_folded = self.folds > before;
+                    self.visit(&mut f.then_expr);
+                    self.visit(&mut f.else_expr);
+                    if let (true, ExprKind::Atom(Atom { syn, .. })) = (test_folded, &f.test_expr) {
+                        if let Datum::BooleanLiteral(test) = syn.ty {
+                            *expr = if test {
+                                core::mem::take(&mut f.then_expr)
+                            } else {
+                                core::mem::take(&mut f.else_expr)
+                            };
+                        }
+                    }
+                    return;
+                }
+                ExprKind::Let(l) => self.visit_let(l),
+                ExprKind::LambdaFunction(l) => self.visit_lambda_function(l),
+                ExprKind::Begin(b) => self.visit_begin(b),
+                ExprKind::Define(d) => self.visit_define(d),
+                ExprKind::Set(s) => self.visit_set(s),
+                ExprKind::Return(r) => self.visit_return(r),
+                ExprKind::List(l) => self.visit_list(l),
+                _ => return,
+            }
+
+            if let Some(folded) = self.fold(expr) {
+                *expr = folded;
+                self.folds += 1;
+            }
+        })
+    }
+}
+
+// Whether `name` appears in `expr`, outside quoted data
+fn mentions(expr: &ExprKind, name: InternedString) -> bool {
+    struct Mentions {
+        name: InternedString,
+        found: bool,
+    }
+    impl super::VisitorMutUnit for Mentions {
+        fn visit_quote(&mut self, _quote: &Quote) {}
+        fn visit_atom(&mut self, a: &Atom) {
+            self.found |= a.ident() == Some(&self.name);
+        }
+    }
+    let mut m = Mentions { name, found: false };
+    super::VisitorMutUnit::visit(&mut m, expr);
+    m.found
+}
+
 struct LowerRestArguments<'a> {
     analysis: &'a Analysis,
     bindings: ScopeMap<InternedString, ExprKind, FxBuildHasher>,
@@ -4745,10 +4851,11 @@ impl<'a> LowerRestArguments<'a> {
         self.changed = true;
     }
 
+    // Also (apply f x ... list): the arguments before the list go first
     fn should_transform_let_apply(
         &mut self,
         apply_body: &mut List,
-    ) -> Option<(InternedString, ExprKind)> {
+    ) -> Option<(InternedString, ExprKind, Vec<ExprKind>)> {
         let ident = apply_body.first_ident()?;
         if *ident == *PRIM_APPLY {
             /*
@@ -4769,7 +4876,11 @@ impl<'a> LowerRestArguments<'a> {
 
             */
 
-            let ident = apply_body.get(2).and_then(|x| x.atom_syntax_object())?;
+            if apply_body.args.len() < 3 {
+                return None;
+            }
+            let last = apply_body.args.len() - 1;
+            let ident = apply_body.get(last).and_then(|x| x.atom_syntax_object())?;
             let ty = ident.ty.identifier()?;
             // This refers to the actual interned string pointing to the
             // const list.
@@ -4782,10 +4893,7 @@ impl<'a> LowerRestArguments<'a> {
                 if original_ident.usage_count == 1 {
                     let ty = *ty;
 
-                    if apply_body.args.len() != 3 {
-                        return None;
-                    }
-                    let given = self.bindings.get(&ty).and_then(|x| x.list())?.len();
+                    let given = last - 2 + self.bindings.get(&ty).and_then(|x| x.list())?.len();
                     match apply_body.args.get(1)? {
                         // Only lower when the argument count matches the
                         // parameters. Otherwise leave it to apply.
@@ -4805,9 +4913,10 @@ impl<'a> LowerRestArguments<'a> {
 
                     self.movable_const_list(&ty)?;
 
+                    let leading = apply_body.args[2..last].to_vec();
                     let func = apply_body.args.get_mut(1);
                     if let Some(f) = func {
-                        return Some((ty, std::mem::take(f)));
+                        return Some((ty, std::mem::take(f), leading));
                     }
                 }
             }
@@ -5171,11 +5280,45 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
 
                     self.visit(&mut l.body_expr);
 
+                    // Rest lists bound here that the body takes apart
+                    let known: Vec<(InternedString, ThinVec<ExprKind>)> = l
+                        .bindings
+                        .iter()
+                        .filter(|(_, value)| Self::is_const_list(value))
+                        .filter(|(key, _)| {
+                            key.atom_syntax_object()
+                                .and_then(|x| self.analysis.get(x))
+                                .is_some_and(|info| !info.set_bang)
+                        })
+                        .filter_map(|(key, value)| {
+                            Some((*key.atom_identifier()?, value.list()?.args[1..].into()))
+                        })
+                        .collect();
+                    for (name, args) in known {
+                        let mut fold = FoldKnownList {
+                            name,
+                            args: &args,
+                            folds: 0,
+                        };
+                        let mut body = l.body_expr.clone();
+                        fold.visit(&mut body);
+                        // A list nothing reads goes too
+                        let unused = !mentions(&body, name);
+                        if (fold.folds > 0 || unused) && self.movable_const_list(&name).is_some() {
+                            l.body_expr = body;
+                            self.changed = true;
+                            if unused {
+                                self.used_bindings.define(name);
+                            }
+                        }
+                    }
+
                     // The outer const list this apply was lowered from, if any.
                     let mut lowered_from_outer = None;
 
                     if let ExprKind::List(apply_body) = &mut l.body_expr {
-                        if let Some((list_name, func)) = self.should_transform_let_apply(apply_body)
+                        if let Some((list_name, func, leading)) =
+                            self.should_transform_let_apply(apply_body)
                         {
                             let arguments = self
                                 .bindings
@@ -5194,8 +5337,10 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
                                     lowered_from_outer = Some(list_name);
                                 }
 
-                                let mut call = ThinVec::with_capacity(arguments.len() + 1);
+                                let mut call =
+                                    ThinVec::with_capacity(leading.len() + arguments.len() + 1);
                                 call.push(func);
+                                call.extend(leading);
                                 call.extend(arguments.iter().cloned());
                                 l.body_expr = ExprKind::List(List::new(call));
 
@@ -5215,8 +5360,11 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
 
                                 // Bind the parameters in their own let, so this let's
                                 // bindings stay in scope for the body.
-                                let parameters =
-                                    f.args.into_iter().zip(arguments).collect::<Vec<_>>();
+                                let parameters = f
+                                    .args
+                                    .into_iter()
+                                    .zip(leading.into_iter().chain(arguments))
+                                    .collect::<Vec<_>>();
                                 l.body_expr = ExprKind::Let(Box::new(Let::new(
                                     parameters,
                                     f.body,

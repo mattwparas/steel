@@ -1,4 +1,5 @@
 pub mod cycles;
+pub(crate) mod rebuild;
 
 use crate::{
     compiler::{constants::ConstantMap, map::SymbolMap, modules::ModuleManager},
@@ -129,22 +130,35 @@ pub type BoxedFutureResult = Pin<Box<dyn Future<Output = Result<SteelVal>> + Sen
 
 #[derive(Clone)]
 pub struct FutureResult(
-    Shared<BoxedFutureResult>,
+    // Taken as it drops. See `Drop for FutureResult`.
+    core::mem::ManuallyDrop<Shared<BoxedFutureResult>>,
     // A completer's state, whose value the collector sees before anything has polled it
     Option<crate::primitives::futures::Held>,
 );
 
+// What the future finished with can be a future that finished, and so on
+impl Drop for FutureResult {
+    fn drop(&mut self) {
+        // Dropped only here
+        let future = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        crate::rvals::cycles::drop_nested((future, self.1.take()));
+    }
+}
+
 impl FutureResult {
     pub fn new(fut: BoxedFutureResult) -> Self {
-        FutureResult(fut.shared(), None)
+        FutureResult(core::mem::ManuallyDrop::new(fut.shared()), None)
     }
 
     pub(crate) fn held(fut: BoxedFutureResult, held: crate::primitives::futures::Held) -> Self {
-        FutureResult(fut.shared(), Some(held))
+        FutureResult(core::mem::ManuallyDrop::new(fut.shared()), Some(held))
     }
 
     pub fn into_shared(self) -> Shared<BoxedFutureResult> {
-        self.0
+        let mut this = core::mem::ManuallyDrop::new(self);
+        drop(this.1.take());
+        // It isn't dropped, so nothing else takes it
+        unsafe { core::mem::ManuallyDrop::take(&mut this.0) }
     }
 
     /// The value it finished with, or its completer holds, for the collector
@@ -793,11 +807,7 @@ impl ast::TryFromSteelValVisitorForExprKind {
                 }))
             }
             MutableVector(v) => {
-                let items: Result<ThinVec<ExprKind>> = v
-                    .borrow(|x| x.clone())
-                    .iter()
-                    .map(|x| self.visit(x))
-                    .collect();
+                let items = self.visit_mutable_vector(v);
                 Ok(ExprKind::Vector(crate::parser::ast::Vector {
                     args: items?,
                     bytes: false,
@@ -1071,19 +1081,29 @@ impl Syntax {
     }
 
     pub fn syntax_datum(&self) -> SteelVal {
-        fn datum(value: &SteelVal) -> SteelVal {
-            match value {
-                SyntaxObject(s) => s.syntax_datum(),
-                ListV(l) => ListV(l.iter().map(datum).collect()),
-                VectorV(v) => VectorV(Gc::new(v.iter().map(datum).collect::<Vector<_>>()).into()),
-                other => other.clone(),
-            }
+        self.checked_datum(None).expect("only limit checks fail")
+    }
+
+    // `syntax_datum`, with `doing` checking the limits as it goes
+    pub(crate) fn checked_datum(&self, doing: Option<&str>) -> Result<SteelVal> {
+        use rebuild::{rebuild, Part};
+
+        if let Some(raw) = &self.raw {
+            return Ok(raw.clone());
         }
 
-        match &self.raw {
-            Some(raw) => raw.clone(),
-            None => datum(&self.syntax),
-        }
+        let part = |value: &SteelVal| {
+            Ok(match value {
+                SyntaxObject(s) => match &s.raw {
+                    Some(raw) => Part::Replace(raw.clone()),
+                    None => Part::Rebuild(s.syntax.clone()),
+                },
+                ListV(_) | VectorV(_) => Part::Elements,
+                _ => Part::Keep,
+            })
+        };
+        let datum = rebuild(&self.syntax, doing, part, |_, new| new)?;
+        Ok(datum.unwrap_or_else(|| self.syntax.clone()))
     }
 
     // Adds the scopes of `other`, marking this as written by a template
@@ -1371,7 +1391,32 @@ pub enum TypeKind {
 }
 
 /// What a strong box (`box-strong`) holds its value in
-pub type StrongBox = Gc<crate::values::lock::SpinLock<SteelVal>>;
+pub type StrongBox = Gc<crate::values::lock::SpinLock<BoxContents>>;
+
+/// The value in a strong box. Laid out as the value itself, which the jit reads and
+/// writes in place.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct BoxContents(pub SteelVal);
+
+impl core::ops::Deref for BoxContents {
+    type Target = SteelVal;
+    fn deref(&self) -> &SteelVal {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for BoxContents {
+    fn deref_mut(&mut self) -> &mut SteelVal {
+        &mut self.0
+    }
+}
+
+impl Drop for BoxContents {
+    fn drop(&mut self) {
+        crate::rvals::cycles::drop_nested(core::mem::take(&mut self.0));
+    }
+}
 
 /// A value as represented in the runtime.
 #[repr(C, u8)]
@@ -1544,7 +1589,7 @@ pub(crate) enum SteelValPointer {
     MutableVector(HeapRef<HeapVec>),
     SyntaxObject(*const Syntax),
     BoxedIterator(*const RwLock<OpaqueIterator>),
-    Boxed(*const crate::values::lock::SpinLock<SteelVal>),
+    Boxed(*const crate::values::lock::SpinLock<BoxContents>),
     HeapAllocated(HeapRef<SteelVal>),
 }
 
@@ -2154,6 +2199,17 @@ pub struct OpaqueIterator {
     iterator: BuiltInDataStructureIterator,
 }
 
+// It and what it iterates over can hold an iterator, and so on
+impl Drop for OpaqueIterator {
+    fn drop(&mut self) {
+        let empty = BuiltInDataStructureIterator::String(Chunks {
+            remaining: Vec::new().into_iter(),
+        });
+        let iterator = core::mem::replace(&mut self.iterator, empty);
+        crate::rvals::cycles::drop_nested((core::mem::take(&mut self.root), iterator));
+    }
+}
+
 impl Custom for OpaqueIterator {
     fn fmt(&self) -> Option<core::result::Result<String, core::fmt::Error>> {
         Some(Ok("#<iterator>".to_owned()))
@@ -2240,7 +2296,10 @@ steel_parser::process_state! {
 }
 
 pub fn iterator_next(args: &[SteelVal]) -> Result<SteelVal> {
-    match &args[0] {
+    let [iterator] = args else {
+        stop!(ArityMismatch => "iter-next! expects 1 argument, found: {}", args.len());
+    };
+    match iterator {
         SteelVal::BoxedIterator(b) => match b.write().iterator.next() {
             Some(v) => Ok(v),
             None => Ok(ITERATOR_FINISHED.with(|x| x.clone())),
@@ -2251,7 +2310,7 @@ pub fn iterator_next(args: &[SteelVal]) -> Result<SteelVal> {
 
 impl SteelVal {
     pub fn boxed(value: SteelVal) -> SteelVal {
-        SteelVal::Boxed(Gc::new(crate::values::lock::SpinLock::new(value)))
+        SteelVal::Boxed(Gc::new(crate::values::lock::SpinLock::new(BoxContents(value))))
     }
 
     pub(crate) fn ptr_eq(&self, other: &SteelVal) -> bool {

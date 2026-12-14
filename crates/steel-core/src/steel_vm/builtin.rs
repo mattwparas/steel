@@ -851,6 +851,25 @@ impl BuiltInModuleRepr {
 }
 
 impl BuiltInModule {
+    /// A copy that changing leaves this as it is, with its names in the same order and the
+    /// values its context functions have now
+    pub(crate) fn copied(&self) -> Self {
+        let mut repr = self.module.read().clone();
+        repr.context_functions.clear();
+        Self {
+            module: Shared::new(MutContainer::new(repr)),
+        }
+    }
+
+    /// Puts `value` in place of what `name` is, keeping its place among the names. The
+    /// value isn't given the name: functions put in place of several names would have
+    /// whichever name was given first.
+    pub(crate) fn replace_value(&mut self, name: &str, value: SteelVal) {
+        if let Some(slot) = self.module.write().values.get_mut(name) {
+            *slot = value;
+        }
+    }
+
     pub fn new<T: Into<Shared<str>>>(name: T) -> Self {
         Self {
             module: Shared::new(MutContainer::new(BuiltInModuleRepr::new(name))),

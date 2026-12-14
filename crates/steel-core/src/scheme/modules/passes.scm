@@ -740,6 +740,89 @@
        (or (check-keywords stx) (map-subforms visit stx))]
       [_ (map-subforms visit stx)]))
 
+  ;; Reads of a known rest list bound to key, with arguments args, resolved where
+  ;; they are: null?, empty?, pair?, list?, length, and car or first, through any
+  ;; number of cdr or rest. An if whose test this made a boolean keeps only the
+  ;; branch it takes. Returns how many reads it resolved and the new body.
+  (define (fold-known key args body)
+    (define folds 0)
+    (define n (length args))
+    (define (offset stx)
+      (match-syntax stx
+        [(list op inner)
+         #:when (and (identifier? op) (member (identifier-name op) '(#%prim.cdr #%prim.rest)))
+         (let ([k (offset inner)])
+           (and k (< k n) (+ k 1)))]
+        [_ (and (identifier? stx) (equal? (identifier-name stx) key) 0)]))
+    (define (fold-one stx)
+      (match-syntax stx
+        [(list op list-stx)
+         #:when (identifier? op)
+         (let ([k (offset list-stx)]
+               [name (identifier-name op)])
+           (and k
+                (let ([left (- n k)])
+                  (cond
+                    [(member name '(#%prim.null? #%prim.empty?)) (datum->syntax stx (= left 0))]
+                    [(equal? name '#%prim.pair?) (datum->syntax stx (> left 0))]
+                    [(equal? name '#%prim.list?) (datum->syntax stx #t)]
+                    [(equal? name '#%prim.length) (datum->syntax stx left)]
+                    [(and (member name '(#%prim.car #%prim.first)) (> left 0)) (list-ref args k)]
+                    [else #f]))))]
+        [_ #f]))
+    (define (walk stx)
+      (match-syntax stx
+        [(list 'quote _) stx]
+        [(list 'if test-stx then-stx else-stx)
+         (let* ([before folds]
+                [test (walk test-stx)]
+                [folded (> folds before)]
+                [then-branch (walk then-stx)]
+                [else-branch (walk else-stx)])
+           (if (and folded (boolean? (syntax-e test)))
+               (if (syntax-e test) then-branch else-branch)
+               (rebuild stx (list (car (syntax-e stx)) test then-branch else-branch))))]
+        [(list _ ...)
+         (let* ([new (map-subforms walk stx)]
+                [folded (fold-one new)])
+           (if folded
+               (begin
+                 (set! folds (+ folds 1))
+                 folded)
+               new))]
+        [_ stx]))
+    (let ([new (walk body)])
+      (cons folds new)))
+
+  ;; Whether key appears in stx, outside quoted data
+  (define (mentions? stx key)
+    (match-syntax stx
+      [(list 'quote _) #f]
+      [(list parts ...)
+       (let loop ([parts parts])
+         (and (pair? parts) (or (mentions? (car parts) key) (loop (cdr parts)))))]
+      [_ (and (identifier? stx) (equal? (identifier-name stx) key))]))
+
+  ;; The rest lists bound here (names, values) that the body takes apart
+  (define (fold-lists names values body)
+    (cond
+      [(null? names) body]
+      [(and (identifier? (car names))
+            (const-list? (car values))
+            (let ([info (binding-info (car names))])
+              (and info (not (hash-ref info 'set!)))))
+       (let* ([key (identifier-name (car names))]
+              [result (fold-known key (cdr (syntax-e (car values))) body)]
+              ;; A list nothing reads goes too
+              [unused (not (mentions? (cdr result) key))])
+         (if (and (or (> (car result) 0) unused) (movable-const-list key))
+             (begin
+               (when unused
+                 (use! key))
+               (fold-lists (cdr names) (cdr values) (cdr result)))
+             (fold-lists (cdr names) (cdr values) body)))]
+      [else (fold-lists (cdr names) (cdr values) body)]))
+
   (define (pair-name pair)
     (match-syntax pair
       [(list name _) name]))
@@ -766,47 +849,53 @@
         (loop (cdr names) (cdr values))))
     (push! used)
 
-    (define new-body (visit body))
+    (define new-body (fold-lists names values (visit body)))
     ;; The outer const list an apply here was lowered from, if any
     (define lowered-from-outer #f)
+    ;; (apply f x ... list): the list's name, last, and the arguments before it
+    (define (apply-parts stx)
+      (match-syntax stx
+        [(list head function args ...)
+         #:when (and (not (core-form? stx))
+                     (equal? (identifier-name head) '#%prim.apply)
+                     (pair? args))
+         (let* ([args (reverse args)]
+                [list-name (car args)])
+           (and (identifier? list-name)
+                (defined? bindings (identifier-name list-name))
+                (let ([info (binding-info list-name)])
+                  (and info (hash-ref info 'refers-to) (eqv? (hash-ref info 'uses) 1)))
+                (list function (reverse (cdr args)) list-name)))]
+        [_ #f]))
+    (define parts (apply-parts new-body))
+    (define (lower! list-name)
+      (define key (identifier-name list-name))
+      (use! key)
+      (unless (ormap-name key names)
+        (set! lowered-from-outer key))
+      (lookup bindings key))
     (define lowered-body
-      (match-syntax new-body
-        [(list head (and function (list 'lambda (list params ...) function-body)) list-name)
-         #:when (and (not (core-form? new-body))
-                     (equal? (identifier-name head) '#%prim.apply)
-                     (identifier? list-name)
-                     (defined? bindings (identifier-name list-name))
-                     (let ([info (binding-info list-name)])
-                       (and info (hash-ref info 'refers-to) (eqv? (hash-ref info 'uses) 1)))
-                     (not (lambda-rest? function))
-                     (= (length params) (length (lookup bindings (identifier-name list-name))))
-                     (movable-const-list (identifier-name list-name)))
-         (let* ([key (identifier-name list-name)]
-                [arguments (lookup bindings key)])
-           (use! key)
-           (unless (ormap-name key names)
-             (set! lowered-from-outer key))
-           (datum->syntax stx (list 'let (zip params arguments) function-body)))]
-        ;; A named function, such as a case-lambda clause lifted to a global,
-        ;; becomes a plain call. The arguments can move, so evaluating them
-        ;; can't change what the name refers to, and a wrong count still
-        ;; raises when the call runs.
-        [(list head function list-name)
-         #:when (and (not (core-form? new-body))
-                     (equal? (identifier-name head) '#%prim.apply)
-                     (identifier? function)
-                     (identifier? list-name)
-                     (defined? bindings (identifier-name list-name))
-                     (let ([info (binding-info list-name)])
-                       (and info (hash-ref info 'refers-to) (eqv? (hash-ref info 'uses) 1)))
-                     (movable-const-list (identifier-name list-name)))
-         (let* ([key (identifier-name list-name)]
-                [arguments (lookup bindings key)])
-           (use! key)
-           (unless (ormap-name key names)
-             (set! lowered-from-outer key))
-           (datum->syntax stx (cons function arguments)))]
-        [_ new-body]))
+      (if (not parts)
+          new-body
+          (let ([function (car parts)]
+                [leading (cadr parts)]
+                [list-name (caddr parts)])
+            (match-syntax function
+              [(list 'lambda (list params ...) function-body)
+               (if (and (not (lambda-rest? function))
+                        (= (length params)
+                           (+ (length leading) (length (lookup bindings (identifier-name list-name)))))
+                        (movable-const-list (identifier-name list-name)))
+                   (datum->syntax stx (list 'let (zip params (append leading (lower! list-name))) function-body))
+                   new-body)]
+              ;; A named function, such as a case-lambda clause lifted to a global,
+              ;; becomes a plain call. The arguments can move, so evaluating them
+              ;; can't change what the name refers to, and a wrong count still
+              ;; raises when the call runs.
+              [_
+               (if (and (identifier? function) (movable-const-list (identifier-name list-name)))
+                   (datum->syntax stx (cons function (append leading (lower! list-name))))
+                   new-body)]))))
 
     (define removed (map (lambda (name) (and (identifier? name) (defined? used (identifier-name name)))) names))
     (pop! used)

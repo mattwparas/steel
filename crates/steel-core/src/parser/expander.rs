@@ -379,7 +379,7 @@ impl SteelMacro {
     ) -> Result<(ExprKind, steel_parser::scopes::Scope)> {
         // Expanding has no safepoint, so a macro that keeps growing its
         // input is stopped here
-        crate::memory::check_memory("expanding macros").map_err(|e| e.with_span(span))?;
+        crate::limits::check("expanding macros").map_err(|e| e.with_span(span))?;
         let case_to_expand = self.match_case(&expr, in_scope, globals)?;
         // Template identifiers get the scope of the macro's module
         let module = self
@@ -659,7 +659,7 @@ impl MacroCase {
                             expr.improper,
                         )?;
                         // Matching copied pieces of the input
-                        crate::memory::check_memory("expanding macros")?;
+                        crate::limits::check("expanding macros")?;
 
                         // Mark each identifier in the bindings
                         // as potentially being introduced by a macro:
@@ -844,7 +844,8 @@ impl MacroPattern {
     ) -> Result<(Vec<MacroPattern>, Option<InternedString>)> {
         let mut pattern_vec: Vec<MacroPattern> = Vec::with_capacity(4);
         let len = list.args.len();
-        let mut exprs_iter = list.args.into_iter().enumerate().peekable();
+        let improper = list.improper;
+        let mut exprs_iter = list.into_args().into_iter().enumerate().peekable();
         let mut ellipsis = false;
 
         let wildcard = InternedString::from_static("_");
@@ -862,7 +863,7 @@ impl MacroPattern {
             ($last:expr, $span:expr) => {
                 if ellipsis {
                     stop!(BadSyntax => "pattern with more than one ellipsis"; $span);
-                } else if list.improper && $last {
+                } else if improper && $last {
                     stop!(BadSyntax => "ellipsis cannot appear as list tail"; $span);
                 }
 
@@ -1080,7 +1081,7 @@ impl MacroPattern {
             }
         }
 
-        if list.improper {
+        if improper {
             let rest = pattern_vec.pop().map(|pat| MacroPattern::Rest(pat.into()));
             pattern_vec.extend(rest);
         }

@@ -5,6 +5,7 @@ use steel_gen::OpCode;
 use crate::compiler::code_gen::fresh_function_id;
 use crate::containers::RegisterValue;
 use crate::core::instructions::{u24, DenseInstruction};
+use crate::gc::shared::ShareableMut;
 use crate::gc::Gc;
 use crate::rerrs::{ErrorKind, SteelErr};
 use crate::rvals::{as_underlying_type, Custom, FromSteelVal, IntoSteelVal, Result, SteelVal};

@@ -797,7 +797,7 @@ fn sharing_modules_keeps_the_network_from_sandboxed_macros() {
         r#"
 (require-builtin steel/tcp)
 (provide connects)
-(define (connects) (if (procedure? tcp-connect) 'connects 'missing))
+(define (connects) (tcp-connect "localhost:1"))
 "#
         .to_owned(),
     );
@@ -816,7 +816,7 @@ fn sharing_modules_keeps_the_network_from_sandboxed_macros() {
         )
         .unwrap_err();
 
-    assert!(error.to_string().contains("steel/tcp"));
+    assert!(error.to_string().contains("the network"), "{error}");
 }
 
 #[test]

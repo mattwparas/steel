@@ -4,6 +4,7 @@ use crate::steel_vm::{builtin::get_function_name, vm::Continuation, vm::Continua
 use crate::values::lists::Pair;
 use num_bigint::BigInt;
 use std::{cell::Cell, collections::VecDeque};
+use steel_parser::bignum::int_to_string;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -23,10 +24,13 @@ pub(super) struct CycleDetector {
     external: bool,
 
     // Values printed so far, and whether printing stopped because the memory
-    // budget went over: a value that shares its parts prints them each time,
-    // so a small one can print as something huge
+    // budget went over or an interrupt came: a value that shares its parts prints
+    // them each time, so a small one can print as something huge
     printed: usize,
-    out_of_memory: bool,
+    stopped: bool,
+
+    // How many hash maps the one being printed is inside, for its indentation
+    indent: usize,
 }
 
 /// Specifies how to format for the `format_with_cycles` function.
@@ -65,7 +69,8 @@ impl CycleDetector {
             depth: 0,
             external,
             printed: 0,
-            out_of_memory: false,
+            stopped: false,
+            indent: 0,
         }
         .start_format(val, f)
     }
@@ -151,14 +156,18 @@ impl CycleDetector {
         f: &mut fmt::Formatter,
         format_type: FormatType,
     ) -> fmt::Result {
-        if self.out_of_memory {
+        if self.stopped {
             return Ok(());
         }
         self.printed += 1;
         // Stops with what it has printed, rather than an error, which
         // `to_string` would panic on. `to-string` raises the error after.
-        if self.printed.is_multiple_of(1024) && crate::memory::check_memory("printing").is_err() {
-            self.out_of_memory = true;
+        // An interrupt is left for the run to raise. Memory is checked each value, as one
+        // can be a large string printed again and again
+        if crate::limits::check_memory("printing").is_err()
+            || (self.printed.is_multiple_of(1024) && crate::limits::interrupt_pending())
+        {
+            self.stopped = true;
             return write!(f, "...");
         }
 
@@ -173,9 +182,14 @@ impl CycleDetector {
             BoolV(b) => write!(f, "#{b}"),
             NumV(x) => write!(f, "{}", RealLiteral::Float((*x).into())),
             IntV(x) => write!(f, "{x}"),
-            BigNum(b) => write!(f, "{}", b.as_ref()),
+            BigNum(b) => f.write_str(&int_to_string(b, 10)),
             Rational(x) => write!(f, "{n}/{d}", n = x.numer(), d = x.denom()),
-            BigRational(x) => write!(f, "{n}/{d}", n = x.numer(), d = x.denom()),
+            BigRational(x) => write!(
+                f,
+                "{n}/{d}",
+                n = int_to_string(x.numer(), 10),
+                d = int_to_string(x.denom(), 10)
+            ),
             Complex(x) => write!(f, "{}", x.as_ref()),
             StringV(s) if self.external => write!(f, "{s:?}"),
             StringV(s) => write!(f, "{s}"),
@@ -362,9 +376,48 @@ impl CycleDetector {
             }
             PortV(port) => write!(f, "{}", port),
             Closure(_) => write!(f, "#<bytecode-closure>"),
-            HashMapV(hm) => write!(f, "#<hashmap {:#?}>", hm.as_ref()),
+            HashMapV(hm) => match self.cycles.get(&(hm.0.as_ptr() as usize, 0)) {
+                Some(id) if format_type == FormatType::Normal => write!(f, "#{id}#"),
+                _ => {
+                    // Like `{:#?}` of the map, but in this printer, so its limits and
+                    // what it knows is shared hold for what is inside
+                    write!(f, "#<hashmap {{")?;
+                    if !hm.is_empty() {
+                        self.indent += 1;
+                        for (key, value) in hm.iter() {
+                            writeln!(f)?;
+                            for _ in 0..self.indent {
+                                write!(f, "    ")?;
+                            }
+                            self.format_debug(key, f)?;
+                            write!(f, ": ")?;
+                            self.format_debug(value, f)?;
+                            write!(f, ",")?;
+                        }
+                        self.indent -= 1;
+                        writeln!(f)?;
+                        for _ in 0..self.indent {
+                            write!(f, "    ")?;
+                        }
+                    }
+                    write!(f, "}}>")
+                }
+            },
             IterV(_) => write!(f, "#<iterator>"),
-            HashSetV(hs) => write!(f, "#<hashset {:?}>", hs.0),
+            HashSetV(hs) => match self.cycles.get(&(hs.0.as_ptr() as usize, 0)) {
+                Some(id) if format_type == FormatType::Normal => write!(f, "#{id}#"),
+                _ => {
+                    write!(f, "#<hashset {{")?;
+                    let mut iter = hs.iter().peekable();
+                    while let Some(item) = iter.next() {
+                        self.format_debug(item, f)?;
+                        if iter.peek().is_some() {
+                            write!(f, ", ")?
+                        }
+                    }
+                    write!(f, "}}>")
+                }
+            },
             FutureFunc(_) => write!(f, "#<future-func>"),
             FutureV(_) => write!(f, "#<future>"),
             BoxedFunction(b) => {
@@ -448,11 +501,9 @@ impl CycleDetector {
                 }
             },
             SyntaxObject(s) => {
-                if let Some(raw) = &s.raw {
-                    write!(f, "#<syntax:{:?} {:?}>", s.span, raw)
-                } else {
-                    write!(f, "#<syntax:{:?} {:?}>", s.span, s.syntax)
-                }
+                write!(f, "#<syntax:{:?} ", s.span)?;
+                self.format_debug(s.raw.as_ref().unwrap_or(&s.syntax), f)?;
+                write!(f, ">")
             }
             BoxedIterator(_) => write!(f, "#<iterator>"),
             Boxed(b) => {
@@ -477,6 +528,17 @@ impl CycleDetector {
 
         self.depth -= 1;
 
+        res
+    }
+
+    // As `{:?}` prints it, in this printer
+    fn format_debug(&mut self, val: &SteelVal, f: &mut fmt::Formatter) -> fmt::Result {
+        if let SymbolV(_) | ListV(_) | VectorV(_) = val {
+            write!(f, "'")?;
+        }
+        let external = core::mem::replace(&mut self.external, true);
+        let res = self.format_with_cycles(val, f, FormatType::Normal);
+        self.external = external;
         res
     }
 }
@@ -885,6 +947,52 @@ pub fn drop_fields_iteratively(
         .map_err(|_| ())
 }
 
+/// Drops what a container held, for its `Drop` to call. Dropping it in place goes a
+/// level down the stack for every container in a chain of them, so past so many levels
+/// it waits in a list instead, which the outermost of these drops empties.
+pub(crate) fn drop_nested<T: 'static>(contents: T) {
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        }
+        #[state(Runtime)]
+        thread_local! {
+            static WAITING: RefCell<Vec<Box<dyn core::any::Any>>> = const { RefCell::new(Vec::new()) };
+        }
+    }
+    // Back to where it was when this returns, or a drop panics through it. What's
+    // still waiting then goes with the next drop from the top.
+    struct Depth(u32);
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            let _ = DEPTH.try_with(|x| x.set(self.0));
+        }
+    }
+
+    // While the thread is being torn down, in place
+    let Ok(depth) = DEPTH.try_with(|x| x.replace(x.get() + 1)) else {
+        return;
+    };
+    let _depth = Depth(depth);
+    if depth < 64 {
+        drop(contents);
+        if depth == 0 {
+            // Each from the top again, so it goes as deep before it waits
+            while let Some(waiting) = WAITING
+                .try_with(|x| x.borrow_mut().pop())
+                .ok()
+                .flatten()
+            {
+                drop(waiting);
+            }
+        }
+    } else {
+        let mut contents = Some(contents);
+        let _ = WAITING.try_with(|x| x.borrow_mut().push(Box::new(contents.take().unwrap())));
+    }
+}
+
 #[cfg(not(feature = "without-drop-protection"))]
 pub(crate) mod drop_impls {
     // use crate::values::recycler::{Recyclable, Recycle};
@@ -1018,25 +1126,19 @@ pub(crate) mod drop_impls {
         }
     }
 
-    // impl Drop for ByteCodeLambda {
-    //     fn drop(&mut self) {
-    //         if self.captures.is_empty() {
-    //             return;
-    //         }
+    impl Drop for ByteCodeLambda {
+        fn drop(&mut self) {
+            if !self.captures.is_empty() {
+                drop_nested(core::mem::take(&mut self.captures));
+            }
+        }
+    }
 
-    //         DROP_BUFFER
-    //             .try_with(|drop_buffer| {
-    //                 if let Ok(mut drop_buffer) = drop_buffer.try_borrow_mut() {
-    //                     for value in core::mem::take(&mut self.captures) {
-    //                         drop_buffer.push_back(value);
-    //                     }
-
-    //                     IterativeDropHandler::bfs(&mut drop_buffer);
-    //                 }
-    //             })
-    //             .ok();
-    //     }
-    // }
+    impl Drop for Syntax {
+        fn drop(&mut self) {
+            drop_nested((self.raw.take(), core::mem::take(&mut self.syntax)));
+        }
+    }
 }
 
 pub struct IterativeDropHandler<'a> {
@@ -1272,23 +1374,24 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
     // TODO: Once the root is added back to this, bring it back
     fn visit_boxed_iterator(&mut self, iterator: GcMut<OpaqueIterator>) {
         if let Ok(inner) = iterator.try_unwrap() {
-            self.push_back(inner.consume().root)
+            self.push_back(core::mem::take(&mut inner.consume().root))
         }
     }
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) {
         if let Ok(inner) = syntax_object.try_unwrap() {
-            if let Some(raw) = inner.raw {
+            let mut inner = inner;
+            if let Some(raw) = inner.raw.take() {
                 self.push_back(raw);
             }
 
-            self.push_back(inner.syntax);
+            self.push_back(core::mem::take(&mut inner.syntax));
         }
     }
 
     fn visit_boxed_value(&mut self, boxed_value: crate::rvals::StrongBox) {
         if let Ok(inner) = boxed_value.try_unwrap() {
-            self.push_back(inner.consume());
+            self.push_back(core::mem::take(&mut inner.consume().0));
         }
     }
 
@@ -1657,23 +1760,24 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
     // TODO: Once the root is added back to this, bring it back
     fn visit_boxed_iterator(&mut self, iterator: GcMut<OpaqueIterator>) {
         if let Ok(inner) = iterator.try_unwrap() {
-            self.push_back(inner.consume().root)
+            self.push_back(core::mem::take(&mut inner.consume().root))
         }
     }
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) {
         if let Ok(inner) = syntax_object.try_unwrap() {
-            if let Some(raw) = inner.raw {
+            let mut inner = inner;
+            if let Some(raw) = inner.raw.take() {
                 self.push_back(raw);
             }
 
-            self.push_back(inner.syntax);
+            self.push_back(core::mem::take(&mut inner.syntax));
         }
     }
 
     fn visit_boxed_value(&mut self, boxed_value: crate::rvals::StrongBox) {
         if let Ok(inner) = boxed_value.try_unwrap() {
-            self.push_back(inner.consume());
+            self.push_back(core::mem::take(&mut inner.consume().0));
         }
     }
 
@@ -2151,7 +2255,7 @@ pub(crate) trait BreadthFirstSearchSteelValReferenceVisitor2<'a> {
     fn visit_syntax_object(&mut self, syntax_object: &'a Syntax) -> Self::Output;
     fn visit_boxed_value(
         &mut self,
-        boxed_value: &'a crate::values::lock::SpinLock<SteelVal>,
+        boxed_value: &'a crate::values::lock::SpinLock<crate::rvals::BoxContents>,
     ) -> Self::Output;
     fn visit_heap_allocated(&mut self, heap_ref: HeapRef<SteelVal>) -> Self::Output;
     fn visit_pair(&mut self, pair: &'a Pair) -> Self::Output;
@@ -2811,8 +2915,11 @@ impl<'a> RecursiveEqualityHandler<'a> {
                         continue;
                     }
 
-                    self.left.visit_boxed_value(l);
-                    self.right.visit_boxed_value(r);
+                    // A box can hold itself
+                    if self.should_visit((l.as_ptr() as usize, 0), (r.as_ptr() as usize, 0)) {
+                        self.left.visit_boxed_value(l);
+                        self.right.visit_boxed_value(r);
+                    }
 
                     continue;
                 }
@@ -2821,8 +2928,10 @@ impl<'a> RecursiveEqualityHandler<'a> {
                         continue;
                     }
 
-                    self.left.visit_heap_allocated(l);
-                    self.right.visit_heap_allocated(r);
+                    if self.should_visit((l.as_ptr_usize(), 0), (r.as_ptr_usize(), 0)) {
+                        self.left.visit_heap_allocated(l);
+                        self.right.visit_heap_allocated(r);
+                    }
 
                     continue;
                 }

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod bignum;
 pub mod interner;
 pub mod lexer;
 pub mod parser;

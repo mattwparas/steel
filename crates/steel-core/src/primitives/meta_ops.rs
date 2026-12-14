@@ -137,7 +137,7 @@ impl MetaOperations {
             if let SteelVal::BoolV(true) = &args[0] {
                 Ok(SteelVal::Void)
             } else {
-                panic!("Value given not true!")
+                stop!(Generic => "assert!: the value given wasn't true: {}", args[0])
             }
         })
     }

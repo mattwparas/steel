@@ -290,7 +290,8 @@ enum SavedBootStep {
 /// How to make one engine again
 #[derive(Serialize, Deserialize)]
 struct SavedEngine {
-    sandbox: bool,
+    // What its code can reach outside it (`Capabilities`)
+    capabilities: u16,
     // The slots the builtin modules' values had
     builtins: SymbolMap,
     programs: Vec<SavedBootStep>,
@@ -427,8 +428,8 @@ pub(crate) struct SavedBootImage {
 }
 
 impl SavedBootImage {
-    /// The image `boot_image(sandbox, kernel_sandbox)` gives, saved
-    pub(crate) fn save(image: &BootImage, sandbox: bool, kernel_sandbox: bool) -> Result<Self> {
+    /// The image `boot_image(macros)` gives, saved
+    pub(crate) fn save(image: &BootImage, macros: Capabilities) -> Result<Self> {
         if !image.steps.is_empty() {
             stop!(Generic => "an image made from another is saved with `SavedDerivedImage`");
         }
@@ -451,7 +452,7 @@ impl SavedBootImage {
         if generated(&image.builtins) {
             stop!(Generic => "a builtin module with context functions can't be saved in a boot image");
         }
-        let kernel_record = fresh_kernel_image(kernel_sandbox)
+        let kernel_record = fresh_kernel_image(macros)
             .boot
             .clone()
             .expect("a kernel image keeps what it ran to boot");
@@ -478,7 +479,8 @@ impl SavedBootImage {
 
         let saved = SavedBootImage {
             main: SavedEngine {
-                sandbox,
+                // Its capabilities go in when an engine is made from it
+                capabilities: Capabilities::ALL.bits(),
                 builtins: image
                     .builtins
                     .virtual_machine
@@ -502,7 +504,7 @@ impl SavedBootImage {
             },
             kernel: kernel.save(),
             kernel_engine: SavedEngine {
-                sandbox: kernel_sandbox,
+                capabilities: macros.bits(),
                 builtins: kernel_builtins,
                 programs: kernel_programs,
                 plain_globals: Some(PlainGlobals::save(&kernel.engine)?),
@@ -539,7 +541,7 @@ impl SavedBootImage {
         } = self;
         process.restore()?;
 
-        let mut builtins = builtins_engine(main.sandbox, &main.builtins);
+        let mut builtins = builtins_engine(Capabilities::from_bits(main.capabilities), &main.builtins);
         let constants = restore_constants(&main.constants, &mut builtins)?;
         let mut compiler =
             Compiler::restore(main.compiler, constants.clone(), builtins.modules.clone());
@@ -901,7 +903,7 @@ impl DerivedDelta {
 
 /// Boot images kept in a directory, one file per key. The key covers what an
 /// image depends on: this executable (its bytecode format, the builtins and the
-/// layouts of what's saved), the prelude's sources, the sandbox settings, and
+/// layouts of what's saved), the prelude's sources, the capabilities macros have, and
 /// the `STEEL_*` settings, some of which change how code compiles. A file whose
 /// key or contents don't match is not used, and is replaced.
 pub(crate) struct BootImageCache {
@@ -909,7 +911,7 @@ pub(crate) struct BootImageCache {
     key: u64,
 }
 
-const MAGIC: &[u8; 8] = b"STLBOOTA";
+const MAGIC: &[u8; 8] = b"STLBOOTB";
 
 // How many images the directory keeps: each build of an executable has its own
 // (the default engine's and the pass engine's)
@@ -952,7 +954,7 @@ pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
 impl BootImageCache {
     /// The cache for these settings, or None when caching is off or there is
     /// nowhere to keep it
-    pub(crate) fn new(sandbox: bool, kernel_sandbox: bool) -> Option<Self> {
+    pub(crate) fn new(macros: Capabilities) -> Option<Self> {
         let config = crate::config::config();
         // Off unless the program asks (`Engine::enable_boot_image_cache`); the
         // setting overrides either way
@@ -963,7 +965,7 @@ impl BootImageCache {
 
         let dir = cache_dir()?;
 
-        let key = Self::key(sandbox, kernel_sandbox)?;
+        let key = Self::key(macros)?;
         Some(BootImageCache {
             path: dir.join(format!("boot-{key:016x}.img")),
             key,
@@ -975,7 +977,7 @@ impl BootImageCache {
         BootImageCache { path, key }
     }
 
-    fn key(sandbox: bool, kernel_sandbox: bool) -> Option<u64> {
+    fn key(macros: Capabilities) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
@@ -984,7 +986,7 @@ impl BootImageCache {
         exe.len().hash(&mut hasher);
         exe.modified().ok()?.hash(&mut hasher);
 
-        (sandbox, kernel_sandbox).hash(&mut hasher);
+        macros.hash(&mut hasher);
         crate::steel_vm::primitives::ALL_MODULES.hash(&mut hasher);
         crate::stdlib::PRELUDE.hash(&mut hasher);
         crate::stdlib::KERNEL.hash(&mut hasher);
@@ -1043,13 +1045,8 @@ impl BootImageCache {
 
     /// Keeps a built image. A failure to write leaves the cache as it was
     /// Keeps a built image, and gives the checksum it's kept under
-    pub(crate) fn store(
-        &self,
-        image: &BootImage,
-        sandbox: bool,
-        kernel_sandbox: bool,
-    ) -> Option<u64> {
-        let bytes = SavedBootImage::save(image, sandbox, kernel_sandbox)
+    pub(crate) fn store(&self, image: &BootImage, macros: Capabilities) -> Option<u64> {
+        let bytes = SavedBootImage::save(image, macros)
             .and_then(|saved| saved.to_bytes())
             .ok()?;
         self.write(&bytes);
@@ -1114,8 +1111,8 @@ impl BootImageCache {
 
 // An engine with the builtin modules registered, their values in the slots
 // `layout` gives them
-fn builtins_engine(sandbox: bool, layout: &SymbolMap) -> Engine {
-    let mut fresh = Engine::builtins_only(sandbox);
+fn builtins_engine(capabilities: Capabilities, layout: &SymbolMap) -> Engine {
+    let mut fresh = Engine::builtins_only(capabilities);
     let values: Vec<SteelVal> = layout
         .values()
         .iter()
@@ -1163,7 +1160,7 @@ fn undefined_slots(engine: &Engine) -> Vec<usize> {
 
 // The macro kernel's engine, made again
 fn make_kernel_engine(saved: SavedEngine, register: &dyn Fn(&mut Engine)) -> Result<Engine> {
-    let builtins = builtins_engine(saved.sandbox, &saved.builtins);
+    let builtins = builtins_engine(Capabilities::from_bits(saved.capabilities), &saved.builtins);
 
     // The transformer functions, made in another engine and put in the slots they had
     let mut scratch = builtins.deep_clone();
@@ -1278,22 +1275,22 @@ mod tests {
         if std::env::var_os("STEEL_BOOT_IMAGE_CACHE").is_some() {
             return;
         }
-        assert!(BootImageCache::new(false, Kernel::default_sandbox()).is_none());
+        assert!(BootImageCache::new(Kernel::default_capabilities()).is_none());
     }
 
     #[test]
     fn the_cache_keeps_images_and_refuses_changed_ones() {
-        let kernel_sandbox = Kernel::default_sandbox();
+        let macros = Kernel::default_capabilities();
         let dir =
             std::env::temp_dir().join(format!("steel-boot-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("boot-0000000000000001.img");
         let cache = BootImageCache::at(path.clone(), 1);
 
-        let image = Engine::build_boot_image(false, kernel_sandbox);
-        cache.store(&image, false, kernel_sandbox);
+        let image = Engine::build_boot_image(macros);
+        cache.store(&image, macros);
         let loaded = cache.load().expect("a stored image loads");
-        let mut engine = Engine::from_boot_image(&loaded);
+        let mut engine = Engine::from_boot_image(&loaded, Capabilities::ALL);
         assert_eq!(
             last(&mut engine, "(apply + (map add1 (list 1 2)))"),
             SteelVal::IntV(5)
@@ -1314,7 +1311,7 @@ mod tests {
             std::fs::write(dir.join(format!("boot-{key:016x}.img")), b"old").unwrap();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        cache.store(&image, false, kernel_sandbox);
+        cache.store(&image, macros);
         let kept = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(kept, KEPT_IMAGES);
         assert!(cache.load().is_some(), "the image just stored is kept");
@@ -1326,11 +1323,11 @@ mod tests {
     // from the image itself does
     #[test]
     fn a_saved_boot_image_makes_working_engines() {
-        let kernel_sandbox = Kernel::default_sandbox();
+        let macros = Kernel::default_capabilities();
         // Built here: the cached image may itself have been read back
         // (`STEEL_BOOT_IMAGE_ROUNDTRIP`), and one read back keeps no record to save
-        let image = Engine::build_boot_image(false, kernel_sandbox);
-        let bytes = SavedBootImage::save(&image, false, kernel_sandbox)
+        let image = Engine::build_boot_image(macros);
+        let bytes = SavedBootImage::save(&image, macros)
             .unwrap()
             .to_bytes()
             .unwrap();
@@ -1339,7 +1336,7 @@ mod tests {
         let loaded = SavedBootImage::from_bytes(&bytes).unwrap().load().unwrap();
 
         for _ in 0..2 {
-            let mut engine = Engine::from_boot_image(&loaded);
+            let mut engine = Engine::from_boot_image(&loaded, Capabilities::ALL);
             let checks: &[(&str, &str)] = &[
                 ("(+ 1 2)", "3"),
                 ("(map add1 (list 1 2 3))", "(2 3 4)"),
@@ -1376,8 +1373,8 @@ mod tests {
     // engines with the built-in passes registered, each with its own globals
     #[test]
     fn the_pass_engine_image_registers_the_passes() {
-        let kernel_sandbox = Kernel::default_sandbox();
-        let base = Engine::build_boot_image(false, kernel_sandbox);
+        let macros = Kernel::default_capabilities();
+        let base = Engine::build_boot_image(macros);
         let derived = Engine::derive_pass_image(&base).unwrap();
         let bytes = SavedDerivedImage::save(&derived, &base)
             .unwrap()
@@ -1391,7 +1388,7 @@ mod tests {
 
         // Only over the image it was made from: another process's may lay its
         // kernel out otherwise
-        let mut other = Engine::build_boot_image(false, kernel_sandbox);
+        let mut other = Engine::build_boot_image(macros);
         other.stored_as = Some(1);
         assert!(SavedDerivedImage::from_bytes(&bytes)
             .unwrap()
@@ -1399,7 +1396,7 @@ mod tests {
             .is_err());
 
         for image in [&derived, &loaded] {
-            let (mut a, results) = Engine::replay_boot_image(image);
+            let (mut a, results) = Engine::replay_boot_image(image, Capabilities::ALL);
             let passes_at = results.last().cloned().expect("the program's value");
             for (point, name) in [
                 ("anonymous-lets", "anonymous-lets"),
@@ -1415,7 +1412,7 @@ mod tests {
             }
             assert_eq!(last(&mut a, "(map add1 (list 1 2))").to_string(), "(2 3)");
 
-            let (mut b, _) = Engine::replay_boot_image(image);
+            let (mut b, _) = Engine::replay_boot_image(image, Capabilities::ALL);
             last(&mut a, "(define only-in-a 1)");
             assert!(b
                 .compile_and_run_raw_program("only-in-a".to_string())

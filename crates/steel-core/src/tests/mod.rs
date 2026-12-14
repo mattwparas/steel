@@ -8,6 +8,8 @@ mod bytevectors_from_host;
 mod compiled_shape;
 mod continuations_from_host;
 mod core_form_bindings;
+// Its hooks keep values, which only a sync build can send
+#[cfg(feature = "sync")]
 mod debugger;
 mod module_loader;
 #[cfg(all(feature = "sync", feature = "jit2"))]
@@ -16,8 +18,10 @@ mod cross_module_macros;
 mod engine_isolation;
 mod global_slot_recycler;
 mod interned_functions;
+pub(crate) mod interrupting;
 #[cfg(feature = "jit2")]
 mod code_units;
+#[cfg(feature = "jit2")]
 mod memory_census;
 #[cfg(feature = "memory-limits")]
 mod memory_limits;
@@ -40,6 +44,7 @@ mod process_state_census;
 mod runtime_functions;
 #[cfg(feature = "sync")]
 mod serialization;
+mod sandbox;
 mod steel_passes;
 
 fn generate_asserting_machine() -> Engine {
@@ -88,12 +93,14 @@ pub(crate) fn assert_script_module<T: AsRef<str> + Into<Cow<'static, str>>>(name
         .unwrap();
 }
 
+// An entry can have attributes, like `#[cfg(feature = "sync")]` for a script that needs threads
 macro_rules! test_harness_success {
-    ($($file_name:ident),* $(,)?) => {
+    ($($(#[$attr:meta])* $file_name:ident),* $(,)?) => {
         #[cfg(test)]
         mod integration_success {
             use super::*;
             $(
+                $(#[$attr])*
                 #[test]
                 fn $file_name() {
                     let script = include_str!(concat!("success/", stringify!($file_name), ".scm"));
@@ -105,11 +112,12 @@ macro_rules! test_harness_success {
 }
 
 macro_rules! test_harness_success_module {
-    ($($file_name:ident),* $(,)?) => {
+    ($($(#[$attr:meta])* $file_name:ident),* $(,)?) => {
         #[cfg(test)]
         mod integration_success_module {
             use super::*;
             $(
+                $(#[$attr])*
                 #[test]
                 fn $file_name() {
                     println!("RUNNING: {}", stringify!($file_name));
@@ -225,34 +233,61 @@ test_harness_success! {
     type_predicates_inline,
     macro_template_builtins,
     or_struct_predicate,
+    #[cfg(feature = "sync")]
     packed_mutable_structs,
+    #[cfg(feature = "sync")]
     cells_across_threads,
+    #[cfg(feature = "sync")]
     threads_stop_in_loops,
+    #[cfg(feature = "sync")]
     vectors_across_threads,
+    #[cfg(feature = "sync")]
     structs_across_threads,
+    #[cfg(feature = "sync")]
     boxes_across_threads,
+    #[cfg(feature = "sync")]
     vectors_of_many_kinds_across_threads,
+    #[cfg(feature = "sync")]
     counted_loops,
+    #[cfg(feature = "sync")]
     functions_made_while_collecting,
+    #[cfg(feature = "sync")]
     joins_while_collecting,
+    #[cfg(feature = "sync")]
     channels_while_collecting,
+    #[cfg(feature = "sync")]
     weak_boxes_while_collecting,
+    #[cfg(feature = "sync")]
     wills_while_collecting,
+    #[cfg(feature = "sync")]
     will_executors_and_weak_boxes,
+    #[cfg(feature = "sync")]
     will_executors_registered_twice,
+    #[cfg(feature = "sync")]
     will_procedures_keep_what_they_reach,
+    #[cfg(feature = "sync")]
     wills_of_counted_values_while_collecting,
+    #[cfg(feature = "sync")]
     wills_of_values_in_shared_lists,
+    #[cfg(feature = "sync")]
     wills_over_shared_structure,
+    #[cfg(feature = "sync")]
     wills_ready_together,
     continuations_kept_and_dropped,
     continuations_and_errors,
+    #[cfg(feature = "sync")]
     continuations_through_native_calls,
+    #[cfg(feature = "sync")]
     builtin_callbacks_in_tail_position,
+    #[cfg(feature = "sync")]
     cells_pending_while_collecting,
+    #[cfg(feature = "sync")]
     with_handler,
+    #[cfg(feature = "sync")]
     wills_of_values_held_twice_by_a_vector,
+    #[cfg(feature = "sync")]
     wills_of_values_in_maps_that_share,
+    #[cfg(feature = "sync")]
     wills_behind_garbage_and_weak_boxes,
     shared_values_compare_hash_and_print,
     hashing_shared_values,
@@ -263,32 +298,54 @@ test_harness_success! {
     template_names_at_use_site,
     syntax_case_template_names,
     syntax_case_patterns,
+    #[cfg(feature = "sync")]
     interrupt_runs_dynamic_wind_exits,
+    #[cfg(feature = "sync")]
     will_execute_with_nothing_else_collecting,
+    #[cfg(feature = "sync")]
     serialization_struct_types_of_one_name,
     channels_held_by_their_pair,
+    #[cfg(feature = "sync")]
     boxes_dropped_while_collecting,
+    #[cfg(feature = "sync")]
     retired_values_and_macro_expansion,
+    #[cfg(feature = "sync")]
     continuations_through_swallowing_builtins,
     rest_arguments_evaluated_once,
     continuations_and_dynamic_wind,
     continuations_reentered,
+    #[cfg(feature = "sync")]
     continuations_edge_cases,
+    #[cfg(feature = "sync")]
     values_read_while_collecting,
+    #[cfg(feature = "sync")]
     structs_of_many_kinds_across_threads,
+    #[cfg(feature = "sync")]
     vectors_reshaped_across_threads,
+    #[cfg(feature = "sync")]
     collections_with_busy_threads,
+    #[cfg(feature = "sync")]
     suspend_resume_interrupt,
+    #[cfg(feature = "sync")]
     thread_local_storage_slots,
+    #[cfg(feature = "sync")]
     values_dropped_on_other_threads,
+    #[cfg(feature = "sync")]
     threads_come_and_go,
+    #[cfg(feature = "sync")]
     swapped_values_are_released,
+    #[cfg(feature = "sync")]
     will_executors_and_cycles,
+    #[cfg(feature = "sync")]
     serialization_round_trips,
     serialization_refusals,
+    #[cfg(feature = "sync")]
     serialization_sharing_and_cycles,
+    #[cfg(feature = "sync")]
     serialization_across_threads,
+    #[cfg(feature = "sync")]
     serialization_set_globals_holding_natives,
+    #[cfg(feature = "sync")]
     parameterize_per_thread,
     closure_captures_only_what_it_uses,
     contract_signatures,
@@ -301,8 +358,10 @@ test_harness_success! {
     struct_equality,
     builtin_arguments_survive_collection,
     escaped_ellipses,
+    #[cfg(feature = "sync")]
     serialization_deep_values,
     identity_and_equality,
+    #[cfg(feature = "sync")]
     immutable_structs,
     equal_takes_two,
     jit_pair_predicate,
@@ -411,34 +470,61 @@ test_harness_success_module! {
     prefixed_require_builtin,
     macro_template_builtins,
     or_struct_predicate,
+    #[cfg(feature = "sync")]
     packed_mutable_structs,
+    #[cfg(feature = "sync")]
     cells_across_threads,
+    #[cfg(feature = "sync")]
     threads_stop_in_loops,
+    #[cfg(feature = "sync")]
     vectors_across_threads,
+    #[cfg(feature = "sync")]
     structs_across_threads,
+    #[cfg(feature = "sync")]
     boxes_across_threads,
+    #[cfg(feature = "sync")]
     vectors_of_many_kinds_across_threads,
+    #[cfg(feature = "sync")]
     counted_loops,
+    #[cfg(feature = "sync")]
     functions_made_while_collecting,
+    #[cfg(feature = "sync")]
     joins_while_collecting,
+    #[cfg(feature = "sync")]
     channels_while_collecting,
+    #[cfg(feature = "sync")]
     weak_boxes_while_collecting,
+    #[cfg(feature = "sync")]
     wills_while_collecting,
+    #[cfg(feature = "sync")]
     will_executors_and_weak_boxes,
+    #[cfg(feature = "sync")]
     will_executors_registered_twice,
+    #[cfg(feature = "sync")]
     will_procedures_keep_what_they_reach,
+    #[cfg(feature = "sync")]
     wills_of_counted_values_while_collecting,
+    #[cfg(feature = "sync")]
     wills_of_values_in_shared_lists,
+    #[cfg(feature = "sync")]
     wills_over_shared_structure,
+    #[cfg(feature = "sync")]
     wills_ready_together,
     continuations_kept_and_dropped,
     continuations_and_errors,
+    #[cfg(feature = "sync")]
     continuations_through_native_calls,
+    #[cfg(feature = "sync")]
     builtin_callbacks_in_tail_position,
+    #[cfg(feature = "sync")]
     cells_pending_while_collecting,
+    #[cfg(feature = "sync")]
     with_handler,
+    #[cfg(feature = "sync")]
     wills_of_values_held_twice_by_a_vector,
+    #[cfg(feature = "sync")]
     wills_of_values_in_maps_that_share,
+    #[cfg(feature = "sync")]
     wills_behind_garbage_and_weak_boxes,
     shared_values_compare_hash_and_print,
     hashing_shared_values,
@@ -449,32 +535,54 @@ test_harness_success_module! {
     template_names_at_use_site,
     syntax_case_template_names,
     syntax_case_patterns,
+    #[cfg(feature = "sync")]
     interrupt_runs_dynamic_wind_exits,
+    #[cfg(feature = "sync")]
     will_execute_with_nothing_else_collecting,
+    #[cfg(feature = "sync")]
     serialization_struct_types_of_one_name,
     channels_held_by_their_pair,
+    #[cfg(feature = "sync")]
     boxes_dropped_while_collecting,
+    #[cfg(feature = "sync")]
     retired_values_and_macro_expansion,
+    #[cfg(feature = "sync")]
     continuations_through_swallowing_builtins,
     rest_arguments_evaluated_once,
     continuations_and_dynamic_wind,
     continuations_reentered,
+    #[cfg(feature = "sync")]
     continuations_edge_cases,
+    #[cfg(feature = "sync")]
     values_read_while_collecting,
+    #[cfg(feature = "sync")]
     structs_of_many_kinds_across_threads,
+    #[cfg(feature = "sync")]
     vectors_reshaped_across_threads,
+    #[cfg(feature = "sync")]
     collections_with_busy_threads,
+    #[cfg(feature = "sync")]
     suspend_resume_interrupt,
+    #[cfg(feature = "sync")]
     thread_local_storage_slots,
+    #[cfg(feature = "sync")]
     values_dropped_on_other_threads,
+    #[cfg(feature = "sync")]
     threads_come_and_go,
+    #[cfg(feature = "sync")]
     swapped_values_are_released,
+    #[cfg(feature = "sync")]
     will_executors_and_cycles,
+    #[cfg(feature = "sync")]
     serialization_round_trips,
     serialization_refusals,
+    #[cfg(feature = "sync")]
     serialization_sharing_and_cycles,
+    #[cfg(feature = "sync")]
     serialization_across_threads,
+    #[cfg(feature = "sync")]
     serialization_set_globals_holding_natives,
+    #[cfg(feature = "sync")]
     parameterize_per_thread,
     closure_captures_only_what_it_uses,
     contract_signatures,
@@ -487,8 +595,10 @@ test_harness_success_module! {
     struct_equality,
     builtin_arguments_survive_collection,
     escaped_ellipses,
+    #[cfg(feature = "sync")]
     serialization_deep_values,
     identity_and_equality,
+    #[cfg(feature = "sync")]
     immutable_structs,
     equal_takes_two,
     jit_arithmetic_errors,

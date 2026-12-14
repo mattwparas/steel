@@ -1346,6 +1346,25 @@ pub struct List {
     pub scopes: crate::scopes::ScopeSetId,
 }
 
+// Dropping a deeply nested list recursed a level of the native stack per level of
+// nesting, which overflowed it for code nested tens of thousands deep. Cloning grows
+// the stack as it goes, and so does this.
+impl List {
+    /// The list's elements, taken out of it
+    pub fn into_args(mut self) -> ThinVec<ExprKind> {
+        core::mem::take(&mut self.args)
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        if self.args.iter().any(|x| !matches!(x, ExprKind::Atom(_))) {
+            let args = core::mem::take(&mut self.args);
+            crate::visitors::with_stack(|| drop(args));
+        }
+    }
+}
+
 impl PartialEq for List {
     fn eq(&self, other: &Self) -> bool {
         self.args == other.args
@@ -1406,8 +1425,9 @@ impl List {
             return;
         };
 
-        self.args.extend(l.args);
-        self.improper = l.improper;
+        let improper = l.improper;
+        self.args.extend(l.into_args());
+        self.improper = improper;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1427,7 +1447,7 @@ impl List {
             ));
         }
 
-        Ok(self.args)
+        Ok(self.into_args())
     }
 
     pub fn first_ident_mut(&mut self) -> Option<&mut InternedString> {
@@ -1648,7 +1668,7 @@ impl IntoIterator for List {
     type IntoIter = thin_vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.args.into_iter()
+        self.into_args().into_iter()
     }
 }
 
@@ -1930,7 +1950,7 @@ where
             {
                 if *datum_syntax == *DATUM_SYNTAX {
                     return Ok(ExprKind::Define(Box::new(Define::new(
-                        ExprKind::List(List::new(l.args)),
+                        ExprKind::List(List::new(l.into_args())),
                         {
                             let v = value_iter.next().ok_or_else(|| {
                                 ParseError::SyntaxError(
@@ -1957,7 +1977,8 @@ where
             // A curried signature, `((f a) b)`, is the define macro's to take apart
             let found_inner_name = Some(name_ref.clone());
 
-            let mut args = l.args.into_iter();
+            let rest = l.improper;
+            let mut args = l.into_args().into_iter();
 
             let name = args.next().ok_or_else(|| {
                 ParseError::SyntaxError(
@@ -1997,7 +2018,6 @@ where
 
             parameters_are_valid(&args, syn.span)?;
 
-            let rest = l.improper;
             let lambda = ExprKind::LambdaFunction(Box::new(LambdaFunction::new_maybe_rest(
                 args,
                 body,
@@ -2060,7 +2080,7 @@ where
             None,
         )
     })? {
-        l.args
+        l.into_args()
     } else {
         return Err(ParseError::SyntaxError(
             "let expects a list of variable bindings pairs in the second position".to_string(),
@@ -2092,7 +2112,7 @@ where
 
     for pair in let_pairs {
         if let ExprKind::List(l) = pair {
-            let pair = l.args;
+            let pair = l.into_args();
 
             if pair.len() != 2 {
                 return Err(ParseError::SyntaxError(
@@ -2136,7 +2156,7 @@ where
             None,
         )
     })? {
-        l.args
+        l.into_args()
     } else {
         return Err(ParseError::SyntaxError(
             "named let expects a list of variable bindings pairs in the second position"
@@ -2173,7 +2193,7 @@ where
 
     for pair in pairs {
         if let ExprKind::List(l) = pair {
-            let pair = l.args;
+            let pair = l.into_args();
 
             if pair.len() != 2 {
                 return Err(ParseError::SyntaxError(
@@ -2276,7 +2296,7 @@ where
         )
     })? {
         // Standard let
-        ExprKind::List(l) => l.args,
+        ExprKind::List(l) => l.into_args(),
         // Named let
         name @ ExprKind::Atom(_) => {
             must_be_identifier("the name of a let", &name, written_or(&name, syn.span))?;
@@ -2318,7 +2338,7 @@ where
 
     for pair in let_pairs {
         if let ExprKind::List(l) = pair {
-            let pair = l.args;
+            let pair = l.into_args();
 
             if pair.len() != 2 {
                 return Err(ParseError::SyntaxError(
@@ -2647,7 +2667,7 @@ fn parse_syntax_rules(syn: SyntaxObject, value: ThinVec<ExprKind>) -> Result<Exp
     value_iter.next();
 
     let syntax_vec = if let Some(ExprKind::List(l)) = value_iter.next() {
-        l.args
+        l.into_args()
     } else {
         return Err(ParseError::SyntaxError(
             "syntax-rules expects a list of new syntax forms used in the macro".to_string(),
@@ -2669,7 +2689,7 @@ fn parse_syntax_rules(syn: SyntaxObject, value: ThinVec<ExprKind>) -> Result<Exp
                 ));
             }
 
-            let mut pair_iter = l.args.into_iter();
+            let mut pair_iter = l.into_args().into_iter();
             let pair_object =
                 PatternPair::new(pair_iter.next().unwrap(), pair_iter.next().unwrap())?;
             pairs.push(pair_object);
@@ -2788,7 +2808,8 @@ pub fn parse_lambda(a: Atom, value: ThinVec<ExprKind>) -> Result<ExprKind, Parse
     let arguments = value_iter.next();
     match arguments {
         Some(ExprKind::List(l)) => {
-            let args = l.args;
+            let rest = l.improper;
+            let args = l.into_args();
 
             parameters_are_valid(&args, syn.span)?;
 
@@ -2802,8 +2823,6 @@ pub fn parse_lambda(a: Atom, value: ThinVec<ExprKind>) -> Result<ExprKind, Parse
                     SyntaxObject::default(Datum::Begin),
                 )))
             };
-
-            let rest = l.improper;
 
             Ok(ExprKind::LambdaFunction(Box::new(
                 LambdaFunction::new_maybe_rest(args, body, syn, rest),

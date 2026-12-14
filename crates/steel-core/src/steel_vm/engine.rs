@@ -1,5 +1,7 @@
 #![allow(unused)]
 
+pub use super::sandbox::Capabilities;
+
 use super::{
     builtin::{BuiltInModule, FunctionSignatureMetadata},
     primitives::{register_builtin_modules, CONSTANTS},
@@ -509,6 +511,42 @@ impl Drop for Engine {
 }
 */
 
+/// How an engine is made (`Engine::with_config`). The default is `Engine::new`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// What its code can reach outside the engine
+    pub capabilities: Capabilities,
+    /// What the code of its macros can reach while they expand: their transformers, and
+    /// the modules they require with `(require (for-syntax ...))`
+    pub macro_capabilities: Capabilities,
+    /// How many threads its code can have running at once, `None` for no limit. A limit
+    /// also keeps its macros from spawning threads, which would be out of reach of the
+    /// engine's memory budget and interrupts. Needs the `memory-limits` feature.
+    pub thread_limit: Option<usize>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            capabilities: Capabilities::ALL,
+            macro_capabilities: Kernel::default_capabilities(),
+            thread_limit: None,
+        }
+    }
+}
+
+impl EngineConfig {
+    /// `Engine::new_sandboxed`'s: nothing outside the engine, for its code or its macros,
+    /// and 64 threads at once. Each thread has a stack the memory limit doesn't count.
+    pub fn sandboxed() -> Self {
+        Self {
+            capabilities: Capabilities::NONE,
+            macro_capabilities: Capabilities::NONE,
+            thread_limit: Some(64),
+        }
+    }
+}
+
 impl Clone for Engine {
     fn clone(&self) -> Self {
         let mut virtual_machine = self.virtual_machine.clone();
@@ -526,6 +564,7 @@ impl Clone for Engine {
             if let Some(budget) = &self.virtual_machine.memory_budget {
                 if let Ok(own) = Self::new_memory_budget(budget.limit()) {
                     virtual_machine.memory_budget = Some(own);
+                    virtual_machine.charge_stacks();
                 }
             }
         }
@@ -538,6 +577,7 @@ impl Clone for Engine {
             thread: std::thread::current(),
             thread_state_manager: virtual_machine.synchronizer.state.clone(),
             forked_thread_handle: None,
+            finished: None,
             result: Default::default(),
         }
         .into_steelval()
@@ -796,44 +836,50 @@ pub(crate) fn boot_image_cache_requested() -> Option<&'static Option<PathBuf>> {
     BOOT_IMAGE_CACHE.get()
 }
 
-// One boot image for each (engine sandbox, kernel sandbox), made the first time
-// an engine needs it
-#[cfg(feature = "sync")]
-fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
+// One boot image for each set of capabilities macros have, made the first time an
+// engine needs it. Programs' capabilities are put in when an engine is made from it.
+fn boot_image(macros: Capabilities) -> Arc<BootImage> {
+    #[cfg(feature = "sync")]
     steel_parser::process_state! {
         #[state(Remade)]
-        static IMAGES: [OnceCell<Arc<BootImage>>; 4] = [
-            OnceCell::new(),
-            OnceCell::new(),
-            OnceCell::new(),
-            OnceCell::new(),
-        ];
+        static IMAGES: std::sync::Mutex<Vec<(Capabilities, Arc<BootImage>)>> =
+            std::sync::Mutex::new(Vec::new());
     }
-
-    IMAGES[(sandbox as usize) * 2 + kernel_sandbox as usize]
-        .get_or_init(|| Arc::new(Engine::unscoped_boot_image(sandbox, kernel_sandbox)))
-        .clone()
-}
-
-#[cfg(not(feature = "sync"))]
-fn boot_image(sandbox: bool, kernel_sandbox: bool) -> Arc<BootImage> {
+    #[cfg(not(feature = "sync"))]
     steel_parser::process_state! {
         #[state(Remade)]
         thread_local! {
-            static IMAGES: core::cell::RefCell<[Option<Arc<BootImage>>; 4]> =
-                const { core::cell::RefCell::new([None, None, None, None]) };
+            static IMAGES: core::cell::RefCell<Vec<(Capabilities, Arc<BootImage>)>> =
+                const { core::cell::RefCell::new(Vec::new()) };
         }
     }
-
-    let index = (sandbox as usize) * 2 + kernel_sandbox as usize;
-    if let Some(image) = IMAGES.with(|images| images.borrow()[index].clone()) {
+    let find = |images: &[(Capabilities, Arc<BootImage>)]| {
+        images
+            .iter()
+            .find(|(made_for, _)| *made_for == macros)
+            .map(|(_, image)| image.clone())
+    };
+    #[cfg(feature = "sync")]
+    let found = find(&IMAGES.lock().unwrap());
+    #[cfg(not(feature = "sync"))]
+    let found = IMAGES.with(|images| find(&images.borrow()));
+    if let Some(image) = found {
         return image;
     }
-    let image = Arc::new(Engine::unscoped_boot_image(sandbox, kernel_sandbox));
-    IMAGES.with(|images| images.borrow_mut()[index] = Some(image.clone()));
-    image
+    // Made outside the lock: making one makes engines, which can want another
+    let image = Arc::new(Engine::unscoped_boot_image(macros));
+    let mut keep = |images: &mut Vec<(Capabilities, Arc<BootImage>)>| match find(images) {
+        Some(first) => first,
+        None => {
+            images.push((macros, image.clone()));
+            image.clone()
+        }
+    };
+    #[cfg(feature = "sync")]
+    return keep(&mut IMAGES.lock().unwrap());
+    #[cfg(not(feature = "sync"))]
+    return IMAGES.with(|images| keep(&mut images.borrow_mut()));
 }
-
 
 impl Engine {
     pub fn engine_id(&self) -> EngineId {
@@ -902,7 +948,7 @@ impl Engine {
     /// Has access to primitives and syntax rules, but will not defer to a child
     /// kernel in the compiler
     // An engine with only the builtin modules registered, as a kernel image starts
-    fn builtins_only(sandbox: bool) -> Self {
+    fn builtins_only(capabilities: Capabilities) -> Self {
         let sources = Sources::new();
         let modules = ModuleContainer::with_expected_capacity();
 
@@ -923,17 +969,18 @@ impl Engine {
         time!(
             "engine-creation",
             "Registering builtin modules",
-            register_builtin_modules(&mut vm, sandbox)
+            register_builtin_modules(&mut vm)
         );
+        super::sandbox::restrict(&mut vm, capabilities);
 
         vm
     }
 
-    pub(crate) fn new_kernel(sandbox: bool) -> Self {
+    pub(crate) fn new_kernel(capabilities: Capabilities) -> Self {
         log::debug!(target:"kernel", "Instantiating a new kernel");
         #[cfg(feature = "profiling")]
         let mut total_time = crate::time::Instant::now();
-        let mut vm = Self::builtins_only(sandbox);
+        let mut vm = Self::builtins_only(capabilities);
         // Macros run in this engine's copies, and the jit leaves them alone
         vm.virtual_machine.compiler.write().jit = false;
 
@@ -1020,7 +1067,8 @@ impl Engine {
             .set_module_loader(Some(std::sync::Arc::new(loader)));
     }
 
-    /// Goes back to finding required modules on the disk.
+    /// Goes back to finding required modules on the disk, or for a sandboxed engine to
+    /// finding only the named ones.
     pub fn clear_module_loader(&mut self) {
         self.virtual_machine.compiler.write().set_module_loader(None);
     }
@@ -1078,7 +1126,7 @@ impl Engine {
     /// Function to access a kernel level execution environment
     /// Has access to primitives and syntax rules, but will not defer to a child
     /// kernel in the compiler
-    pub(crate) fn new_bootstrap_kernel(sandbox: bool) -> Self {
+    pub(crate) fn new_bootstrap_kernel(capabilities: Capabilities) -> Self {
         // If the interner has already been initialized, it most likely means that either:
         // 1) Tests are being run
         // 2) The parser was used in a standalone fashion, somewhere, which invalidates the bootstrap
@@ -1088,13 +1136,13 @@ impl Engine {
         // however given that its a huge chore to pass around the interner everywhere there are strings,
         // its probably inevitable we have that.
         if get_interner().is_some() {
-            return Engine::new_kernel(sandbox);
+            return Engine::new_kernel(capabilities);
         }
 
         intern_modules();
 
         if matches!(option_env!("STEEL_BOOTSTRAP"), Some("false") | None) {
-            let mut vm = Engine::new_kernel(sandbox);
+            let mut vm = Engine::new_kernel(capabilities);
 
             // let sources = vm.sources.clone();
 
@@ -1145,7 +1193,7 @@ impl Engine {
 
         //     vm
         // } else {
-        let mut vm = Engine::new_kernel(sandbox);
+        let mut vm = Engine::new_kernel(capabilities);
 
         // let sources = vm.sources.clone();
 
@@ -1653,7 +1701,7 @@ impl Engine {
     pub fn new_base() -> Self {
         let mut vm = Engine::new_raw();
         // Embed any primitives that we want to use
-        register_builtin_modules(&mut vm, false);
+        register_builtin_modules(&mut vm);
 
         vm.compile_and_run_raw_program(crate::steel_vm::primitives::ALL_MODULES)
             .unwrap();
@@ -1676,12 +1724,56 @@ impl Engine {
         self
     }
 
+    /// An engine whose code can't reach outside it: no files, processes, network,
+    /// environment variables, dylibs or engines of its own, in its macros too, and
+    /// `require` finds only builtin and registered modules (or what a module loader set
+    /// with `set_module_loader` gives). What each builtin module keeps is in
+    /// `steel_vm/sandbox.rs`; what the host registers is the host's call.
+    ///
+    /// The sandbox doesn't limit time or memory. With the `memory-limits` feature it limits
+    /// threads: 64 at once, and none from macros; without it, threads aren't limited. For
+    /// the rest, see `set_memory_limit`, `set_thread_limit` and `ThreadStateController::interrupt`
+    /// (`get_thread_state_controller`): a second interrupt goes past the handlers of
+    /// code that catches the first.
+    ///
+    /// The limits hold while the engine runs code. A value it returns can share its parts, so
+    /// formatting it with `{:?}` or `Display` in the host can take far more time and memory
+    /// than it holds: print it with `value->string` in the engine instead.
+    ///
+    /// It's `Engine::with_config(EngineConfig::sandboxed())`; to let it reach some of the
+    /// outside, give it more `Capabilities`.
     #[inline]
     pub fn new_sandboxed() -> Self {
-        let mut engine = Self::booted(true, Kernel::default_sandbox());
+        Self::with_config(EngineConfig::sandboxed())
+    }
 
-        // Block dylib loading for sandboxed instances
-        engine.disallow_dylib_loading();
+    /// An engine made as `config` says
+    ///
+    /// ```
+    /// # extern crate steel;
+    /// # use steel::steel_vm::engine::{Capabilities, Engine, EngineConfig};
+    /// // A sandboxed engine that can read and write files
+    /// let mut vm = Engine::with_config(EngineConfig {
+    ///     capabilities: Capabilities::FILES,
+    ///     ..EngineConfig::sandboxed()
+    /// });
+    /// vm.run(r#"(+ 1 2 3)"#).unwrap();
+    /// ```
+    pub fn with_config(config: EngineConfig) -> Self {
+        let mut engine = Self::booted(config.capabilities, config.macro_capabilities);
+
+        // Requires are the compiler's
+        if !config.capabilities.contains(Capabilities::FILES) {
+            engine.virtual_machine.compiler.write().forbid_file_requires();
+        }
+
+        #[cfg(feature = "memory-limits")]
+        if config.thread_limit.is_some() {
+            engine.set_thread_limit(config.thread_limit);
+            if let Some(kernel) = &engine.virtual_machine.compiler.read().kernel {
+                kernel.engine.virtual_machine.threads.set_limit(Some(0));
+            }
+        }
 
         engine
     }
@@ -1848,7 +1940,10 @@ impl Engine {
     ) -> core::result::Result<(), steel_alloc::BudgetError> {
         match &self.virtual_machine.memory_budget {
             Some(budget) => budget.set_limit(limit),
-            None => self.virtual_machine.memory_budget = Some(Self::new_memory_budget(limit)?),
+            None => {
+                self.virtual_machine.memory_budget = Some(Self::new_memory_budget(limit)?);
+                self.virtual_machine.charge_stacks();
+            }
         }
         Ok(())
     }
@@ -1896,7 +1991,9 @@ impl Engine {
         self.virtual_machine.threads.running()
     }
 
-    // Runs `f` charged to the engine's memory budget, if it has one
+    // Runs `f`, a compile, charged to the engine's memory budget if it has one, and
+    // stopped by the engine's interrupts. Macros run in the kernel's engine, which the
+    // interrupts reach too, and `resume` with them.
     fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
         #[cfg(feature = "memory-limits")]
         let _scope = self
@@ -1904,6 +2001,10 @@ impl Engine {
             .memory_budget
             .as_ref()
             .map(steel_alloc::Budget::scope);
+        let _compiling = crate::steel_vm::vm::CompileGuard::enter(
+            self.get_thread_state_controller(),
+            &self.virtual_machine.compiler,
+        );
         f()
     }
 
@@ -2061,13 +2162,14 @@ impl Engine {
     /// vm.run(r#"(+ 1 2 3)"#).unwrap();
     /// ```
     pub fn new() -> Self {
-        Self::booted(false, Kernel::default_sandbox())
+        Self::with_config(EngineConfig::default())
     }
 
     /// Like [`Engine::new`], but macros can do what programs can while they expand. Their
     /// transformers, and the modules they require with `(require (for-syntax ...))`, can use
-    /// the file system, processes and the network. Otherwise those raise an error when
-    /// macros call them, and macros can still read environment variables.
+    /// the file system, processes, the network and environment variables. Otherwise
+    /// macros run under the same policy as a sandboxed engine (`new_sandboxed`).
+    /// It's `Engine::with_config` with `macro_capabilities: Capabilities::ALL`.
     ///
     /// ```
     /// # extern crate steel;
@@ -2076,7 +2178,10 @@ impl Engine {
     /// vm.run(r#"(+ 1 2 3)"#).unwrap();
     /// ```
     pub fn new_with_unsandboxed_macros() -> Self {
-        Self::booted(false, false)
+        Self::with_config(EngineConfig {
+            macro_capabilities: Capabilities::ALL,
+            ..EngineConfig::default()
+        })
     }
 
     /// Lets the modules that macros require with `(require (for-syntax ...))` use the
@@ -2113,7 +2218,7 @@ impl Engine {
 
     // An engine with the prelude loaded: `sandbox` for the engine's builtins,
     // `kernel_sandbox` for its macros'
-    fn booted(sandbox: bool, kernel_sandbox: bool) -> Self {
+    fn booted(capabilities: Capabilities, macros: Capabilities) -> Self {
         #[cfg(all(feature = "sync", feature = "biased", not(feature = "triomphe")))]
         {
             steel_rc::register_thread();
@@ -2126,11 +2231,11 @@ impl Engine {
         // passes' engine, with `STEEL_PASSES_ON_PRELUDE`) can't wait for it
         let building = BUILDING_BOOT_IMAGE.with(|x| x.get());
         let engine = if crate::config::config().boot_image && !building {
-            let image = boot_image(sandbox, kernel_sandbox);
-            Self::prepare_cached_pass_image(sandbox, kernel_sandbox);
-            Self::from_boot_image(&image)
+            let image = boot_image(macros);
+            Self::prepare_cached_pass_image(macros);
+            Self::from_boot_image(&image, capabilities)
         } else {
-            Self::booting(sandbox, kernel_sandbox, true).0
+            Self::booting(capabilities, macros, true).0
         };
 
         #[cfg(feature = "profiling")]
@@ -2145,11 +2250,11 @@ impl Engine {
     // sharing that image's functions, which the jit leaves alone, so they're
     // compiled for this engine.
     fn booting(
-        sandbox: bool,
-        kernel_sandbox: bool,
+        capabilities: Capabilities,
+        macros: Capabilities,
         own_stdlib: bool,
     ) -> (Self, Executable, Vec<(usize, Gc<ByteCodeLambda>)>) {
-        let mut engine = fresh_kernel_image(sandbox);
+        let mut engine = fresh_kernel_image(capabilities);
         if own_stdlib {
             let record = engine.boot.clone().expect("a kernel image keeps what it ran to boot");
             let mut own = record.builtins.deep_clone();
@@ -2159,7 +2264,7 @@ impl Engine {
             engine = own;
         }
         engine.virtual_machine.compiler.write().jit = true;
-        engine.virtual_machine.compiler.write().kernel = Some(Kernel::with_sandbox(kernel_sandbox));
+        engine.virtual_machine.compiler.write().kernel = Some(Kernel::with_capabilities(macros));
 
         let mut closures = Vec::new();
         let prelude = crate::compiler::passes::steel_passes::with_rust_passes(|| {
@@ -2178,21 +2283,22 @@ impl Engine {
     // A boot image from the cache, or built and kept there
     // The image outlives every engine, so no engine's memory budget pays for
     // it, whichever engine happens to need it first
-    fn unscoped_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
-        crate::memory::unscoped(|| Self::cached_boot_image(sandbox, kernel_sandbox))
+    fn unscoped_boot_image(macros: Capabilities) -> BootImage {
+        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
+        crate::memory::unscoped(|| Self::cached_boot_image(macros))
     }
 
-    fn cached_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
-        let Some(cache) = boot_image::BootImageCache::new(sandbox, kernel_sandbox) else {
-            return Self::checked_boot_image(sandbox, kernel_sandbox);
+    fn cached_boot_image(macros: Capabilities) -> BootImage {
+        let Some(cache) = boot_image::BootImageCache::new(macros) else {
+            return Self::checked_boot_image(macros);
         };
         if let Some(image) = cache.load() {
             #[cfg(test)]
             IMAGES_READ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return image;
         }
-        let mut image = Self::build_boot_image(sandbox, kernel_sandbox);
-        image.stored_as = cache.store(&image, sandbox, kernel_sandbox);
+        let mut image = Self::build_boot_image(macros);
+        image.stored_as = cache.store(&image, macros);
         image
     }
 
@@ -2200,20 +2306,20 @@ impl Engine {
     // the default one, before any program: scopes made after the default image
     // are numbered in the order they're made, and a saved image's have to be
     // free in the process that reads it
-    fn prepare_cached_pass_image(sandbox: bool, kernel_sandbox: bool) {
+    fn prepare_cached_pass_image(macros: Capabilities) {
         steel_parser::process_state! {
             #[state(PerCompile, local)]
             thread_local! {
                 static CHECKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
             }
         }
-        if (sandbox, kernel_sandbox) != (false, Kernel::default_sandbox())
+        if macros != Kernel::default_capabilities()
             || CHECKED.with(|checked| checked.replace(true))
         {
             return;
         }
         if crate::compiler::passes::steel_passes::SteelPasses::builtin_engine_wanted()
-            && boot_image::BootImageCache::new(sandbox, kernel_sandbox).is_some()
+            && boot_image::BootImageCache::new(macros).is_some()
         {
             let _ = PREPARING_PASS_IMAGE.with(|preparing| {
                 preparing.set(true);
@@ -2228,9 +2334,9 @@ impl Engine {
     // when made before any program (`prepare_cached_pass_image`): the scopes
     // saved with it are numbered in the order they were made
     fn cached_pass_image() -> Result<BootImage> {
-        let (sandbox, kernel_sandbox) = (false, Kernel::default_sandbox());
-        let base = boot_image(sandbox, kernel_sandbox);
-        let cache = boot_image::BootImageCache::new(sandbox, kernel_sandbox)
+        let macros = Kernel::default_capabilities();
+        let base = boot_image(macros);
+        let cache = boot_image::BootImageCache::new(macros)
             .map(|cache| cache.derived("passes"));
         if let Some(image) = cache.as_ref().and_then(|cache| cache.load_derived(&base)) {
             #[cfg(test)]
@@ -2258,14 +2364,14 @@ impl Engine {
     }
 
     // A boot image, saved and read back first with `STEEL_BOOT_IMAGE_ROUNDTRIP`
-    fn checked_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
-        let image = Self::build_boot_image(sandbox, kernel_sandbox);
+    fn checked_boot_image(macros: Capabilities) -> BootImage {
+        let image = Self::build_boot_image(macros);
         if !crate::config::config().boot_image_roundtrip {
             return image;
         }
 
         let start = std::time::Instant::now();
-        let bytes = boot_image::SavedBootImage::save(&image, sandbox, kernel_sandbox)
+        let bytes = boot_image::SavedBootImage::save(&image, macros)
             .and_then(|saved| saved.to_bytes())
             .expect("saving the boot image");
         let saved_at = start.elapsed();
@@ -2281,7 +2387,7 @@ impl Engine {
         loaded
     }
 
-    fn build_boot_image(sandbox: bool, kernel_sandbox: bool) -> BootImage {
+    fn build_boot_image(macros: Capabilities) -> BootImage {
         use crate::parser::expand_visitor::ThreadExpanderState;
 
         struct Building(bool);
@@ -2296,7 +2402,7 @@ impl Engine {
 
         let foreign_before = ThreadExpanderState::foreign_expansions();
         let (booted, prelude, prelude_closures) =
-            crate::parser::kernel::recording_kernels(|| Self::booting(sandbox, kernel_sandbox, false));
+            crate::parser::kernel::recording_kernels(|| Self::booting(Capabilities::ALL, macros, false));
         let kernel_steps = booted
             .virtual_machine
             .compiler
@@ -2354,7 +2460,7 @@ impl Engine {
             Ok(image) => image,
             Err(e) => return Some(Err(e)),
         };
-        let (engine, results) = Self::replay_boot_image(&image);
+        let (engine, results) = Self::replay_boot_image(&image, Capabilities::ALL);
         Some(
             results
                 .last()
@@ -2377,7 +2483,7 @@ impl Engine {
         let _in_pass_engine = crate::compiler::passes::steel_passes::InPassEngine::enter();
         let _no_module_cache = crate::compiler::module_cache::pause();
         let foreign_before = ThreadExpanderState::foreign_expansions();
-        let (mut engine, _) = Self::replay_boot_image(base);
+        let (mut engine, _) = Self::replay_boot_image(base, Capabilities::ALL);
         // Compiling the passes runs phase 1 code in the kernel's engine
         if let Some(kernel) = engine.virtual_machine.compiler.write().kernel.as_mut() {
             kernel.engine.virtual_machine.recording.start();
@@ -2450,12 +2556,12 @@ impl Engine {
 
     // An engine from the boot image: its own copy of the booted compiler and
     // kernel, and its own values from running the prelude's programs again
-    fn from_boot_image(image: &BootImage) -> Self {
-        Self::replay_boot_image(image).0
+    fn from_boot_image(image: &BootImage, capabilities: Capabilities) -> Self {
+        Self::replay_boot_image(image, capabilities).0
     }
 
     // `from_boot_image`, with what the last program returned
-    fn replay_boot_image(image: &BootImage) -> (Self, Vec<SteelVal>) {
+    fn replay_boot_image(image: &BootImage, capabilities: Capabilities) -> (Self, Vec<SteelVal>) {
         let _no_module_cache = crate::compiler::module_cache::pause();
         // The thread that made the image has compiled the prelude; this one may not have
         for expander in &image.expander {
@@ -2463,6 +2569,9 @@ impl Engine {
         }
 
         let mut engine = image.builtins.deep_clone();
+        // Before the programs read them: the image has every capability's builtins, in the
+        // same slots as any engine's
+        super::sandbox::restrict(&mut engine, capabilities);
 
         // What a compile analysed is read only by that compile, and the image's
         // compilers still hold the prelude's (MBs), which each engine would copy
@@ -2628,10 +2737,6 @@ impl Engine {
             .add_search_directory(dir)
     }
 
-    pub fn with_interrupted(&mut self, interrupted: Arc<AtomicBool>) {
-        self.virtual_machine.with_interrupted(interrupted);
-    }
-
     /// Sets the mode of a compiler pass written in Steel, `*` for every pass
     /// (see compiler/passes/steel_passes.rs)
     pub(crate) fn set_compiler_pass_mode(
@@ -2779,6 +2884,17 @@ impl Engine {
         );
 
         self
+    }
+
+    /// Puts `module` in place of the builtin module of its name, in the slot code already
+    /// compiled reads it from
+    pub(crate) fn replace_module(&mut self, module: BuiltInModule) {
+        self.modules.insert(module.name(), module.clone());
+        let global = module.unreadable_name();
+        let value = module.into_steelval().unwrap();
+        if self.update_value(global.as_str(), value.clone()).is_none() {
+            self.register_value(global.as_str(), value);
+        }
     }
 
     #[cfg(feature = "dylibs")]
@@ -4147,61 +4263,41 @@ mod resolver_tests {
         );
     }
 
+    // Jitted, so the interrupt has to kick it out of native code. It conses, which the jit
+    // inlines, so how much it allocated shows it's running.
+    #[cfg(feature = "memory-limits")]
     #[test]
     fn interrupt_reaches_a_loop_that_calls_nothing() {
+        use crate::tests::interrupting::interrupted_allocating;
         let mut engine = Engine::new();
-        let controller = engine.get_thread_state_controller();
-        engine.run("(define (spin n) (spin (+ n 1)))").unwrap();
-
-        let interrupter = std::thread::spawn({
-            let controller = controller.clone();
-            move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                controller.interrupt();
-            }
-        });
-        let err = engine
-            .run("(spin 0)")
-            .expect_err("the loop only ends by being interrupted");
-        assert!(err.to_string().contains("Interrupted"), "got: {}", err);
-        interrupter.join().unwrap();
-
-        // Still interrupted, so the next run is stopped as it starts.
-        assert!(engine.run("(spin 0)").is_err());
-
-        controller.resume();
-        assert!(engine.run("(+ 1 2)").is_ok());
-    }
-
-    #[test]
-    fn interrupts_come_and_go() {
-        let mut engine = Engine::new();
-        let controller = engine.get_thread_state_controller();
         engine
             .run(
-                "(define (spin n) (spin (+ n 1)))
-                 (define (ping n) (pong (+ n 1)))
+                "(define (spin n acc stop) (if (= n stop) acc (spin (+ n 1) (cons n acc) stop)))
+                 (spin 0 '() 100000)
+                 (#%jit-drain)",
+            )
+            .unwrap();
+        interrupted_allocating(&mut engine, "(spin 0 '() -1)");
+    }
+
+    // Each loop interrupts itself partway through, then the engine runs again
+    #[test]
+    fn interrupts_come_and_go() {
+        use crate::tests::interrupting::{interrupted, interruptible};
+        let mut engine = Engine::new();
+        interruptible(&mut engine);
+        engine
+            .run(
+                "(define (spin n) (when (= n 100000) (interrupt!)) (spin (+ n 1)))
+                 (define (ping n) (when (= n 100000) (interrupt!)) (pong (+ n 1)))
                  (define (pong n) (ping (+ n 1)))
                  (define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
-                 (define (recurse) (fib 20) (recurse))",
+                 (define (recurse k) (when (= k 20) (interrupt!)) (fib 20) (recurse (+ k 1)))",
             )
             .unwrap();
 
-        for program in ["(spin 0)", "(ping 0)", "(recurse)", "(spin 0)", "(ping 0)"] {
-            let interrupter = std::thread::spawn({
-                let controller = controller.clone();
-                move || {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    controller.interrupt();
-                }
-            });
-            let err = engine
-                .run(program)
-                .expect_err("the loop only ends by being interrupted");
-            assert!(err.to_string().contains("Interrupted"), "got: {}", err);
-            interrupter.join().unwrap();
-
-            controller.resume();
+        for program in ["(spin 0)", "(ping 0)", "(recurse 0)", "(spin 0)", "(ping 0)"] {
+            interrupted(&mut engine, program);
             assert!(engine.run("(fib 15)").is_ok());
         }
     }
@@ -4292,11 +4388,11 @@ mod kernel_replay_check {
     #[test]
     fn replaying_the_kernel_engine_gives_its_globals() {
         // Built here: the cached image may have been read back, and keep no record
-        let image = Engine::build_boot_image(false, Kernel::default_sandbox());
+        let image = Engine::build_boot_image(Kernel::default_capabilities());
         let booted = image.booted.virtual_machine.compiler.read();
         let kernel = booted.kernel.as_ref().unwrap();
 
-        let record = fresh_kernel_image(Kernel::default_sandbox())
+        let record = fresh_kernel_image(Kernel::default_capabilities())
             .boot
             .clone()
             .unwrap();

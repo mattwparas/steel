@@ -296,7 +296,9 @@ impl ConstantMap {
         // Deeply nested data is kept whole, as sharing each part of it would take time
         // quadratic in how deep it is
         if nested_deeper_than(&val, 512) {
-            let val = self.intern_symbols(val);
+            let val = self
+                .intern_symbols_checking(val, None)
+                .expect("only limit checks fail");
             let idx = self.map.write().get(&val).copied();
             return idx.unwrap_or_else(|| self.add(val));
         }
@@ -322,177 +324,61 @@ impl ConstantMap {
 
     /// A datum from syntax, with each symbol the interned one under the name the code
     /// gave it, without a module's prefix. `None` when nothing changes.
-    pub(crate) fn written_symbols(&mut self, value: &SteelVal) -> Option<SteelVal> {
+    pub(crate) fn written_symbols(&mut self, value: &SteelVal) -> Result<Option<SteelVal>> {
         use crate::compiler::modules::{MANGLER_PREFIX, MANGLER_SEPARATOR};
-        use crate::gc::Gc;
+        use crate::rvals::rebuild::{rebuild, Part};
 
-        match value {
-            SteelVal::SymbolV(name) => {
-                let written = match name.as_str().find(MANGLER_SEPARATOR) {
-                    Some(i) if name.starts_with(MANGLER_PREFIX) => {
-                        &name.as_str()[i + MANGLER_SEPARATOR.len()..]
+        let part = |value: &SteelVal| {
+            Ok(match value {
+                SteelVal::SymbolV(name) => {
+                    let written = match name.as_str().find(MANGLER_SEPARATOR) {
+                        Some(i) if name.starts_with(MANGLER_PREFIX) => {
+                            &name.as_str()[i + MANGLER_SEPARATOR.len()..]
+                        }
+                        _ => name.as_str(),
+                    };
+
+                    let index = self.add_or_get(SteelVal::SymbolV(written.into()));
+                    let interned = self.get(index);
+
+                    match interned.ptr_eq(value) {
+                        true => Part::Keep,
+                        false => Part::Replace(interned),
                     }
-                    _ => name.as_str(),
-                };
-
-                let index = self.add_or_get(SteelVal::SymbolV(written.into()));
-                let interned = self.get(index);
-
-                (!interned.ptr_eq(value)).then_some(interned)
-            }
-            SteelVal::ListV(l) => {
-                let changed: Vec<Option<SteelVal>> =
-                    l.iter().map(|x| self.written_symbols(x)).collect();
-
-                changed.iter().any(Option::is_some).then(|| {
-                    SteelVal::ListV(
-                        l.iter()
-                            .zip(changed)
-                            .map(|(old, new)| new.unwrap_or_else(|| old.clone()))
-                            .collect(),
-                    )
-                })
-            }
-            // Along the cdrs in a loop, which is as long as the list
-            SteelVal::Pair(_) => {
-                let mut changed = false;
-                let mut elements = Vec::new();
-                let mut rest = value.clone();
-
-                while let SteelVal::Pair(pair) = &rest {
-                    let car = self.written_symbols(pair.car_ref());
-                    changed |= car.is_some();
-                    elements.push(car.unwrap_or_else(|| pair.car()));
-                    let cdr = pair.cdr();
-                    rest = cdr;
                 }
-
-                let tail = match self.written_symbols(&rest) {
-                    Some(tail) => {
-                        changed = true;
-                        tail
-                    }
-                    None => rest,
-                };
-
-                changed.then(|| {
-                    elements.into_iter().rev().fold(tail, |cdr, car| {
-                        crate::values::lists::Pair::cons(car, cdr).into()
-                    })
-                })
-            }
-            SteelVal::VectorV(v) => {
-                let changed: Vec<Option<SteelVal>> =
-                    v.iter().map(|x| self.written_symbols(x)).collect();
-
-                changed.iter().any(Option::is_some).then(|| {
-                    SteelVal::VectorV(
-                        Gc::new(
-                            v.iter()
-                                .zip(changed)
-                                .map(|(old, new)| new.unwrap_or_else(|| old.clone()))
-                                .collect::<crate::values::Vector<_>>(),
-                        )
-                        .into(),
-                    )
-                })
-            }
-            _ => None,
-        }
+                SteelVal::ListV(_) | SteelVal::Pair(_) | SteelVal::VectorV(_) => Part::Elements,
+                _ => Part::Keep,
+            })
+        };
+        rebuild(value, Some("syntax->datum"), part, |_, new| new)
     }
 
     /// `value` with each symbol in it, including in lists, vectors and hash
     /// maps, replaced by the interned one. Symbols are `eq?` only when they are
     /// the same object, so a symbol made at runtime has to come from here to be
     /// `eq?` to the same symbol written in the program.
-    pub fn intern_symbols(&mut self, value: SteelVal) -> SteelVal {
-        use crate::gc::Gc;
+    pub fn intern_symbols(&mut self, value: SteelVal) -> Result<SteelVal> {
+        self.intern_symbols_checking(value, Some("interning symbols"))
+    }
 
-        // What's left to do, last first, and what's done: the values interned so far, the
-        // last of them a container's when it's built
-        enum Task {
-            Visit(SteelVal),
-            List(usize),
-            // The cars, then the tail
-            Pairs(usize),
-            Vector(usize),
-            // The keys and values, each key before its value
-            HashMap(usize),
-        }
+    // With `doing`, checking the limits as it goes
+    fn intern_symbols_checking(&mut self, value: SteelVal, doing: Option<&str>) -> Result<SteelVal> {
+        use crate::rvals::rebuild::{rebuild, Part};
 
-        let mut tasks = vec![Task::Visit(value)];
-        let mut done: Vec<SteelVal> = Vec::new();
-
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Visit(value) => match value {
-                    SteelVal::SymbolV(_) => {
-                        let idx = self.add_or_get(value);
-                        done.push(self.get(idx));
-                    }
-                    SteelVal::ListV(l) => {
-                        tasks.push(Task::List(l.len()));
-                        let items = l.iter().cloned().collect::<Vec<_>>();
-                        tasks.extend(items.into_iter().rev().map(Task::Visit));
-                    }
-                    SteelVal::Pair(_) => {
-                        let mut cars = Vec::new();
-                        let mut rest = value;
-
-                        while let SteelVal::Pair(pair) = &rest {
-                            cars.push(pair.car());
-                            let cdr = pair.cdr();
-                            rest = cdr;
-                        }
-
-                        tasks.push(Task::Pairs(cars.len()));
-                        tasks.push(Task::Visit(rest));
-                        tasks.extend(cars.into_iter().rev().map(Task::Visit));
-                    }
-                    SteelVal::VectorV(v) => {
-                        tasks.push(Task::Vector(v.len()));
-                        tasks.extend(v.iter().rev().cloned().map(Task::Visit));
-                    }
-                    SteelVal::HashMapV(m) => {
-                        tasks.push(Task::HashMap(m.len()));
-                        let entries = m.iter().collect::<Vec<_>>();
-                        for (k, v) in entries.into_iter().rev() {
-                            tasks.push(Task::Visit(v.clone()));
-                            tasks.push(Task::Visit(k.clone()));
-                        }
-                    }
-                    other => done.push(other),
-                },
-                Task::List(n) => {
-                    let items = done.split_off(done.len() - n);
-                    done.push(SteelVal::ListV(items.into_iter().collect()));
+        let part = |value: &SteelVal| {
+            Ok(match value {
+                SteelVal::SymbolV(_) => {
+                    let idx = self.add_or_get(value.clone());
+                    Part::Replace(self.get(idx))
                 }
-                Task::Pairs(n) => {
-                    let tail = done.pop().unwrap();
-                    let cars = done.split_off(done.len() - n);
-                    done.push(cars.into_iter().rev().fold(tail, |cdr, car| {
-                        crate::values::lists::Pair::cons(car, cdr).into()
-                    }));
-                }
-                Task::Vector(n) => {
-                    let items = done.split_off(done.len() - n);
-                    done.push(SteelVal::VectorV(
-                        Gc::new(items.into_iter().collect::<crate::values::Vector<_>>()).into(),
-                    ));
-                }
-                Task::HashMap(n) => {
-                    let items = done.split_off(done.len() - 2 * n);
-                    let mut items = items.into_iter();
-                    let mut map = crate::values::HashMap::new();
-                    while let (Some(k), Some(v)) = (items.next(), items.next()) {
-                        map.insert(k, v);
-                    }
-                    done.push(SteelVal::HashMapV(Gc::new(map).into()));
-                }
-            }
-        }
-
-        done.pop().unwrap()
+                SteelVal::ListV(_)
+                | SteelVal::Pair(_)
+                | SteelVal::VectorV(_)
+                | SteelVal::HashMapV(_) => Part::Elements,
+                _ => Part::Keep,
+            })
+        };
+        Ok(rebuild(&value, doing, part, |_, new| new)?.unwrap_or(value))
     }
 
     pub fn len(&self) -> usize {

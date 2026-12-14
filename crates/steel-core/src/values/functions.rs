@@ -1149,8 +1149,11 @@ impl ByteCodeLambda {
 }
 
 pub fn attach_contract_struct(args: &[SteelVal]) -> crate::rvals::Result<SteelVal> {
-    if let SteelVal::Closure(closure) = &args[0] {
-        if let SteelVal::CustomStruct(s) = &args[1] {
+    let [function, contract] = args else {
+        stop!(ArityMismatch => "attach-contract-struct! expects 2 arguments, found: {}", args.len());
+    };
+    if let SteelVal::Closure(closure) = function {
+        if let SteelVal::CustomStruct(s) = contract {
             closure.attach_contract_information(s.clone());
 
             Ok(SteelVal::Void)
@@ -1163,7 +1166,10 @@ pub fn attach_contract_struct(args: &[SteelVal]) -> crate::rvals::Result<SteelVa
 }
 
 pub fn get_contract(args: &[SteelVal]) -> crate::rvals::Result<SteelVal> {
-    if let SteelVal::Closure(closure) = &args[0] {
+    let [function] = args else {
+        stop!(ArityMismatch => "get-contract-struct expects 1 argument, found: {}", args.len());
+    };
+    if let SteelVal::Closure(closure) = function {
         closure.get_contract_information().into_steelval()
     } else {
         Ok(SteelVal::BoolV(false))

@@ -663,6 +663,7 @@ impl Stop<'_, '_> {
         let code_range = prefix.len()..prefix.len() + code.len();
 
         let program = {
+            let _compiling = crate::steel_vm::vm::CompileGuard::for_thread(self.ctx.thread);
             let mut compiler = self.ctx.thread.compiler.write();
             let module = found
                 .location

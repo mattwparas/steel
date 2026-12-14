@@ -133,6 +133,7 @@ fn compiled_functions_run_in_the_interpreter_while_debugging() {
     assert_eq!(local(compiled, "x").as_deref(), Some("5"));
     assert_eq!(compiled.location.as_ref().map(|at| at.line), Some(1));
     // It had been switched over to native code
+    #[cfg(feature = "jit2")]
     if crate::config::config().jit {
         assert!(!engine.virtual_machine.debug_bodies.is_empty());
     }

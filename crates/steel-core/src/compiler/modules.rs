@@ -620,6 +620,22 @@ pub(crate) struct Resolvers {
     loader: Option<Arc<dyn ModuleLoader>>,
     // The requiring module of code compiled without a path
     base: Option<PathBuf>,
+    // The requires of an engine without the files capability never reach the disk: with no
+    // loader, only the named modules are found
+    without_files: bool,
+}
+
+// The loader of an engine without the files capability that hasn't been given one
+struct NoFiles;
+
+impl ModuleLoader for NoFiles {
+    fn resolve(&self, _: Option<&str>, _: &str) -> Option<String> {
+        None
+    }
+
+    fn read(&self, _: &str) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
 }
 
 fn hash_source(source: &str) -> u64 {
@@ -655,6 +671,15 @@ struct ModuleText {
 // Requires past the named modules go to the loader, or by default to the disk: beside the
 // requiring file, in the search directories, in the cogs
 impl Resolvers {
+    // What answers requires past the named modules, `None` for the disk
+    fn loader(&self) -> Option<&dyn ModuleLoader> {
+        match &self.loader {
+            Some(loader) => Some(loader.as_ref()),
+            None if self.without_files => Some(&NoFiles),
+            None => None,
+        }
+    }
+
     fn exists(&self, key: &str) -> bool {
         self.sources.iter().any(|x| x.exists(key))
     }
@@ -667,7 +692,7 @@ impl Resolvers {
     // The main program's name, from the path it was given if any
     fn main_name(&self, path: Option<PathBuf>) -> Result<PathBuf> {
         let path = path.or_else(|| self.base.clone());
-        Ok(if self.loader.is_some() {
+        Ok(if self.loader().is_some() {
             // A loader's ids are used as given
             path.unwrap_or_default()
         } else if cfg!(target_family = "wasm") {
@@ -683,7 +708,7 @@ impl Resolvers {
 
     // Whether `path` names a module rather than a directory
     fn is_module(&self, path: &Path) -> bool {
-        match &self.loader {
+        match self.loader() {
             Some(_) => Self::from(path).is_some(),
             None => path.is_file(),
         }
@@ -698,10 +723,13 @@ impl Resolvers {
         s: &str,
         span: Span,
     ) -> Result<(PathBuf, Option<(Found<'b>, String)>)> {
-        if let Some(loader) = &self.loader {
+        if let Some(loader) = self.loader() {
             let from = Self::from(name);
             return match loader.resolve(from, s) {
                 Some(id) => Ok((PathBuf::from(id), None)),
+                None if self.loader.is_none() => stop!(Generic => format!(
+                    "Module not found: {s:?}: no builtin module by that name, and without the files capability this engine can't require files"
+                ); span),
                 None => stop!(Generic => format!(
                     "Module not found: {s:?}: no builtin module by that name, and the module loader has none{}",
                     from.map_or(String::new(), |x| format!(" for {x:?}"))
@@ -746,7 +774,7 @@ impl Resolvers {
 
     // A located module's source
     fn read(&self, path: &Path) -> std::io::Result<ModuleText> {
-        let (source, stamp) = match &self.loader {
+        let (source, stamp) = match self.loader() {
             Some(loader) => {
                 let id = path.to_string_lossy();
                 (loader.read(&id)?, Stamp::Version(loader.version(&id)?))
@@ -768,11 +796,16 @@ impl Resolvers {
 
     // A located module's stamp, without reading it from the disk
     fn stamp(&self, path: &Path) -> std::io::Result<Stamp> {
-        match &self.loader {
+        match self.loader() {
             Some(loader) => Ok(Stamp::Version(loader.version(&path.to_string_lossy())?)),
             None => Ok(Stamp::Modified(std::fs::metadata(path)?.modified()?)),
         }
     }
+}
+
+// Whether a require is being worked out on this thread
+pub(crate) fn in_require_context() -> bool {
+    REQUIRE_CONTEXTS.with(|x| !x.borrow().is_empty())
 }
 
 /// Whether requires are answered by a `ModuleLoader`, so that nothing about them is looked
@@ -781,7 +814,7 @@ pub(crate) fn module_loader_in_use() -> bool {
     REQUIRE_CONTEXTS.with(|x| {
         x.borrow()
             .last()
-            .is_some_and(|context| context.resolvers.loader.is_some())
+            .is_some_and(|context| context.resolvers.loader().is_some())
     })
 }
 
@@ -939,6 +972,16 @@ impl ModuleManager {
         self.module_resolvers.base = base;
     }
 
+    pub(crate) fn forbid_file_requires(&mut self) {
+        self.module_resolvers.without_files = true;
+    }
+
+    /// Whether modules come from the disk, rather than a loader (a sandboxed engine has
+    /// one that finds nothing)
+    pub(crate) fn reads_disk(&self) -> bool {
+        self.module_resolvers.loader().is_none()
+    }
+
     // Add the module directly to the compiled module cache
     pub(crate) fn add_module(
         &mut self,
@@ -1003,7 +1046,7 @@ impl ModuleManager {
     ) -> RequireContext {
         let dir = match path.or(self.module_resolvers.base.as_deref()) {
             Some(path) => path.to_path_buf(),
-            None if self.module_resolvers.loader.is_some() => PathBuf::new(),
+            None if self.module_resolvers.loader().is_some() => PathBuf::new(),
             None => std::env::current_dir().unwrap_or_default(),
         };
         RequireContext::new(
@@ -2196,7 +2239,7 @@ pub(crate) fn flatten_require_specs(spec: ExprKind, out: &mut Vec<ExprKind>) {
             if l.first_ident()
                 .is_some_and(|x| x.resolve() == "#%require-specs") =>
         {
-            l.args
+            l.into_args()
                 .into_iter()
                 .skip(1)
                 .for_each(|x| flatten_require_specs(x, out))
@@ -2268,8 +2311,9 @@ pub(crate) fn module_exists(path: &str) -> bool {
     }
     REQUIRE_CONTEXTS.with(|x| {
         let contexts = x.borrow();
+        // Outside a require there's no module to look from
         let Some(context) = contexts.last() else {
-            return Path::new(path).is_file();
+            return false;
         };
         if context.custom_builtins.iter().any(|x| x == path) || context.resolvers.exists(path) {
             return true;
@@ -2539,7 +2583,7 @@ pub(crate) fn split_for_syntax(require: &mut crate::parser::ast::Require) {
         match spec {
             ExprKind::List(l) if l.first_ident() == Some(&*FOR_SYNTAX) && l.len() > 2 => {
                 let head = l.args[0].clone();
-                for inner in l.args.into_iter().skip(1) {
+                for inner in l.into_args().into_iter().skip(1) {
                     specs.push(ExprKind::List(List::new(thin_vec![head.clone(), inner])));
                 }
             }

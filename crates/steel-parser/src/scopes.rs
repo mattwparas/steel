@@ -94,6 +94,12 @@ pub fn restore_module_scopes(scopes: &[(String, Scope)]) -> bool {
     true
 }
 
+/// Whether so many scopes were made in this process that expanding should stop. Below
+/// where making one panics, with room for what's being expanded to finish.
+pub fn scopes_running_out() -> bool {
+    SCOPE_COUNTER.load(Ordering::Relaxed) >= (1 << 30) - (1 << 24)
+}
+
 // The next scope number, which has to stay below the flag bits
 fn next_scope() -> u32 {
     let n = SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);

@@ -45,6 +45,7 @@ steel_parser::process_state! {
 #[cfg(feature = "memory-limits")]
 pub use steel_alloc;
 
+pub(crate) mod limits;
 pub(crate) mod memory;
 pub mod memory_profile;
 pub mod memory_report;

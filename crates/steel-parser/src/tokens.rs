@@ -7,9 +7,9 @@ use alloc::boxed::Box;
 use core::fmt::{self, Display};
 use core::ops;
 use core::str::FromStr;
-use num_bigint::{BigInt, ParseBigIntError};
+use num_bigint::BigInt;
 use num_rational::Rational32;
-use num_traits::{Num, Signed};
+use num_traits::Signed;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use TokenType::*;
@@ -336,14 +336,11 @@ pub enum IntLiteral {
 }
 
 impl IntLiteral {
-    pub fn from_str_radix(src: &str, radix: u32) -> Result<IntLiteral, ParseBigIntError> {
-        isize::from_str_radix(src, radix)
-            .map(IntLiteral::Small)
-            .or_else(|_| {
-                BigInt::from_str_radix(src, radix)
-                    .map(Box::new)
-                    .map(IntLiteral::Big)
-            })
+    pub fn from_str_radix(src: &str, radix: u32) -> Option<IntLiteral> {
+        match isize::from_str_radix(src, radix) {
+            Ok(n) => Some(IntLiteral::Small(n)),
+            Err(_) => crate::bignum::parse_int(src, radix).map(|n| IntLiteral::Big(Box::new(n))),
+        }
     }
 
     fn is_negative(&self) -> bool {
@@ -369,7 +366,7 @@ impl Display for IntLiteral {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Small(s) => write!(f, "{s}"),
-            Self::Big(b) => write!(f, "{b}"),
+            Self::Big(b) => f.write_str(&crate::bignum::int_to_string(b, 10)),
         }
     }
 }

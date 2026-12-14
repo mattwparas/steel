@@ -10,21 +10,46 @@ fn undefined_global_read(ctx: *mut VmCore, index: usize) -> SteelVal {
     SteelVal::Void
 }
 
-#[cross_platform_fn]
-fn car_handler_value(ctx: *mut VmCore, arg: SteelVal) -> SteelVal {
-    unsafe { &mut *ctx }.ip += 2;
-    match car(&arg) {
-        Ok(v) => v,
-        Err(e) => {
-            unsafe {
-                let guard = &mut *ctx;
-                guard.result = Some(Err(e));
-                guard.is_native = false;
-            }
+// An argument the jit passed, read by halves (see `copy_by_halves`) and put
+// back together in one register, so the code it's passed on to can copy it whole
+// without stalling: a 16 byte load forwards from one 16 byte store, not from two
+// 8 byte ones
+#[inline(always)]
+fn owned_arg(arg: SteelVal) -> SteelVal {
+    let arg = core::mem::ManuallyDrop::new(arg);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{__m128i, _mm_set_epi64x};
+        let [tag, payload] = crate::steel_vm::vm::jit::value_halves(&*arg);
+        core::mem::transmute::<__m128i, SteelVal>(_mm_set_epi64x(payload as i64, tag as i64))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        crate::steel_vm::vm::jit::copy_by_halves(&*arg)
+    }
+}
 
+// The value, read in place, or the error handed to the interpreter
+#[inline(always)]
+fn value_or_exit(ctx: *mut VmCore, res: Result<SteelVal>) -> SteelVal {
+    let mut err = None;
+    let halves = super::primitive_calls::result_halves(res, &mut err);
+    match err {
+        None => unsafe { core::mem::transmute::<[u64; 2], SteelVal>(halves) },
+        Some(e) => {
+            let guard = unsafe { &mut *ctx };
+            guard.result = Some(Err(e));
+            guard.is_native = false;
             SteelVal::Void
         }
     }
+}
+
+#[cross_platform_fn]
+fn car_handler_value(ctx: *mut VmCore, arg: SteelVal) -> SteelVal {
+    unsafe { &mut *ctx }.ip += 2;
+    let arg = owned_arg(arg);
+    value_or_exit(ctx, car(&arg))
 }
 
 #[cross_platform_fn]
@@ -823,6 +848,7 @@ fn vector_ref_shared(vector: SteelVal, index: usize) -> core::mem::MaybeUninit<S
 fn cons_handler_value_register(ctx: *mut VmCore, arg: SteelVal, arg2: usize) {
     use crate::values::lists::Pair;
 
+    let arg = owned_arg(arg);
     let guard = unsafe { &mut *ctx };
     guard.ip += 2;
 
@@ -871,8 +897,10 @@ fn cons_handler_register_register(ctx: *mut VmCore, arg: usize, arg2: usize) {
 }
 
 #[cross_platform_fn]
-fn cons_handler_value(ctx: *mut VmCore, mut arg: SteelVal, mut arg2: SteelVal) -> SteelVal {
+fn cons_handler_value(ctx: *mut VmCore, arg: SteelVal, arg2: SteelVal) -> SteelVal {
     unsafe { &mut *ctx }.ip += 2;
+    let mut arg = owned_arg(arg);
+    let mut arg2 = owned_arg(arg2);
 
     // The problem here, is that arg2 is expecting
     // a reference to the stack slot. If its _actually_
@@ -882,37 +910,14 @@ fn cons_handler_value(ctx: *mut VmCore, mut arg: SteelVal, mut arg2: SteelVal) -
     // to be sure that we're not _reusing_ variables off
     // of the stack here, and that their destructors are
     // getting called after, if they exist.
-    match cons(&mut arg, &mut arg2) {
-        Ok(v) => v,
-        Err(e) => {
-            unsafe {
-                let guard = &mut *ctx;
-                guard.result = Some(Err(e));
-                guard.is_native = false;
-            }
-
-            SteelVal::Void
-        }
-    }
+    value_or_exit(ctx, cons(&mut arg, &mut arg2))
 }
 
 #[cross_platform_fn]
 fn cdr_handler_value(ctx: *mut VmCore, arg: SteelVal) -> SteelVal {
     unsafe { &mut *ctx }.ip += 2;
-    let mut arg = arg;
-
-    match cdr(&mut arg) {
-        Ok(v) => v,
-        Err(e) => {
-            unsafe {
-                let guard = &mut *ctx;
-                guard.result = Some(Err(e));
-                guard.is_native = false;
-            }
-
-            SteelVal::Void
-        }
-    }
+    let mut arg = owned_arg(arg);
+    value_or_exit(ctx, cdr(&mut arg))
 }
 
 #[cross_platform_fn]
@@ -1288,7 +1293,7 @@ pub(super) fn make_vector_checked(
 
     match size {
         SteelVal::IntV(n)
-            if n >= 0 && crate::memory::reserve_values("make-vector", n as usize).is_ok() =>
+            if n >= 0 && crate::limits::reserve_values("make-vector", n as usize).is_ok() =>
         {
             let values = crate::primitives::vectors::filled_heap_vec(fill, n as usize);
             guard.make_mutable_vector(values)

@@ -1442,7 +1442,10 @@ fn node_for(
         SteelVal::IntV(n) => Ok(SerializableSteelVal::IntV(n)),
         SteelVal::CharV(c) => Ok(SerializableSteelVal::CharV(c)),
         SteelVal::Void => Ok(SerializableSteelVal::Void),
-        SteelVal::StringV(s) => Ok(SerializableSteelVal::StringV(s.to_string())),
+        SteelVal::StringV(s) => {
+            crate::limits::check_memory("serializing")?;
+            Ok(SerializableSteelVal::StringV(s.to_string()))
+        }
         SteelVal::FuncV(_)
         | SteelVal::BuiltIn(_)
         | SteelVal::MutFunc(_)

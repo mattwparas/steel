@@ -175,7 +175,7 @@ pub fn symbol_equals(mut iter: RestArgsIter<SteelSymbol<'_>>) -> Result<SteelVal
     raises = BadArgs
 )]
 fn concat_symbols_interned(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
-    Some(concat_symbols(args).map(|symbol| ctx.intern_symbols(symbol)))
+    Some(concat_symbols(args).and_then(|symbol| ctx.intern_symbols(symbol)))
 }
 
 fn concat_symbols(args: &[SteelVal]) -> Result<SteelVal> {

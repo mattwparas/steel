@@ -3,12 +3,13 @@ use crate::rvals::{IntoSteelVal, Result, SteelComplex, SteelVal};
 use crate::{steelerr, stop, throw};
 use core::cmp::Ordering;
 use core::ops::{BitAnd, BitOr, BitXor, Neg};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_rational::{BigRational, Ratio, Rational32};
 use num_traits::{
     pow::Pow, CheckedAdd, CheckedMul, Euclid, FromPrimitive, One, Signed, ToPrimitive, Zero,
 };
+use steel_parser::bignum;
 
 /// Checks if the given value is a number
 ///
@@ -482,9 +483,7 @@ pub fn truncate_slash(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => {
             (l / r.as_ref(), l % r.as_ref()).into_steelval()
         }
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => {
-            l.as_ref().div_rem(r.as_ref()).into_steelval()
-        }
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_rem(l, r).into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             ((l / r).trunc(), l % r).into_steelval()
         }
@@ -544,7 +543,7 @@ pub fn truncate_quotient(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => (l / r).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => (l.as_ref() / r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => (l / r.as_ref()).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => (l.as_ref() / r.as_ref()).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_rem(l, r).0.into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             (l / r).trunc().into_steelval()
         }
@@ -604,7 +603,7 @@ pub fn truncate_remainder(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => (l % r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => (l % r.as_ref()).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => (l.as_ref() % r).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => (l.as_ref() % r.as_ref()).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_rem(l, r).1.into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             (l % r).into_steelval()
         }
@@ -666,7 +665,7 @@ pub fn floor_slash(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => {
             l.div_mod_floor(&BigInt::from(*r)).into_steelval()
         }
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.div_mod_floor(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_mod_floor(l, r).into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             ((l / r).floor(), float_rem_floor(*l, *r)).into_steelval()
         }
@@ -729,7 +728,7 @@ pub fn floor_quotient(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => l.div_floor(r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => BigInt::from(*l).div_floor(r).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => l.div_floor(&BigInt::from(*r)).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.div_floor(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_mod_floor(l, r).0.into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             (l / r).floor().into_steelval()
         }
@@ -800,7 +799,7 @@ pub fn floor_remainder(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => l.mod_floor(r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => BigInt::from(*l).mod_floor(r).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => l.mod_floor(&BigInt::from(*r)).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.mod_floor(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_mod_floor(l, r).1.into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             float_rem_floor(*l, *r).into_steelval()
         }
@@ -865,7 +864,7 @@ pub fn euclidean_slash(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => {
             l.div_rem_euclid(&BigInt::from(*r)).into_steelval()
         }
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.div_rem_euclid(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => bignum::div_rem_euclid(l, r).into_steelval(),
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             l.div_rem_euclid(r).into_steelval()
         }
@@ -923,7 +922,9 @@ pub fn euclidean_quotient(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => l.div_euclid(r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => BigInt::from(*l).div_euclid(r).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => l.div_euclid(&BigInt::from(*r)).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.div_euclid(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => {
+            bignum::div_rem_euclid(l, r).0.into_steelval()
+        }
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             l.div_euclid(r).into_steelval()
         }
@@ -983,7 +984,9 @@ pub fn euclidean_remainder(args: &[SteelVal]) -> Result<SteelVal> {
         (SteelVal::IntV(l), SteelVal::IntV(r)) => l.rem_euclid(r).into_steelval(),
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => BigInt::from(*l).rem_euclid(r).into_steelval(),
         (SteelVal::BigNum(l), SteelVal::IntV(r)) => l.rem_euclid(&BigInt::from(*r)).into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => l.rem_euclid(r).into_steelval(),
+        (SteelVal::BigNum(l), SteelVal::BigNum(r)) => {
+            bignum::div_rem_euclid(l, r).1.into_steelval()
+        }
         (SteelVal::NumV(l), SteelVal::NumV(r)) if l.fract() == 0.0 && r.fract() == 0.0 => {
             l.rem_euclid(r).into_steelval()
         }
@@ -1357,7 +1360,7 @@ pub(crate) fn real_to_f64(number: &SteelVal) -> Option<f64> {
     match number {
         SteelVal::IntV(i) => Some(*i as f64),
         SteelVal::Rational(f) => f.to_f64(),
-        SteelVal::BigRational(f) => f.to_f64(),
+        SteelVal::BigRational(f) => Some(big_ratio_f64(f)),
         SteelVal::NumV(n) => Some(*n),
         SteelVal::BigNum(n) => n.to_f64(),
         _ => None,
@@ -1395,7 +1398,7 @@ fn inexact(number: &SteelVal) -> Result<SteelVal> {
     match number {
         SteelVal::IntV(i) => (*i as f64).into_steelval(),
         SteelVal::Rational(f) => f.to_f64().unwrap().into_steelval(),
-        SteelVal::BigRational(f) => f.to_f64().unwrap().into_steelval(),
+        SteelVal::BigRational(f) => big_ratio_f64(f).into_steelval(),
         SteelVal::NumV(n) => n.into_steelval(),
         SteelVal::BigNum(n) => Ok(SteelVal::NumV(n.to_f64().unwrap())),
         SteelVal::Complex(x) => SteelComplex::new(inexact(&x.re)?, inexact(&x.im)?).into_steelval(),
@@ -1652,7 +1655,10 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
         }
         (SteelVal::IntV(l), SteelVal::BigNum(r)) => {
             if l.is_zero() {
-                stop!(Generic => "expt: 0 cannot be raised to a negative power");
+                if r.is_negative() {
+                    stop!(Generic => "expt: 0 cannot be raised to a negative power");
+                }
+                return Ok(SteelVal::IntV(0));
             }
 
             let expt = BigInt::from(*l).pow(r.magnitude());
@@ -1664,7 +1670,7 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             }
         }
         (SteelVal::IntV(l), SteelVal::BigRational(r)) => {
-            (*l as f64).powf(r.to_f64().unwrap()).into_steelval()
+            (*l as f64).powf(big_ratio_f64(r)).into_steelval()
         }
         (SteelVal::NumV(l), SteelVal::NumV(r)) => Ok(SteelVal::NumV(l.powf(*r))),
         (SteelVal::NumV(l), SteelVal::IntV(r)) => match i32::try_from(*r) {
@@ -1673,9 +1679,7 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
         },
         (SteelVal::NumV(l), SteelVal::Rational(r)) => l.powf(r.to_f64().unwrap()).into_steelval(),
         (SteelVal::NumV(l), SteelVal::BigNum(r)) => l.powf(r.to_f64().unwrap()).into_steelval(),
-        (SteelVal::NumV(l), SteelVal::BigRational(r)) => {
-            l.powf(r.to_f64().unwrap()).into_steelval()
-        }
+        (SteelVal::NumV(l), SteelVal::BigRational(r)) => l.powf(big_ratio_f64(r)).into_steelval(),
         (SteelVal::Rational(l), SteelVal::Rational(r)) => l
             .to_f64()
             .unwrap()
@@ -1695,11 +1699,9 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             .unwrap()
             .powf(r.to_f64().unwrap())
             .into_steelval(),
-        (SteelVal::Rational(l), SteelVal::BigRational(r)) => l
-            .to_f64()
-            .unwrap()
-            .powf(r.to_f64().unwrap())
-            .into_steelval(),
+        (SteelVal::Rational(l), SteelVal::BigRational(r)) => {
+            l.to_f64().unwrap().powf(big_ratio_f64(r)).into_steelval()
+        }
         (SteelVal::BigNum(l), SteelVal::BigNum(r)) => {
             let expt = l.as_ref().clone().pow(r.magnitude());
             match r.sign() {
@@ -1723,19 +1725,13 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             .unwrap()
             .powf(r.to_f64().unwrap())
             .into_steelval(),
-        (SteelVal::BigNum(l), SteelVal::BigRational(r)) => l
-            .to_f64()
-            .unwrap()
-            .powf(r.to_f64().unwrap())
-            .into_steelval(),
-        (SteelVal::BigRational(l), SteelVal::Rational(r)) => l
-            .to_f64()
-            .unwrap()
-            .powf(r.to_f64().unwrap())
-            .into_steelval(),
-        (SteelVal::BigRational(l), SteelVal::NumV(r)) => {
-            l.to_f64().unwrap().powf(*r).into_steelval()
+        (SteelVal::BigNum(l), SteelVal::BigRational(r)) => {
+            l.to_f64().unwrap().powf(big_ratio_f64(r)).into_steelval()
         }
+        (SteelVal::BigRational(l), SteelVal::Rational(r)) => {
+            big_ratio_f64(l).powf(r.to_f64().unwrap()).into_steelval()
+        }
+        (SteelVal::BigRational(l), SteelVal::NumV(r)) => big_ratio_f64(l).powf(*r).into_steelval(),
         (SteelVal::BigRational(l), SteelVal::IntV(r)) => match i32::try_from(*r) {
             Ok(r) => l.as_ref().pow(r).into_steelval(),
             Err(_) => {
@@ -1743,16 +1739,12 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
                 l.as_ref().clone().pow(exp).into_steelval()
             }
         },
-        (SteelVal::BigRational(l), SteelVal::BigNum(r)) => l
-            .to_f64()
-            .unwrap()
-            .powf(r.to_f64().unwrap())
-            .into_steelval(),
-        (SteelVal::BigRational(l), SteelVal::BigRational(r)) => l
-            .to_f64()
-            .unwrap()
-            .powf(r.to_f64().unwrap())
-            .into_steelval(),
+        (SteelVal::BigRational(l), SteelVal::BigNum(r)) => {
+            big_ratio_f64(l).powf(r.to_f64().unwrap()).into_steelval()
+        }
+        (SteelVal::BigRational(l), SteelVal::BigRational(r)) => {
+            big_ratio_f64(l).powf(big_ratio_f64(r)).into_steelval()
+        }
         (l, r) => {
             steelerr!(TypeMismatch => "expt expected two numbers but found {} and {}", l, r)
         }
@@ -2069,7 +2061,7 @@ fn sqrt(number: &SteelVal) -> Result<SteelVal> {
             }
         }
         SteelVal::BigRational(n) => {
-            let sqrt = n.as_ref().to_f64().unwrap().sqrt();
+            let sqrt = big_ratio_f64(n).sqrt();
             if n.as_ref().is_negative() {
                 SteelComplex::new(0.0.into_steelval()?, sqrt.into_steelval()?).into_steelval()
             } else {
@@ -2354,8 +2346,13 @@ fn exact_integer_sqrt(number: &SteelVal) -> Result<SteelVal> {
             (ans.into_steelval()?, rem.into_steelval()?).into_steelval()
         }
         SteelVal::BigNum(x) if !x.is_negative() => {
-            let (ans, rem) = exact_integer_impl::<BigInt>(x.as_ref());
-            (ans.into_steelval()?, rem.into_steelval()?).into_steelval()
+            let root = bignum::sqrt(x.magnitude());
+            let rem = x.magnitude() - &root * &root;
+            (
+                BigInt::from(root).into_steelval()?,
+                BigInt::from(rem).into_steelval()?,
+            )
+                .into_steelval()
         }
         _ => {
             steelerr!(TypeMismatch => "exact-integer-sqrt expects a non-negative integer but found {}", number)
@@ -2406,8 +2403,12 @@ pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
                 SteelVal::IntV(0) => 0,
                 _ => isize::BITS as u64,
             };
-            let bits = if bits == 0 { 0 } else { bits.saturating_add(*m as u64) };
-            crate::memory::reserve_memory("arithmetic-shift", (bits / 8) as usize)?;
+            let bits = if bits == 0 {
+                0
+            } else {
+                bits.saturating_add(*m as u64)
+            };
+            crate::limits::reserve("arithmetic-shift", (bits / 8) as usize)?;
         }
     }
     match (&args[0], &args[1]) {
@@ -2426,28 +2427,47 @@ pub fn arithmetic_shift(args: &[SteelVal]) -> Result<SteelVal> {
     }
 }
 
-// Checks there is memory for `base` raised to `exponent`: a base of `k` bits
-// gives at least `(k - 1) * exponent` bits
+// Checks there is memory for `base` raised to `exponent`, which has about
+// `exponent * log2(base)` bits
 fn reserve_expt(base: &SteelVal, exponent: &SteelVal) -> Result<()> {
-    fn bits(n: u64) -> u64 {
-        (u64::BITS - n.leading_zeros()) as u64
-    }
-    let base_bits = match base {
-        SteelVal::IntV(l) => bits(l.unsigned_abs() as u64),
-        SteelVal::BigNum(l) => l.bits(),
-        SteelVal::Rational(l) => bits(l.numer().unsigned_abs() as u64)
-            .max(bits(l.denom().unsigned_abs() as u64)),
-        SteelVal::BigRational(l) => l.numer().bits().max(l.denom().bits()),
+    let log2 = match base {
+        SteelVal::IntV(l) => log2_magnitude(&BigUint::from(l.unsigned_abs())),
+        SteelVal::BigNum(l) => log2_magnitude(l.magnitude()),
+        SteelVal::Rational(l) => {
+            (l.numer().unsigned_abs().max(l.denom().unsigned_abs()) as f64).log2()
+        }
+        SteelVal::BigRational(l) => {
+            log2_magnitude(l.numer().magnitude()).max(log2_magnitude(l.denom().magnitude()))
+        }
         // Floats and complex numbers stay the same size
         _ => return Ok(()),
     };
-    let exponent = match exponent {
-        SteelVal::IntV(r) => r.unsigned_abs() as u64,
-        SteelVal::BigNum(r) => r.magnitude().to_u64().unwrap_or(u64::MAX),
+    let exponent = match (base, exponent) {
+        (_, SteelVal::IntV(r)) => r.unsigned_abs() as f64,
+        // A rational to a bignum power is worked out as a float
+        (SteelVal::Rational(_) | SteelVal::BigRational(_), SteelVal::BigNum(_)) => return Ok(()),
+        (_, SteelVal::BigNum(r)) => r.magnitude().to_f64().unwrap_or(f64::INFINITY),
         _ => return Ok(()),
     };
-    let bits = base_bits.saturating_sub(1).saturating_mul(exponent);
-    crate::memory::reserve_memory("expt", (bits / 8) as usize)
+    // 0 and 1 stay small, whatever the exponent
+    if log2 <= 0.0 {
+        return Ok(());
+    }
+    // The cast saturates
+    let bytes = (log2 * exponent / 8.0) as usize;
+    crate::limits::reserve("expt", bytes)
+}
+
+// log2 of `n`, from its top 64 bits. Negative infinity for 0.
+fn log2_magnitude(n: &BigUint) -> f64 {
+    let bits = n.bits();
+    let shift = bits.saturating_sub(64);
+    ((n >> shift).to_u64().unwrap() as f64).log2() + shift as f64
+}
+
+// A big rational as the nearest float. num-rational's `to_f64` divides in full.
+fn big_ratio_f64(r: &BigRational) -> f64 {
+    bignum::ratio_to_f64(r.numer(), r.denom())
 }
 
 // `n` shifted by `m` bits, left when `m` is positive. A left shift that doesn't fit an
@@ -2726,9 +2746,7 @@ fn multiply_two(x: &SteelVal, y: &SteelVal) -> Result<SteelVal> {
             (x * y.to_f64().unwrap()).into_steelval()
         }
         (SteelVal::NumV(x), SteelVal::BigRational(y))
-        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => {
-            (x * y.to_f64().unwrap()).into_steelval()
-        }
+        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x * big_ratio_f64(y)).into_steelval(),
         (SteelVal::IntV(x), SteelVal::IntV(y)) => match x.checked_mul(y) {
             Some(res) => res.into_steelval(),
             None => {
@@ -2883,9 +2901,7 @@ pub fn add_two(x: &SteelVal, y: &SteelVal) -> Result<SteelVal> {
             (x + y.to_f64().unwrap()).into_steelval()
         }
         (SteelVal::NumV(x), SteelVal::BigRational(y))
-        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => {
-            (x + y.to_f64().unwrap()).into_steelval()
-        }
+        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x + big_ratio_f64(y)).into_steelval(),
         // Cases that interact with `Rational`.
         (SteelVal::Rational(x), SteelVal::Rational(y)) => match x.checked_add(y) {
             Some(val) => val.into_steelval(),

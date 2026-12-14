@@ -147,7 +147,7 @@ pub trait Folder {
 
     #[inline]
     fn visit_list(&mut self, mut l: List) -> ExprKind {
-        l.args = l.args.into_iter().map(|e| self.visit(e)).collect();
+        l.args = core::mem::take(&mut l.args).into_iter().map(|e| self.visit(e)).collect();
         ExprKind::List(l)
     }
 

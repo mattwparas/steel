@@ -20,9 +20,8 @@ use crate::{
     },
     primitives::{
         bytevectors::bytevector_module,
-        fs_module, fs_module_sandbox,
+        fs_module,
         git::git_module,
-        git_module_sandbox,
         hashes::hashes_module,
         hashmaps::{hashmap_module, HM_CONSTRUCT, HM_GET, HM_INSERT},
         hashsets::hashset_module,
@@ -30,9 +29,8 @@ use crate::{
         lists::{list_module, UnRecoverableResult},
         numbers::{self, realp},
         port_module,
-        ports::{port_module_without_filesystem, EOF_OBJECTP_DEFINITION},
+        ports::EOF_OBJECTP_DEFINITION,
         process::process_module,
-        process_module_sandbox,
         random::random_module,
         string_module, symbol_module,
         tcp::tcp_module,
@@ -196,16 +194,11 @@ define_modules! {
     STEEL_SYMBOL_MODULE => symbol_module,
     STEEL_IO_MODULE => io_module,
     STEEL_FS_MODULE => fs_module,
-    STEEL_FS_MODULE_SB => fs_module_sandbox,
-    STEEL_PROCESS_MODULE_SB => process_module_sandbox,
-    STEEL_GIT_MODULE_SB => git_module_sandbox,
     STEEL_PORT_MODULE => port_module,
-    STEEL_PORT_WITHOUT_FS_MODULE => port_module_without_filesystem,
     STEEL_META_MODULE => meta_module,
     STEEL_JSON_MODULE => json_module,
     STEEL_CONSTANTS_MODULE => constants_module,
     STEEL_SYNTAX_MODULE => syntax_module,
-    STEEL_SANDBOXED_META_MODULE => sandboxed_meta_module,
     STEEL_PROCESS_MODULE => process_module,
     STEEL_RANDOM_MODULE => random_module,
     STEEL_RESULT_MODULE => build_result_structs,
@@ -219,7 +212,6 @@ define_modules! {
     STEEL_POLLING_MODULE => polling_module,
     STEEL_HTTP_MODULE => http_module,
     STEEL_PRELUDE_MODULE => prelude,
-    STEEL_SB_PRELUDE => sandboxed_prelude,
 
     STEEL_GIT_MODULE => git_module,
     STEEL_HASH_MODULE => hashes_module,
@@ -317,27 +309,7 @@ steel_parser::process_state! {
     #[state(Remade)]
     #[cfg(not(feature = "sync"))]
     thread_local! {
-        pub static FS_MODULE_SB: BuiltInModule = fs_module_sandbox();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
-        pub static PROCESS_MODULE_SB: BuiltInModule = process_module_sandbox();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
-        pub static GIT_MODULE_SB: BuiltInModule = git_module_sandbox();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
         pub static PORT_MODULE: BuiltInModule = port_module();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
-        pub static PORT_MODULE_WITHOUT_FILESYSTEM: BuiltInModule = port_module_without_filesystem();
     }
     #[state(Remade)]
     #[cfg(not(feature = "sync"))]
@@ -358,11 +330,6 @@ steel_parser::process_state! {
     #[cfg(not(feature = "sync"))]
     thread_local! {
         pub static SYNTAX_MODULE: BuiltInModule = syntax_module();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
-        pub static SANDBOXED_META_MODULE: BuiltInModule = sandboxed_meta_module();
     }
     #[state(Remade)]
     #[cfg(not(feature = "sync"))]
@@ -418,11 +385,6 @@ steel_parser::process_state! {
     #[state(Remade)]
     #[cfg(not(feature = "sync"))]
     thread_local! {
-        pub static SB_PRELUDE: BuiltInModule = sandboxed_prelude();
-    }
-    #[state(Remade)]
-    #[cfg(not(feature = "sync"))]
-    thread_local! {
         pub static TIME_MODULE: BuiltInModule = time_module();
     }
     #[state(Remade)]
@@ -473,130 +435,27 @@ steel_parser::process_state! {
     }
 }
 
-pub fn prelude() -> BuiltInModule {
-    #[cfg(feature = "sync")]
-    {
-        BuiltInModule::new("steel/base")
-            .with_module(STEEL_MAP_MODULE.clone())
-            .with_module(STEEL_SET_MODULE.clone())
-            .with_module(STEEL_LIST_MODULE.clone())
-            .with_module(STEEL_STRING_MODULE.clone())
-            .with_module(STEEL_VECTOR_MODULE.clone())
-            .with_module(STEEL_STREAM_MODULE.clone())
-            .with_module(STEEL_IDENTITY_MODULE.clone())
-            .with_module(STEEL_NUMBER_MODULE.clone())
-            .with_module(STEEL_EQUALITY_MODULE.clone())
-            .with_module(STEEL_ORD_MODULE.clone())
-            .with_module(STEEL_TRANSDUCER_MODULE.clone())
-            .with_module(STEEL_SYMBOL_MODULE.clone())
-            .with_module(STEEL_IO_MODULE.clone())
-            .with_module(STEEL_FS_MODULE.clone())
-            .with_module(STEEL_PORT_MODULE.clone())
-            .with_module(STEEL_META_MODULE.clone())
-            .with_module(STEEL_JSON_MODULE.clone())
-            .with_module(STEEL_CONSTANTS_MODULE.clone())
-            .with_module(STEEL_SYNTAX_MODULE.clone())
-            .with_module(STEEL_PROCESS_MODULE.clone())
-            .with_module(STEEL_RESULT_MODULE.clone())
-            .with_module(STEEL_OPTION_MODULE.clone())
-            .with_module(STEEL_TYPE_ID_MODULE.clone())
-            .with_module(STEEL_TIME_MODULE.clone())
-            .with_module(STEEL_THREADING_MODULE.clone())
-            .with_module(STEEL_BYTEVECTOR_MODULE.clone())
-    }
+// The modules `steel/base` is made of, in order
+const PRELUDE_PARTS: &[&str] = &[
+    "steel/hash", "steel/sets", "steel/lists", "steel/strings", "steel/vectors",
+    "steel/streams", "steel/identity", "steel/numbers", "steel/equality", "steel/ord",
+    "steel/transducers", "steel/symbols", "steel/io", "steel/filesystem", "steel/ports",
+    "steel/meta", "steel/json", "steel/constants", "steel/syntax", "steel/process",
+    "steel/core/result", "steel/core/option", "steel/core/types", "steel/time",
+    "steel/threads", "steel/bytevectors",
+];
 
-    #[cfg(not(feature = "sync"))]
-    {
-        BuiltInModule::new("steel/base")
-            .with_module(MAP_MODULE.with(|x| x.clone()))
-            .with_module(SET_MODULE.with(|x| x.clone()))
-            .with_module(LIST_MODULE.with(|x| x.clone()))
-            .with_module(STRING_MODULE.with(|x| x.clone()))
-            .with_module(VECTOR_MODULE.with(|x| x.clone()))
-            .with_module(STREAM_MODULE.with(|x| x.clone()))
-            .with_module(IDENTITY_MODULE.with(|x| x.clone()))
-            .with_module(NUMBER_MODULE.with(|x| x.clone()))
-            .with_module(EQUALITY_MODULE.with(|x| x.clone()))
-            .with_module(ORD_MODULE.with(|x| x.clone()))
-            .with_module(TRANSDUCER_MODULE.with(|x| x.clone()))
-            .with_module(SYMBOL_MODULE.with(|x| x.clone()))
-            .with_module(IO_MODULE.with(|x| x.clone()))
-            .with_module(FS_MODULE.with(|x| x.clone()))
-            .with_module(PORT_MODULE.with(|x| x.clone()))
-            .with_module(META_MODULE.with(|x| x.clone()))
-            .with_module(JSON_MODULE.with(|x| x.clone()))
-            .with_module(CONSTANTS_MODULE.with(|x| x.clone()))
-            .with_module(SYNTAX_MODULE.with(|x| x.clone()))
-            .with_module(PROCESS_MODULE.with(|x| x.clone()))
-            .with_module(RESULT_MODULE.with(|x| x.clone()))
-            .with_module(OPTION_MODULE.with(|x| x.clone()))
-            .with_module(TYPE_ID_MODULE.with(|x| x.clone()))
-            .with_module(TIME_MODULE.with(|x| x.clone()))
-            .with_module(THREADING_MODULE.with(|x| x.clone()))
-            .with_module(BYTEVECTOR_MODULE.with(|x| x.clone()))
-    }
+pub fn prelude() -> BuiltInModule {
+    let modules = builtin_modules();
+    prelude_of(|name| modules.iter().find(|module| module.name().as_ref() == name).cloned())
 }
 
-pub fn sandboxed_prelude() -> BuiltInModule {
-    #[cfg(feature = "sync")]
-    {
-        BuiltInModule::new("steel/base")
-            .with_module(STEEL_MAP_MODULE.clone())
-            .with_module(STEEL_SET_MODULE.clone())
-            .with_module(STEEL_LIST_MODULE.clone())
-            .with_module(STEEL_STRING_MODULE.clone())
-            .with_module(STEEL_VECTOR_MODULE.clone())
-            .with_module(STEEL_STREAM_MODULE.clone())
-            .with_module(STEEL_IDENTITY_MODULE.clone())
-            .with_module(STEEL_NUMBER_MODULE.clone())
-            .with_module(STEEL_EQUALITY_MODULE.clone())
-            .with_module(STEEL_ORD_MODULE.clone())
-            .with_module(STEEL_TRANSDUCER_MODULE.clone())
-            .with_module(STEEL_SYMBOL_MODULE.clone())
-            .with_module(STEEL_IO_MODULE.clone())
-            .with_module(STEEL_FS_MODULE_SB.clone())
-            .with_module(STEEL_PORT_WITHOUT_FS_MODULE.clone())
-            .with_module(STEEL_SANDBOXED_META_MODULE.clone())
-            .with_module(STEEL_JSON_MODULE.clone())
-            .with_module(STEEL_CONSTANTS_MODULE.clone())
-            .with_module(STEEL_SYNTAX_MODULE.clone())
-            .with_module(STEEL_RESULT_MODULE.clone())
-            .with_module(STEEL_OPTION_MODULE.clone())
-            .with_module(STEEL_TYPE_ID_MODULE.clone())
-            .with_module(STEEL_TIME_MODULE.clone())
-            .with_module(STEEL_THREADING_MODULE.clone())
-            .with_module(STEEL_BYTEVECTOR_MODULE.clone())
-    }
-
-    #[cfg(not(feature = "sync"))]
-    {
-        BuiltInModule::new("steel/base")
-            .with_module(MAP_MODULE.with(|x| x.clone()))
-            .with_module(SET_MODULE.with(|x| x.clone()))
-            .with_module(LIST_MODULE.with(|x| x.clone()))
-            .with_module(STRING_MODULE.with(|x| x.clone()))
-            .with_module(VECTOR_MODULE.with(|x| x.clone()))
-            .with_module(STREAM_MODULE.with(|x| x.clone()))
-            .with_module(IDENTITY_MODULE.with(|x| x.clone()))
-            .with_module(NUMBER_MODULE.with(|x| x.clone()))
-            .with_module(EQUALITY_MODULE.with(|x| x.clone()))
-            .with_module(ORD_MODULE.with(|x| x.clone()))
-            .with_module(TRANSDUCER_MODULE.with(|x| x.clone()))
-            .with_module(SYMBOL_MODULE.with(|x| x.clone()))
-            .with_module(IO_MODULE.with(|x| x.clone()))
-            .with_module(FS_MODULE_SB.with(|x| x.clone()))
-            .with_module(PORT_MODULE_WITHOUT_FILESYSTEM.with(|x| x.clone()))
-            .with_module(SANDBOXED_META_MODULE.with(|x| x.clone()))
-            .with_module(JSON_MODULE.with(|x| x.clone()))
-            .with_module(CONSTANTS_MODULE.with(|x| x.clone()))
-            .with_module(SYNTAX_MODULE.with(|x| x.clone()))
-            .with_module(RESULT_MODULE.with(|x| x.clone()))
-            .with_module(OPTION_MODULE.with(|x| x.clone()))
-            .with_module(TYPE_ID_MODULE.with(|x| x.clone()))
-            .with_module(TIME_MODULE.with(|x| x.clone()))
-            .with_module(THREADING_MODULE.with(|x| x.clone()))
-            .with_module(BYTEVECTOR_MODULE.with(|x| x.clone()))
-    }
+/// `steel/base`, made of the modules `part` gives for each of its parts' names
+pub(crate) fn prelude_of(part: impl Fn(&str) -> Option<BuiltInModule>) -> BuiltInModule {
+    PRELUDE_PARTS
+        .iter()
+        .filter_map(|name| part(name))
+        .fold(BuiltInModule::new("steel/base"), BuiltInModule::with_module)
 }
 
 // Rendering for the terminal is steel/markdown's job, loaded by `help`
@@ -607,11 +466,11 @@ fn render_as_md(text: String) {
 pub fn bootstrap_globals(engine: &mut Engine) {
     engine.register_value("std::env::args", SteelVal::ListV(List::new()));
 
-    engine.register_fn("##__module-get", BuiltInModule::get);
+    engine.register_fn("##__module-get", BuiltInModule::get_or_error);
     engine.register_fn("%module-get%", BuiltInModule::get_or_error);
     engine.register_fn("%#maybe-module-get", BuiltInModule::try_get);
 
-    engine.register_fn("load-from-module!", BuiltInModule::get);
+    engine.register_fn("load-from-module!", BuiltInModule::get_or_error);
 
     // Registering values in modules
     engine.register_fn("#%module", BuiltInModule::new::<String>);
@@ -691,11 +550,11 @@ pub fn private_prim_module() -> BuiltInModule {
 
     module.register_value("std::env::args", SteelVal::ListV(List::new()));
 
-    module.register_fn("##__module-get", BuiltInModule::get);
+    module.register_fn("##__module-get", BuiltInModule::get_or_error);
     module.register_fn("%module-get%", BuiltInModule::get_or_error);
     module.register_fn("%#maybe-module-get", BuiltInModule::try_get);
 
-    module.register_fn("load-from-module!", BuiltInModule::get);
+    module.register_fn("load-from-module!", BuiltInModule::get_or_error);
 
     module.register_fn("#%void", || SteelVal::Void);
 
@@ -739,138 +598,118 @@ pub fn private_prim_module() -> BuiltInModule {
     module
 }
 
-pub fn register_builtin_modules(engine: &mut Engine, sandbox: bool) {
+/// Registers every builtin module, as an engine with every capability has it
+/// (`sandbox::restrict` takes away the rest)
+pub fn register_builtin_modules(engine: &mut Engine) {
     let prims = private_prim_module();
     engine.register_module(prims.clone());
-
     engine.register_module(crate::primitives::text::text_module());
 
+    // Its values are globals too
     for (key, value) in prims.inner_map().iter() {
         engine.register_value(key, value.clone());
     }
 
-    #[cfg(feature = "sync")]
-    {
-        engine
-            .register_module(STEEL_MAP_MODULE.clone())
-            .register_module(STEEL_SET_MODULE.clone())
-            .register_module(STEEL_LIST_MODULE.clone())
-            .register_module(STEEL_STRING_MODULE.clone())
-            .register_module(STEEL_VECTOR_MODULE.clone())
-            .register_module(STEEL_STREAM_MODULE.clone())
-            .register_module(STEEL_IDENTITY_MODULE.clone())
-            .register_module(STEEL_NUMBER_MODULE.clone())
-            .register_module(STEEL_EQUALITY_MODULE.clone())
-            .register_module(STEEL_ORD_MODULE.clone())
-            .register_module(STEEL_TRANSDUCER_MODULE.clone())
-            .register_module(STEEL_SYMBOL_MODULE.clone())
-            .register_module(STEEL_IO_MODULE.clone())
-            .register_module(STEEL_PORT_MODULE.clone())
-            .register_module(STEEL_FS_MODULE.clone())
-            .register_module(STEEL_META_MODULE.clone())
-            .register_module(STEEL_JSON_MODULE.clone())
-            .register_module(STEEL_CONSTANTS_MODULE.clone())
-            .register_module(STEEL_SYNTAX_MODULE.clone())
-            .register_module(STEEL_PROCESS_MODULE.clone())
-            .register_module(STEEL_RESULT_MODULE.clone())
-            .register_module(STEEL_OPTION_MODULE.clone())
-            .register_module(STEEL_TYPE_ID_MODULE.clone())
-            .register_module(STEEL_PRELUDE_MODULE.clone())
-            .register_module(STEEL_TIME_MODULE.clone())
-            .register_module(STEEL_RANDOM_MODULE.clone())
-            .register_module(STEEL_THREADING_MODULE.clone())
-            .register_module(STEEL_BYTEVECTOR_MODULE.clone());
-
-        engine.register_module(STEEL_GIT_MODULE.clone());
-
-        engine.register_module(STEEL_HASH_MODULE.clone());
-        engine.register_module(STEEL_MEMORY_MODULE.clone());
-
-        if !sandbox {
-            engine
-                .register_module(STEEL_TCP_MODULE.clone())
-                .register_module(STEEL_HTTP_MODULE.clone())
-                .register_module(STEEL_POLLING_MODULE.clone());
-        } else {
-            engine
-                .register_module(STEEL_FS_MODULE_SB.clone())
-                .register_module(STEEL_PROCESS_MODULE_SB.clone())
-                .register_module(STEEL_GIT_MODULE_SB.clone())
-                .register_module(STEEL_SANDBOXED_META_MODULE.clone())
-                .register_module(STEEL_PORT_WITHOUT_FS_MODULE.clone())
-                .register_module(STEEL_SB_PRELUDE.clone());
-        }
-
-        #[cfg(feature = "dylibs")]
-        engine.register_module(STEEL_FFI_MODULE.clone());
-
-        // Private module
-        engine.register_module(STEEL_MUTABLE_VECTOR_MODULE.clone());
-        engine.register_module(STEEL_PRIVATE_READER_MODULE.clone());
-        engine.register_module(STEEL_IMMUTABLE_VECTOR_MODULE.clone());
+    for module in builtin_modules() {
+        engine.register_module(module);
     }
+    #[cfg(feature = "sync")]
+    engine.register_module(STEEL_PRELUDE_MODULE.clone());
+    #[cfg(not(feature = "sync"))]
+    engine.register_module(PRELUDE_MODULE.with(|x| x.clone()));
+}
+
+/// Every builtin module but `steel/base`, which is made of some of them
+pub(crate) fn builtin_modules() -> Vec<BuiltInModule> {
+    #[cfg(feature = "sync")]
+    let modules = [
+        &STEEL_MAP_MODULE,
+        &STEEL_SET_MODULE,
+        &STEEL_LIST_MODULE,
+        &STEEL_STRING_MODULE,
+        &STEEL_VECTOR_MODULE,
+        &STEEL_STREAM_MODULE,
+        &STEEL_IDENTITY_MODULE,
+        &STEEL_NUMBER_MODULE,
+        &STEEL_EQUALITY_MODULE,
+        &STEEL_ORD_MODULE,
+        &STEEL_TRANSDUCER_MODULE,
+        &STEEL_SYMBOL_MODULE,
+        &STEEL_IO_MODULE,
+        &STEEL_PORT_MODULE,
+        &STEEL_FS_MODULE,
+        &STEEL_META_MODULE,
+        &STEEL_JSON_MODULE,
+        &STEEL_CONSTANTS_MODULE,
+        &STEEL_SYNTAX_MODULE,
+        &STEEL_PROCESS_MODULE,
+        &STEEL_RESULT_MODULE,
+        &STEEL_OPTION_MODULE,
+        &STEEL_TYPE_ID_MODULE,
+        &STEEL_TIME_MODULE,
+        &STEEL_RANDOM_MODULE,
+        &STEEL_THREADING_MODULE,
+        &STEEL_BYTEVECTOR_MODULE,
+        &STEEL_GIT_MODULE,
+        &STEEL_HASH_MODULE,
+        &STEEL_MEMORY_MODULE,
+        &STEEL_TCP_MODULE,
+        &STEEL_HTTP_MODULE,
+        &STEEL_POLLING_MODULE,
+        #[cfg(feature = "dylibs")]
+        &STEEL_FFI_MODULE,
+        // Private modules
+        &STEEL_MUTABLE_VECTOR_MODULE,
+        &STEEL_PRIVATE_READER_MODULE,
+        &STEEL_IMMUTABLE_VECTOR_MODULE,
+    ]
+    .map(|x| (**x).clone());
+
 
     #[cfg(not(feature = "sync"))]
-    {
-        engine
-            .register_module(MAP_MODULE.with(|x| x.clone()))
-            .register_module(SET_MODULE.with(|x| x.clone()))
-            .register_module(LIST_MODULE.with(|x| x.clone()))
-            .register_module(STRING_MODULE.with(|x| x.clone()))
-            .register_module(VECTOR_MODULE.with(|x| x.clone()))
-            .register_module(STREAM_MODULE.with(|x| x.clone()))
-            .register_module(IDENTITY_MODULE.with(|x| x.clone()))
-            .register_module(NUMBER_MODULE.with(|x| x.clone()))
-            .register_module(EQUALITY_MODULE.with(|x| x.clone()))
-            .register_module(ORD_MODULE.with(|x| x.clone()))
-            .register_module(TRANSDUCER_MODULE.with(|x| x.clone()))
-            .register_module(SYMBOL_MODULE.with(|x| x.clone()))
-            .register_module(IO_MODULE.with(|x| x.clone()))
-            .register_module(FS_MODULE.with(|x| x.clone()))
-            .register_module(PORT_MODULE.with(|x| x.clone()))
-            .register_module(META_MODULE.with(|x| x.clone()))
-            .register_module(JSON_MODULE.with(|x| x.clone()))
-            .register_module(CONSTANTS_MODULE.with(|x| x.clone()))
-            .register_module(SYNTAX_MODULE.with(|x| x.clone()))
-            .register_module(PROCESS_MODULE.with(|x| x.clone()))
-            .register_module(RESULT_MODULE.with(|x| x.clone()))
-            .register_module(OPTION_MODULE.with(|x| x.clone()))
-            .register_module(TYPE_ID_MODULE.with(|x| x.clone()))
-            .register_module(PRELUDE_MODULE.with(|x| x.clone()))
-            .register_module(TIME_MODULE.with(|x| x.clone()))
-            .register_module(RANDOM_MODULE.with(|x| x.clone()))
-            .register_module(THREADING_MODULE.with(|x| x.clone()))
-            .register_module(BYTEVECTOR_MODULE.with(|x| x.clone()));
-
-        engine.register_module(GIT_MODULE.with(|x| x.clone()));
-
-        engine.register_module(HASHES_MODULE.with(|x| x.clone()));
-        engine.register_module(MEMORY_MODULE.with(|x| x.clone()));
-
-        if !sandbox {
-            engine
-                .register_module(TCP_MODULE.with(|x| x.clone()))
-                .register_module(HTTP_MODULE.with(|x| x.clone()))
-                .register_module(POLLING_MODULE.with(|x| x.clone()));
-        } else {
-            engine
-                .register_module(FS_MODULE_SB.with(|x| x.clone()))
-                .register_module(PROCESS_MODULE_SB.with(|x| x.clone()))
-                .register_module(GIT_MODULE_SB.with(|x| x.clone()))
-                .register_module(SANDBOXED_META_MODULE.with(|x| x.clone()))
-                .register_module(PORT_MODULE_WITHOUT_FILESYSTEM.with(|x| x.clone()))
-                .register_module(SB_PRELUDE.with(|x| x.clone()));
-        }
-
+    let modules = [
+        &MAP_MODULE,
+        &SET_MODULE,
+        &LIST_MODULE,
+        &STRING_MODULE,
+        &VECTOR_MODULE,
+        &STREAM_MODULE,
+        &IDENTITY_MODULE,
+        &NUMBER_MODULE,
+        &EQUALITY_MODULE,
+        &ORD_MODULE,
+        &TRANSDUCER_MODULE,
+        &SYMBOL_MODULE,
+        &IO_MODULE,
+        &PORT_MODULE,
+        &FS_MODULE,
+        &META_MODULE,
+        &JSON_MODULE,
+        &CONSTANTS_MODULE,
+        &SYNTAX_MODULE,
+        &PROCESS_MODULE,
+        &RESULT_MODULE,
+        &OPTION_MODULE,
+        &TYPE_ID_MODULE,
+        &TIME_MODULE,
+        &RANDOM_MODULE,
+        &THREADING_MODULE,
+        &BYTEVECTOR_MODULE,
+        &GIT_MODULE,
+        &HASHES_MODULE,
+        &MEMORY_MODULE,
+        &TCP_MODULE,
+        &HTTP_MODULE,
+        &POLLING_MODULE,
         #[cfg(feature = "dylibs")]
-        engine.register_module(FFI_MODULE.with(|x| x.clone()));
-
-        // Private module
-        engine.register_module(MUTABLE_VECTOR_MODULE.with(|x| x.clone()));
-        engine.register_module(PRIVATE_READER_MODULE.with(|x| x.clone()));
-
-        engine.register_module(IMMUTABLE_VECTOR_MODULE.with(|x| x.clone()));
-    }
+        &FFI_MODULE,
+        // Private modules
+        &MUTABLE_VECTOR_MODULE,
+        &PRIVATE_READER_MODULE,
+        &IMMUTABLE_VECTOR_MODULE,
+    ]
+    .map(|x| x.with(|x| x.clone()));
+    Vec::from(modules)
 }
 
 steel_parser::process_state! {
@@ -1053,27 +892,6 @@ pub static ALL_MODULES_RESERVED: &str = r#"
     (require-builtin steel/core/types as #%prim.)
     (require-builtin steel/threads as #%prim.)
     (require-builtin steel/bytevectors as #%prim.)
-"#;
-
-pub static SANDBOXED_MODULES: &str = r#"
-    (require-builtin steel/hash)
-    (require-builtin steel/sets)
-    (require-builtin steel/lists)
-    (require-builtin steel/strings)
-    (require-builtin steel/symbols)
-    (require-builtin steel/vectors)
-    (require-builtin steel/immutable-vectors)
-    (require-builtin steel/streams)
-    (require-builtin steel/identity)
-    (require-builtin steel/numbers)
-    (require-builtin steel/equality)
-    (require-builtin steel/ord)
-    (require-builtin steel/transducers)
-    (require-builtin steel/io)
-    (require-builtin steel/meta)
-    (require-builtin steel/json)
-    (require-builtin steel/constants)
-    (require-builtin steel/syntax)
 "#;
 
 // TODO: Clean this up a lot
@@ -2080,31 +1898,6 @@ fn steel_home_location() -> Option<String> {
     steel_home()
 }
 
-fn no_engines(_: &[SteelVal]) -> Result<SteelVal> {
-    stop!(Generic => "A sandboxed engine cannot make engines, load files or set environment variables.")
-}
-
-// The meta module, where what would leave the sandbox raises when called
-fn sandboxed_meta_module() -> BuiltInModule {
-    let mut module = meta_module();
-
-    for name in [
-        "Engine::new",
-        "Engine::clone",
-        "Engine::add-module",
-        "run!",
-        "get-value",
-        "load",
-        "emit-expanded",
-        "load-expanded",
-        "set-env-var!",
-    ] {
-        module.register_value(name, SteelVal::FuncV(no_engines));
-    }
-
-    module
-}
-
 /// Returns the message of an error object.
 ///
 /// (error-object-message error?) -> string?
@@ -2664,6 +2457,8 @@ fn syntax_case_match(pattern: SteelVal, literals: SteelVal, value: SteelVal) -> 
 
 // Syntax for a datum with the lexical context of `context`, as Racket's `datum->syntax`
 fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
+    use crate::rvals::rebuild::{rebuild, Part};
+
     let SteelVal::SyntaxObject(context) = &context else {
         stop!(TypeMismatch => "datum->syntax expects syntax for its context, found: {}", context);
     };
@@ -2676,29 +2471,26 @@ fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
 
     let scopes = context_scopes(context);
 
-    fn convert(
-        context: &crate::rvals::Syntax,
-        scopes: &steel_parser::scopes::ScopeSetId,
-        datum: &SteelVal,
-    ) -> SteelVal {
-        let span = context.syntax_loc();
-
-        match datum {
-            SteelVal::SyntaxObject(_) => datum.clone(),
-            SteelVal::ListV(items) => crate::rvals::Syntax::proto(
-                datum.clone(),
-                SteelVal::ListV(items.iter().map(|x| convert(context, scopes, x)).collect()),
-                span,
-            )
+    let span = context.syntax_loc();
+    let wrap = |datum: &SteelVal, syntax: SteelVal| -> SteelVal {
+        crate::rvals::Syntax::proto(datum.clone(), syntax, span)
             .with_scopes(scopes.clone())
-            .into(),
-            _ => crate::rvals::Syntax::proto(datum.clone(), datum.clone(), span)
-                .with_scopes(scopes.clone())
-                .into(),
-        }
-    }
+            .into()
+    };
 
-    Ok(convert(context, &scopes, &datum))
+    // Each list is wrapped once its items are, and so is everything else but syntax
+    let part = |datum: &SteelVal| {
+        Ok(match datum {
+            SteelVal::SyntaxObject(_) => Part::Keep,
+            SteelVal::ListV(_) => Part::Elements,
+            datum => Part::Replace(wrap(datum, datum.clone())),
+        })
+    };
+    let built = |datum: &SteelVal, items: Option<SteelVal>| {
+        Some(wrap(datum, items.unwrap_or_else(|| datum.clone())))
+    };
+    let syntax = rebuild(&datum, Some("datum->syntax"), part, built)?;
+    Ok(syntax.unwrap_or(datum))
 }
 
 // A part of a syntax object, with its symbols the interned ones under the names the code
@@ -2706,15 +2498,15 @@ fn datum_to_syntax(context: SteelVal, datum: SteelVal) -> Result<SteelVal> {
 fn interned_syntax_part(
     ctx: &mut VmCore,
     value: &SteelVal,
-    part: fn(&crate::rvals::Syntax) -> SteelVal,
+    part: fn(&crate::rvals::Syntax) -> Result<SteelVal>,
     written: bool,
 ) -> Result<SteelVal> {
     match value {
         SteelVal::SyntaxObject(syntax) => {
-            let value = part(syntax);
+            let value = part(syntax)?;
 
             if !written {
-                return Ok(ctx.intern_symbols(value));
+                return ctx.intern_symbols(value);
             }
 
             let written = ctx
@@ -2722,7 +2514,7 @@ fn interned_syntax_part(
                 .compiler
                 .write()
                 .constant_map
-                .written_symbols(&value);
+                .written_symbols(&value)?;
             Ok(written.unwrap_or(value))
         }
         _ => stop!(TypeMismatch => "expected a syntax object, found: {}", value),
@@ -2734,7 +2526,7 @@ fn syntax_e(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
     Some(interned_syntax_part(
         ctx,
         &args[0],
-        crate::rvals::Syntax::syntax_e,
+        |syntax| Ok(syntax.syntax_e()),
         true,
     ))
 }
@@ -2744,7 +2536,7 @@ fn syntax_to_datum(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVa
     Some(interned_syntax_part(
         ctx,
         &args[0],
-        crate::rvals::Syntax::syntax_datum,
+        |syntax| syntax.checked_datum(Some("syntax->datum")),
         true,
     ))
 }
@@ -2755,7 +2547,7 @@ fn kernel_syntax_e(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVa
     Some(interned_syntax_part(
         ctx,
         &args[0],
-        crate::rvals::Syntax::syntax_e,
+        |syntax| Ok(syntax.syntax_e()),
         false,
     ))
 }
@@ -2766,7 +2558,7 @@ fn kernel_syntax_to_datum(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
     Some(interned_syntax_part(
         ctx,
         &args[0],
-        crate::rvals::Syntax::syntax_datum,
+        |syntax| syntax.checked_datum(Some("syntax->datum")),
         false,
     ))
 }
@@ -2776,7 +2568,7 @@ fn raw_syntax_to_datum(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<Ste
     Some(interned_syntax_part(
         ctx,
         &args[0],
-        crate::rvals::Syntax::syntax_datum_raw,
+        |syntax| syntax.checked_datum(Some("syntax->datum")),
         false,
     ))
 }
@@ -2862,6 +2654,28 @@ pub fn read_one_syntax_object(port: &SteelPort) -> Result<SteelVal> {
         port,
         crate::parser::tryfrom_visitor::SyntaxObjectFromExprKind::try_from_expr_kind,
     )
+}
+
+// The docs of functions defined with them go in the engine's compiler. The table these
+// are given is one value every engine shares, which nothing writes to.
+#[steel_derive::context(name = "#%function-ptr-table-add", arity = Exact(3))]
+fn function_ptr_table_add(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    let doc = match SteelString::from_steelval(&args[2]) {
+        Ok(doc) => doc,
+        Err(e) => return Some(Err(e)),
+    };
+    ctx.thread
+        .compiler
+        .write()
+        .function_docs
+        .add(args[1].clone(), doc);
+    Some(Ok(SteelVal::Void))
+}
+
+#[steel_derive::context(name = "#%function-ptr-table-get", arity = Exact(2))]
+fn function_ptr_table_get(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal>> {
+    let doc = ctx.thread.compiler.read().function_docs.get(args[1].clone());
+    Some(Ok(doc.map(SteelVal::StringV).unwrap_or(SteelVal::BoolV(false))))
 }
 
 #[steel_derive::context(name = "#%intern", arity = Exact(1), args(Any), raises = Never)]
@@ -3247,7 +3061,7 @@ pub fn unbox(value: &crate::rvals::StrongBox) -> SteelVal {
 /// ```
 #[steel_derive::function(name = "set-strong-box!")]
 pub fn set_box(value: &crate::rvals::StrongBox, update_to: SteelVal) {
-    *value.write() = update_to;
+    value.write().0 = update_to;
 }
 
 /// Creates a strong box holding the given value. Use `unbox-strong` to read the
@@ -3439,7 +3253,7 @@ fn module_exports(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVal
             }
         }
     }
-    Some(module_exports_impl(ctx, args).map(|exports| ctx.intern_symbols(exports)))
+    Some(module_exports_impl(ctx, args).and_then(|exports| ctx.intern_symbols(exports)))
 }
 
 fn meta_module() -> BuiltInModule {
@@ -3451,8 +3265,8 @@ fn meta_module() -> BuiltInModule {
             "#%function-ptr-table",
             LambdaMetadataTable::new().into_steelval().unwrap(),
         )
-        .register_fn("#%function-ptr-table-add", LambdaMetadataTable::add)
-        .register_fn("#%function-ptr-table-get", LambdaMetadataTable::get)
+        .register_native_fn_definition(FUNCTION_PTR_TABLE_ADD_DEFINITION)
+        .register_native_fn_definition(FUNCTION_PTR_TABLE_GET_DEFINITION)
         .register_native_fn_definition(LOOKUP_DOC_CTX_DEFINITION)
         .register_fn("#%private-cycle-collector", SteelCycleCollector::from_root)
         .register_fn("#%private-cycle-collector-get", SteelCycleCollector::get)
@@ -3758,9 +3572,15 @@ fn path_to_source_id(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<Steel
     Some(path_to_source_id_impl(ctx, args))
 }
 
+// The require transformers look for files with these hooks. Modules from a loader aren't on
+// the disk, and outside a require there's no module to look from.
+fn finds_files() -> bool {
+    crate::compiler::modules::in_require_context()
+        && !crate::compiler::modules::module_loader_in_use()
+}
+
 fn path_up(relative: SteelString) -> SteelVal {
-    // Modules from a loader aren't on the disk
-    if crate::compiler::modules::module_loader_in_use() {
+    if !finds_files() {
         return SteelVal::BoolV(false);
     }
     let (dir, _) = crate::compiler::modules::requiring_location();
@@ -3794,7 +3614,7 @@ fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
 
 // The files matching the pattern from the requiring module's directory, without the module itself
 fn glob(pattern: SteelString) -> SteelVal {
-    if crate::compiler::modules::module_loader_in_use() {
+    if !finds_files() {
         return SteelVal::ListV(Default::default());
     }
     let (dir, own) = crate::compiler::modules::requiring_location();
@@ -4043,9 +3863,10 @@ pub fn error_from_error_with_span() -> SteelVal {
 
 pub fn raise_error_from_error() -> SteelVal {
     SteelVal::FuncV(|args: &[SteelVal]| -> Result<SteelVal> {
-        let steel_error = SteelErr::from_steelval(&args[0])?;
-
-        Err(steel_error)
+        let [error] = args else {
+            stop!(ArityMismatch => "raise-error expects 1 argument, found: {}", args.len());
+        };
+        Err(SteelErr::from_steelval(error)?)
     })
 }
 

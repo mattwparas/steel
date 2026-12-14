@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ast::{
-        self, lower_core_form, Atom, CoreForm, ExprKind, List, Macro, PatternPair,
-        SyntaxRules, Vector, QUASIQUOTE, QUOTE, QUASISYNTAX, SYNTAX_QUOTE, UNQUOTE, UNQUOTE_SPLICING, UNSYNTAX,
+        self, lower_core_form, Atom, CoreForm, ExprKind, List, Macro, PatternPair, SyntaxRules,
+        Vector, QUASIQUOTE, QUASISYNTAX, QUOTE, SYNTAX_QUOTE, UNQUOTE, UNQUOTE_SPLICING, UNSYNTAX,
         UNSYNTAX_SPLICING,
     },
     interner::InternedString,
@@ -809,7 +809,6 @@ impl<'a> Parser<'a> {
         ExprKind::List(List::new(thin_vec![q, val]))
     }
 
-
     fn increment_quasiquote_context_if_not_in_quote_context(&mut self) {
         // println!("INCREMENTING");
         if !self.quote_context {
@@ -1013,19 +1012,24 @@ impl<'a> Parser<'a> {
 
                                 match current_frame.exprs.first() {
                                     Some(ExprKind::Atom(Atom { syn }))
-                                        if is_quote_datum(&syn.ty) => match self.context.last() {
-                                        Some(
-                                            ParsingContext::Quasiquote(_)
-                                            | ParsingContext::QuasiquoteTick(_)
-                                            | ParsingContext::Quote(_)
-                                            | ParsingContext::QuoteTick(_),
-                                        ) => prev_frame.push(current_frame.into_expr(close)?)?,
-                                        _ => {
-                                            prev_frame.push(
-                                                self.maybe_lower_frame(current_frame, close)?,
-                                            )?;
+                                        if is_quote_datum(&syn.ty) =>
+                                    {
+                                        match self.context.last() {
+                                            Some(
+                                                ParsingContext::Quasiquote(_)
+                                                | ParsingContext::QuasiquoteTick(_)
+                                                | ParsingContext::Quote(_)
+                                                | ParsingContext::QuoteTick(_),
+                                            ) => {
+                                                prev_frame.push(current_frame.into_expr(close)?)?
+                                            }
+                                            _ => {
+                                                prev_frame.push(
+                                                    self.maybe_lower_frame(current_frame, close)?,
+                                                )?;
+                                            }
                                         }
-                                    },
+                                    }
                                     _ => {
                                         // println!("Converting to list");
                                         // println!("Context here: {:?}", self.context);
@@ -1038,7 +1042,8 @@ impl<'a> Parser<'a> {
                             | Some(ParsingContext::QuasiquoteTick(_)) => {
                                 match current_frame.exprs.first() {
                                     Some(ExprKind::Atom(Atom { syn }))
-                                        if is_quote_datum(&syn.ty) => {
+                                        if is_quote_datum(&syn.ty) =>
+                                    {
                                         // println!("Converting to quote inside quote tick");
                                         prev_frame
                                             .push(self.maybe_lower_frame(current_frame, close)?)?;
@@ -1760,7 +1765,7 @@ pub fn lower_syntax_rules(expr: ExprKind) -> Result<SyntaxRules> {
     };
 
     let syntax_vec = if let Some(ExprKind::List(l)) = next {
-        l.args
+        l.into_args()
     } else {
         return Err(ParseError::SyntaxError(
             "syntax-rules expects a list of new syntax forms used in the macro".to_string(),
@@ -1782,7 +1787,7 @@ pub fn lower_syntax_rules(expr: ExprKind) -> Result<SyntaxRules> {
                 ));
             }
 
-            let mut pair_iter = l.args.into_iter();
+            let mut pair_iter = l.into_args().into_iter();
             let mut pattern = pair_iter.next().unwrap();
             let mut template = pair_iter.next().unwrap();
             if let Some(ellipsis) = custom_ellipsis {
@@ -1890,7 +1895,7 @@ pub fn lower_macro_and_require_definitions(expr: ExprKind) -> Result<ExprKind> {
     }
 
     if as_list.map(List::is_require).unwrap_or_default() {
-        let mut raw = expr.into_list().args;
+        let mut raw = expr.into_list().into_args();
 
         let syn = raw.remove(0).into_atom_syntax_object().unwrap();
 
@@ -2159,7 +2164,7 @@ impl ASTLowerPass {
                     Some(form) if self.quote_depth == 0 => {
                         let value = core::mem::replace(value, List::new(thin_vec![]));
                         let args = if form == CoreForm::Quote {
-                            value.args
+                            value.into_args()
                         } else {
                             value.args_proper(form.keyword())?
                         };
@@ -2439,9 +2444,7 @@ mod parser_tests {
     }
 
     fn character(c: char) -> ExprKind {
-        ExprKind::Atom(Atom::new(SyntaxObject::default(
-            Datum::CharacterLiteral(c),
-        )))
+        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::CharacterLiteral(c))))
     }
 
     #[test]
@@ -2853,11 +2856,7 @@ mod parser_tests {
         assert_parse(
             "(quote (if 1 2))",
             &[ExprKind::Quote(Box::new(Quote::new(
-                ExprKind::List(List::new(thin_vec![
-                    atom("if"),
-                    int(1),
-                    int(2),
-                ])),
+                ExprKind::List(List::new(thin_vec![atom("if"), int(1), int(2),])),
                 SyntaxObject::default(Datum::Quote),
             )))],
         )
@@ -2868,11 +2867,7 @@ mod parser_tests {
         assert_parse(
             "'(if 1 2)",
             &[ExprKind::Quote(Box::new(Quote::new(
-                ExprKind::List(List::new(thin_vec![
-                    atom("if"),
-                    int(1),
-                    int(2),
-                ])),
+                ExprKind::List(List::new(thin_vec![atom("if"), int(1), int(2),])),
                 SyntaxObject::default(Datum::Quote),
             )))],
         )
@@ -2885,11 +2880,7 @@ mod parser_tests {
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
                     atom("if"),
-                    ExprKind::List(List::new(thin_vec![
-                        atom("if"),
-                        int(1),
-                        int(2),
-                    ])),
+                    ExprKind::List(List::new(thin_vec![atom("if"), int(1), int(2),])),
                     int(3),
                 ])),
                 SyntaxObject::default(Datum::Quote),
@@ -2904,11 +2895,7 @@ mod parser_tests {
             &[ExprKind::Quote(Box::new(Quote::new(
                 ExprKind::List(List::new(thin_vec![
                     atom("if"),
-                    ExprKind::List(List::new(thin_vec![
-                        atom("if"),
-                        int(1),
-                        int(2),
-                    ])),
+                    ExprKind::List(List::new(thin_vec![atom("if"), int(1), int(2),])),
                     int(3),
                 ])),
                 SyntaxObject::default(Datum::Quote),
@@ -2924,11 +2911,7 @@ mod parser_tests {
                 ExprKind::Quote(Box::new(Quote::new(
                     ExprKind::List(List::new(thin_vec![
                         atom("if"),
-                        ExprKind::List(List::new(thin_vec![
-                            atom("if"),
-                            int(1),
-                            int(2),
-                        ])),
+                        ExprKind::List(List::new(thin_vec![atom("if"), int(1), int(2),])),
                         int(3),
                     ])),
                     SyntaxObject::default(Datum::Quote),
@@ -3262,9 +3245,9 @@ mod parser_tests {
             &[ExprKind::Quote(
                 Quote::new(
                     ExprKind::List(List::new(thin_vec![
-                        ExprKind::Atom(Atom::new(SyntaxObject::default(
-                            Datum::BooleanLiteral(false),
-                        ))),
+                        ExprKind::Atom(Atom::new(SyntaxObject::default(Datum::BooleanLiteral(
+                            false
+                        ),))),
                         ExprKind::Quote(
                             Quote::new(
                                 List::new(thin_vec![]).into(),

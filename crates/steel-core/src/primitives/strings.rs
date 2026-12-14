@@ -87,17 +87,7 @@ fn regexp_replace(
     input: SteelString,
     insert: SteelString,
 ) -> Result<SteelVal> {
-    let regex = compiled_regex(pattern.as_str())?;
-    Ok(SteelVal::StringV(
-        regex
-            .replace(input.as_str(), |captures: &regex_lite::Captures| {
-                let mut out = String::new();
-                expand_insert(insert.as_str(), captures, &mut out);
-                out
-            })
-            .as_ref()
-            .into(),
-    ))
+    replace_matches(pattern, input, insert, 1, "regexp-replace")
 }
 
 fn regexp_replace_all(
@@ -105,17 +95,36 @@ fn regexp_replace_all(
     input: SteelString,
     insert: SteelString,
 ) -> Result<SteelVal> {
+    replace_matches(pattern, input, insert, 0, "regexp-replace*")
+}
+
+// Replaces the first `limit` matches, or all of them for 0. A match can be replaced by far
+// more than it was, so each replacement is reserved first. Once one can't be, the rest are
+// replaced by nothing and the error raised after.
+fn replace_matches(
+    pattern: SteelString,
+    input: SteelString,
+    insert: SteelString,
+    limit: usize,
+    who: &str,
+) -> Result<SteelVal> {
     let regex = compiled_regex(pattern.as_str())?;
-    Ok(SteelVal::StringV(
-        regex
-            .replace_all(input.as_str(), |captures: &regex_lite::Captures| {
-                let mut out = String::new();
-                expand_insert(insert.as_str(), captures, &mut out);
-                out
-            })
-            .as_ref()
-            .into(),
-    ))
+    // Each of these puts in at most a whole match
+    let references = insert.matches(['&', '\\']).count();
+    let mut over = Ok(());
+    let replaced = regex.replacen(input.as_str(), limit, |captures: &regex_lite::Captures| {
+        let mut out = String::new();
+        if over.is_ok() {
+            let most = references.saturating_mul(captures[0].len());
+            over = crate::limits::reserve(who, most.saturating_add(insert.len()));
+        }
+        if over.is_ok() {
+            expand_insert(insert.as_str(), captures, &mut out);
+        }
+        out
+    });
+    over?;
+    Ok(SteelVal::StringV(replaced.as_ref().into()))
 }
 
 /// Strings in Steel are immutable, fixed length arrays of characters. They are heap allocated, and
@@ -247,8 +256,8 @@ mod radix_fmt {
         acc[start..].reverse();
     }
 
-    pub fn big(acc: &mut Vec<u8>, value: BigInt, radix: usize) {
-        let fmt = value.to_str_radix(radix as u32);
+    pub fn big(acc: &mut Vec<u8>, value: &BigInt, radix: usize) {
+        let fmt = steel_parser::bignum::int_to_string(value, radix as u32);
         acc.extend(fmt.as_bytes());
     }
 }
@@ -269,11 +278,8 @@ fn format_number(acc: &mut Vec<u8>, value: &SteelVal, radix: Option<usize>) -> R
             }
         }
         SteelVal::BigNum(v) => {
-            if let Some(radix) = radix {
-                radix_fmt::big(acc, v.unwrap(), radix);
-            } else {
-                let _ = write!(acc, "{}", **v);
-            }
+            reserve_digits(v, radix)?;
+            radix_fmt::big(acc, v, radix.unwrap_or(10));
         }
         SteelVal::Rational(v) => {
             if let Some(radix) = radix {
@@ -287,15 +293,11 @@ fn format_number(acc: &mut Vec<u8>, value: &SteelVal, radix: Option<usize>) -> R
             }
         }
         SteelVal::BigRational(v) => {
-            if let Some(radix) = radix {
-                radix_fmt::big(acc, v.numer().clone(), radix);
-                acc.push(b'/');
-                radix_fmt::big(acc, v.denom().clone(), radix);
-            } else {
-                let _ = write!(acc, "{}", v.numer());
-                acc.push(b'/');
-                let _ = write!(acc, "{}", v.denom());
-            }
+            reserve_digits(v.numer(), radix)?;
+            reserve_digits(v.denom(), radix)?;
+            radix_fmt::big(acc, v.numer(), radix.unwrap_or(10));
+            acc.push(b'/');
+            radix_fmt::big(acc, v.denom(), radix.unwrap_or(10));
         }
         SteelVal::Complex(c) => {
             format_number(acc, &c.re, radix)?;
@@ -309,6 +311,12 @@ fn format_number(acc: &mut Vec<u8>, value: &SteelVal, radix: Option<usize>) -> R
     }
 
     Ok(())
+}
+
+// Checks there is memory for the digits of `n`
+fn reserve_digits(n: &num_bigint::BigInt, radix: Option<usize>) -> Result<()> {
+    let digits = steel_parser::bignum::digit_count(n.magnitude(), radix.unwrap_or(10) as u32);
+    crate::limits::reserve("number->string", digits)
 }
 
 fn number_to_string_impl(value: &SteelVal, radix: Option<usize>) -> Result<SteelVal> {
@@ -398,8 +406,11 @@ pub fn string_to_number(
         None
     };
 
-    let number = steel_parser::lexer::parse_number(value, radix);
-    number.into_steelval()
+    // a zero denominator is not a number, like any other unparseable string
+    match steel_parser::lexer::try_parse_number(value, radix) {
+        Ok(Some(number)) => number.into_steelval(),
+        _ => Ok(SteelVal::BoolV(false)),
+    }
 }
 
 /// Constructs a string from the given characters
@@ -694,7 +705,7 @@ pub fn make_string(k: usize, mut c: RestArgsIter<'_, char>) -> Result<SteelVal> 
     }
 
     let c = char.unwrap_or('\0');
-    crate::memory::reserve_memory("make-string", k.saturating_mul(c.len_utf8()))?;
+    crate::limits::reserve("make-string", k.saturating_mul(c.len_utf8()))?;
     Ok(core::iter::repeat_n(c, k).collect::<String>().into())
 }
 
@@ -721,7 +732,7 @@ pub fn replace(value: &SteelString, from: &SteelString, to: &SteelString) -> Res
     if to.len() > from.len() {
         let growth = to.len() - from.len();
         let most = (value.len() / from.len().max(1) + 1).saturating_mul(growth);
-        if crate::memory::reserve_memory("string-replace", value.len().saturating_add(most))
+        if crate::limits::reserve("string-replace", value.len().saturating_add(most))
             .is_err()
         {
             // Too much at worst, so count the matches
@@ -730,7 +741,7 @@ pub fn replace(value: &SteelString, from: &SteelString, to: &SteelString) -> Res
             } else {
                 value.matches(from.as_str()).count()
             };
-            crate::memory::reserve_memory(
+            crate::limits::reserve(
                 "string-replace",
                 value.len().saturating_add(matches.saturating_mul(growth)),
             )?;
@@ -767,7 +778,7 @@ pub fn to_string(args: &[SteelVal]) -> Result<SteelVal> {
     // while what it printed is still held
     let print = |value: &SteelVal| {
         let printed = value.to_string();
-        crate::memory::check_memory("printing in to-string").map(|()| printed)
+        crate::limits::check_memory("printing in to-string").map(|()| printed)
     };
 
     if let Some((first, rest)) = args.split_first() {
@@ -860,7 +871,7 @@ pub fn string_to_symbol(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<St
         val => builtin_stop!(TypeMismatch => "steel->string: expected string, found {}", val),
     };
 
-    Some(Ok(ctx.intern_symbols(SteelVal::SymbolV(value))))
+    Some(ctx.intern_symbols(SteelVal::SymbolV(value)))
 }
 
 /// Converts an integer into a string.
@@ -929,11 +940,8 @@ pub fn string_to_list(value: &SteelString, mut rest: RestArgsIter<isize>) -> Res
 
     let range = bounds(value.as_str(), i, j, "string->list")?;
 
-    Ok(value[range]
-        .chars()
-        .map(SteelVal::CharV)
-        .collect::<List<_>>()
-        .into())
+    let chars = value[range].chars().map(SteelVal::CharV);
+    Ok(crate::limits::collect::<_, List<_>>("string->list", chars)?.into())
 }
 
 /// Creates a new uppercased version of the input string
@@ -1138,12 +1146,9 @@ pub fn split_once(value: &SteelString, pat: &SteelString) -> SteelVal {
     args(String, String),
     raises = BadArgs
 )]
-pub fn split_many(value: &SteelString, pat: &SteelString) -> SteelVal {
-    let split: List<SteelVal> = value
-        .split(pat.as_str())
-        .map(|x| SteelVal::StringV(x.into()))
-        .collect();
-    split.into()
+pub fn split_many(value: &SteelString, pat: &SteelString) -> Result<SteelVal> {
+    let parts = value.split(pat.as_str()).map(|x| SteelVal::StringV(x.into()));
+    Ok(crate::limits::collect::<_, List<_>>("split-many", parts)?.into())
 }
 
 /// Checks if the input string starts with a prefix
@@ -1242,7 +1247,7 @@ pub fn string_append(mut rest: RestArgsIter<'_, &SteelString>) -> Result<SteelVa
     rest.0
         .try_fold("".to_string(), |accum, next| {
             let next = next?;
-            crate::memory::reserve_memory("string-append", next.len())?;
+            crate::limits::reserve("string-append", next.len())?;
             Ok(accum + next.as_str())
         })
         .map(|x| SteelVal::StringV(x.into()))
@@ -1543,7 +1548,8 @@ pub fn string_to_vector(value: &SteelString, mut rest: RestArgsIter<isize>) -> R
 
     let range = bounds(value.as_str(), start, end, "string->vector")?;
 
-    let chars: Vector<_> = value[range].chars().map(SteelVal::CharV).collect();
+    let chars = value[range].chars().map(SteelVal::CharV);
+    let chars: Vector<_> = crate::limits::collect("string->vector", chars)?;
 
     Ok(SteelVal::VectorV(Gc::new(chars).into()))
 }
@@ -1570,7 +1576,6 @@ fn bounds(
     j: Option<isize>,
     name: &str,
 ) -> Result<core::ops::Range<usize>> {
-
     let i = i.unwrap_or(0);
 
     if i < 0 {
@@ -1813,7 +1818,7 @@ fn string_join(
         };
 
         let sep_len = sep.as_ref().map_or(0, |sep| sep.len());
-        crate::memory::reserve_memory("string-join", s.len() + sep_len)?;
+        crate::limits::reserve("string-join", s.len() + sep_len)?;
         joined += s.as_str();
 
         if i + 1 < len {

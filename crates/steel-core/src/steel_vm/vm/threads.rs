@@ -27,6 +27,9 @@ pub struct ThreadHandle {
 
     pub(crate) forked_thread_handle: Option<std::sync::Weak<Mutex<SteelThread>>>,
 
+    // Disconnected once the thread is done: the thread holds the other end
+    pub(crate) finished: Option<crossbeam_channel::Receiver<()>>,
+
     // What the thread returned, until it is joined. A collection can't see
     // inside the join handle.
     pub(crate) result: Arc<Mutex<Option<SteelVal>>>,
@@ -74,13 +77,20 @@ impl SteelMutex {
     }
 
     // Attempt to lock it before killing the other one
-    pub fn lock(&self) -> SteelVal {
-        // Acquire the lock first
+    pub fn lock(&self) -> Result<SteelVal> {
+        // Nothing can wake a wait for the lock, so it waits in slices, between
+        // which an interrupt is seen
+        let guard = super::wait_interruptibly(
+            || {},
+            || {
+                self.mutex
+                    .try_lock_arc_for(std::time::Duration::from_millis(20))
+            },
+        )?;
         MutexGuard {
-            guard: AtomicCell::new(Some(self.mutex.lock_arc())),
+            guard: AtomicCell::new(Some(guard)),
         }
         .into_steelval()
-        .unwrap()
     }
 }
 
@@ -100,7 +110,7 @@ pub fn new_mutex() -> Result<SteelVal> {
 /// with the `lock!` function.
 #[steel_derive::function(name = "lock-acquire!")]
 pub fn mutex_lock(mutex: &SteelVal) -> Result<SteelVal> {
-    Ok(SteelMutex::as_ref(mutex)?.lock())
+    SteelMutex::as_ref(mutex)?.lock()
 }
 
 /// Unlock the given mutex.
@@ -115,6 +125,24 @@ pub fn mutex_unlock(mutex: &SteelVal) -> Result<SteelVal> {
 pub fn thread_join(handle: &SteelVal) -> Result<SteelVal> {
     // The handle is not kept borrowed while waiting, since a collection
     // reads it.
+    // Until the thread is done, the wait can be interrupted, and the thread can
+    // still be joined after
+    let finished = ThreadHandle::as_ref(handle)?.finished.clone();
+    if let Some(finished) = finished {
+        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+        super::wait_interruptibly(
+            move || {
+                let _ = wake.try_send(());
+            },
+            || {
+                crossbeam_channel::select! {
+                    recv(finished) -> _ => Some(()),
+                    recv(woken) -> _ => None,
+                }
+            },
+        )?;
+    }
+
     let (join_handle, result) = {
         let handle = ThreadHandle::as_ref(handle)?;
         let join_handle = handle.handle.lock().unwrap().take();
@@ -387,6 +415,7 @@ fn deserialize_individual_value_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Res
 
     // Nothing is defined unless all of it could be made. The heap's lock is
     // held already.
+    #[cfg(feature = "sync")]
     serializer
         .thread
         .with_locked_env_holding_heap(move |_, env| {
@@ -394,6 +423,10 @@ fn deserialize_individual_value_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Res
                 env.repl_define_idx(index, global);
             }
         });
+    #[cfg(not(feature = "sync"))]
+    for (index, global) in globals {
+        serializer.thread.global_env.repl_define_idx(index, global);
+    }
 
     let made = core::mem::take(&mut serializer.made_functions);
 
@@ -561,7 +594,7 @@ fn serialize_individual_value_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Resul
                 SteelVal::HeapAllocated(h) => {
                     matches!(h.get(), SteelVal::Custom(_) | SteelVal::PortV(_))
                 }
-                SteelVal::Boxed(b) => matches!(*b.read(), SteelVal::Custom(_) | SteelVal::PortV(_)),
+                SteelVal::Boxed(b) => matches!(b.read().0, SteelVal::Custom(_) | SteelVal::PortV(_)),
                 other => matches!(other, SteelVal::Custom(_) | SteelVal::PortV(_)),
             };
             let table_len = sctx.nodes.len();
@@ -831,6 +864,17 @@ struct Sent {
     forwarding: Vec<(u64, SteelVal)>,
 }
 
+// The channel lets go of what it holds first, so this has the last of it: which can be
+// a channel holding a channel, and so on
+impl Drop for Sent {
+    fn drop(&mut self) {
+        crate::rvals::cycles::drop_nested((
+            core::mem::take(&mut self.values),
+            core::mem::take(&mut self.forwarding),
+        ));
+    }
+}
+
 type InTransit = Arc<Mutex<Sent>>;
 
 fn visit_in_transit(
@@ -932,19 +976,35 @@ impl Channels {
 /// Using this directly is not recommended.
 #[steel_derive::native(name = "receivers-select", arity = AtLeast(0), returns = Number)]
 pub fn select(values: &[SteelVal]) -> Result<SteelVal> {
-    let mut selector = crossbeam_channel::Select::new();
-
+    if values.is_empty() {
+        stop!(ArityMismatch => "receivers-select expects at least one receiver");
+    }
     let borrows = values
         .iter()
         .map(|x| SteelReceiver::as_ref(x))
         .collect::<Result<smallvec::SmallVec<[_; 8]>>>()?;
 
-    for channel in &borrows {
-        selector.recv(&channel.receiver);
-    }
-
-    // Grab the index of the one that is ready first
-    selector.ready().into_steelval()
+    // An interrupt wakes the wait through `woken`, the last operation
+    let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+    let ready = super::wait_interruptibly(
+        move || {
+            let _ = wake.try_send(());
+        },
+        || {
+            let mut selector = crossbeam_channel::Select::new();
+            for channel in &borrows {
+                selector.recv(&channel.receiver);
+            }
+            selector.recv(&woken);
+            let ready = selector.ready();
+            if ready == borrows.len() {
+                let _ = woken.try_recv();
+                return None;
+            }
+            Some(ready)
+        },
+    )?;
+    ready.into_steelval()
 }
 
 #[steel_derive::function(name = "channels/new", args(), raises = Never)]
@@ -1016,7 +1076,20 @@ fn send_locked(sender: &SteelSender, in_transit: &mut Sent, value: SteelVal) -> 
 #[steel_derive::function(name = "channel/recv")]
 pub fn channel_recv(receiver: &SteelVal) -> Result<SteelVal> {
     let receiver = SteelReceiver::as_ref(receiver)?;
-    let (message, value) = receiver.receiver.recv().map_err(|_| {
+    // An interrupt wakes the wait through `woken`
+    let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+    let received = super::wait_interruptibly(
+        move || {
+            let _ = wake.try_send(());
+        },
+        || {
+            crossbeam_channel::select! {
+                recv(receiver.receiver) -> received => Some(received),
+                recv(woken) -> _ => None,
+            }
+        },
+    )?;
+    let (message, value) = received.map_err(|_| {
         throw!(Generic => "Unable to receive on the channel.
                 The channel is empty and disconnected")()
     })?;
@@ -1235,6 +1308,8 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     // Let this thread have its own interrupt handler
     let controller = ThreadStateController::default();
     thread.synchronizer.state = controller.clone();
+    // Interrupting this thread interrupts the new one
+    ctx.thread.synchronizer.state.adopt(controller.clone(), false);
     // This thread needs its own context
     thread.synchronizer.ctx = Arc::new(std::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
@@ -1268,9 +1343,12 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     let opened = registered.clone();
     let result = Arc::new(Mutex::new(None));
     let returned = result.clone();
+    // The thread drops `done` as it ends, which wakes `thread-join!`
+    let (done, finished) = crossbeam_channel::bounded::<()>(0);
 
     #[cfg(feature = "biased")]
-    let handle = steel_rc::with_explicit_merge(move || {
+    let handle = steel_rc::try_with_explicit_merge(std::thread::Builder::new(), move || {
+        let _done = done;
         #[cfg(feature = "memory-limits")]
         let _running = running;
         let mut thread = thread;
@@ -1292,7 +1370,8 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     });
 
     #[cfg(not(feature = "biased"))]
-    let handle = std::thread::spawn(move || {
+    let handle = std::thread::Builder::new().spawn(move || {
+        let _done = done;
         #[cfg(feature = "memory-limits")]
         let _running = running;
         let mut thread = thread;
@@ -1313,6 +1392,16 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
         returned
     });
 
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(e) => {
+            return Some(Err(SteelErr::new(
+                ErrorKind::Generic,
+                format!("spawn-native-thread: the system can't start another thread: {e}"),
+            )))
+        }
+    };
+
     let thread = handle.thread().clone();
 
     let value = ThreadHandle {
@@ -1321,6 +1410,7 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
         thread_state_manager: controller,
         forked_thread_handle: None,
         result: returned,
+        finished: Some(finished),
     }
     .into_steelval()
     .unwrap();

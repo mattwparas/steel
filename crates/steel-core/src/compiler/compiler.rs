@@ -430,6 +430,9 @@ pub(crate) struct KernelDefMacroSpec {
     pub(crate) name_mangler: NameMangler,
 }
 
+/// The fields and mutability of the structs a top level defines, by name
+pub(crate) type TopLevelStructs = FxHashMap<InternedString, (Vec<InternedString>, bool)>;
+
 #[derive(Clone)]
 pub struct Compiler {
     pub(crate) symbol_map: SymbolMap,
@@ -477,6 +480,9 @@ pub struct Compiler {
     pub(crate) redefined_builtins: FxHashSet<InternedString>,
 
     top_level_variables: FxHashSet<InternedString>,
+    // Docs of the functions defined with them (`#%function-ptr-table-add`)
+    pub(crate) function_docs: LambdaMetadataTable,
+    top_level_structs: TopLevelStructs,
     template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
 
     // While a compile lowers its modules one at a time: the constants the ones
@@ -529,6 +535,7 @@ pub(crate) struct SavedCompiler {
     sources: Sources,
     redefined_builtins: FxHashSet<InternedString>,
     top_level_variables: FxHashSet<InternedString>,
+    top_level_structs: TopLevelStructs,
     template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
     // Local names the renamer has handed out: names stay unique across compiles
     issued_names: (Vec<InternedString>, Vec<(InternedString, u32)>),
@@ -617,6 +624,7 @@ pub(crate) struct SavedCompilerDelta {
     sources: Sources,
     redefined_builtins: FxHashSet<InternedString>,
     top_level_variables: FxHashSet<InternedString>,
+    top_level_structs: TopLevelStructs,
     template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
     issued_names: (Vec<InternedString>, Vec<(InternedString, u32)>),
 }
@@ -638,6 +646,7 @@ impl SavedCompiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
             issued_names,
         } = self;
@@ -657,6 +666,7 @@ impl SavedCompiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
             issued_names,
         }
@@ -677,6 +687,7 @@ impl SavedCompiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
             issued_names,
         } = delta;
@@ -695,6 +706,7 @@ impl SavedCompiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
             issued_names,
         }
@@ -726,6 +738,7 @@ impl Compiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
             issued_names,
         } = delta;
@@ -783,7 +796,10 @@ impl Compiler {
             sources,
             redefined_builtins,
             top_level_variables,
+            top_level_structs,
             template_imports,
+            // Not saved, as the table it replaces wasn't (its values can't be serialized)
+            function_docs: _,
         } = self;
         SavedCompiler {
             symbol_map: symbol_map.clone(),
@@ -798,6 +814,7 @@ impl Compiler {
             sources: sources.clone(),
             redefined_builtins: redefined_builtins.clone(),
             top_level_variables: top_level_variables.clone(),
+            top_level_structs: top_level_structs.clone(),
             template_imports: template_imports.clone(),
             issued_names: shadowed_variable_renamer.issued_names(),
         }
@@ -875,8 +892,7 @@ impl Compiler {
             // If this is specifically the meta doc, we can attempt to
             // grab a quick one here
             if module.name().as_ref() == "steel/meta" {
-                let table = module.try_get_ref("#%function-ptr-table").unwrap();
-                let doc = LambdaMetadataTable::as_ref(&table).unwrap().get(value);
+                let doc = self.function_docs.get(value);
                 return doc.map(StringOrSteelString::SteelString);
             }
 
@@ -1020,6 +1036,8 @@ impl Compiler {
             builtin_modules,
             redefined_builtins: FxHashSet::default(),
             top_level_variables: FxHashSet::default(),
+            top_level_structs: TopLevelStructs::default(),
+            function_docs: LambdaMetadataTable::new(),
             template_imports: Vec::new(),
             module_constants: Vec::new(),
             pending_snapshots: Vec::new(),
@@ -1063,6 +1081,8 @@ impl Compiler {
             builtin_modules,
             redefined_builtins: FxHashSet::default(),
             top_level_variables: FxHashSet::default(),
+            top_level_structs: TopLevelStructs::default(),
+            function_docs: LambdaMetadataTable::new(),
             template_imports: Vec::new(),
             module_constants: Vec::new(),
             pending_snapshots: Vec::new(),
@@ -1136,6 +1156,11 @@ impl Compiler {
 
     pub fn set_require_base(&mut self, base: Option<PathBuf>) {
         self.module_manager.set_require_base(base);
+    }
+
+    // Requires find only named modules, or what a module loader gives
+    pub(crate) fn forbid_file_requires(&mut self) {
+        self.module_manager.forbid_file_requires();
     }
 
     pub fn add_search_directory(&mut self, dir: PathBuf) {
@@ -1453,7 +1478,11 @@ impl Compiler {
             InternedString::from_static("top-level"),
         );
         let variables = self.top_level_variables.clone();
+        let structs = crate::parser::expand_visitor::TopLevelStructs::set(core::mem::take(
+            &mut self.top_level_structs,
+        ));
         let expanded = self.expand_top_level_forms(expanded_statements, path);
+        self.top_level_structs = structs.take_back();
         if expanded.is_err() {
             self.top_level_variables = variables;
         }

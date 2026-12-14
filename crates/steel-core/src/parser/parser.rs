@@ -298,6 +298,12 @@ fn real_literal_to_steelval(r: RealLiteral) -> Result<SteelVal, SteelErr> {
                     (_, _) => BigRational::new(numer.into(), denom.into()).into_steelval(),
                 }
             }
+            (_, IntLiteral::Small(0)) => {
+                steelerr!(BadSyntax => "division by zero in {}/0", numer)
+            }
+            (_, IntLiteral::Big(d)) if d.sign() == num_bigint::Sign::NoSign => {
+                steelerr!(BadSyntax => "division by zero in {}/0", numer)
+            }
             (_, _) => BigRational::new(numer.into(), denom.into()).into_steelval(),
         },
         RealLiteral::Float(f) => f.into_steelval(),
@@ -340,7 +346,11 @@ impl TryFrom<Datum<InternedString>> for SteelVal {
             BooleanLiteral(x) => Ok(BoolV(x)),
             Identifier(x) => Ok(SymbolV(x.into())),
             Number(x) => x.resolve().into_steelval(),
-            StringLiteral(x) => Ok(StringV(x.into())),
+            // A copy each time, so code that holds a large string many times is checked
+            StringLiteral(x) => {
+                crate::limits::check_memory("converting code")?;
+                Ok(StringV(x.into()))
+            }
             Keyword(x) => Ok(crate::rvals::keyword_value(x.resolve())),
             If => Ok(SymbolV("if".into())),
             Define => Ok(SymbolV("define".into())),
@@ -363,26 +373,6 @@ impl TryFrom<SyntaxObject> for SteelVal {
     type Error = SteelErr;
 
     fn try_from(e: SyntaxObject) -> core::result::Result<Self, Self::Error> {
-        match e.ty {
-            CharacterLiteral(x) => Ok(CharV(x)),
-            BooleanLiteral(x) => Ok(BoolV(x)),
-            Identifier(x) => Ok(SymbolV(x.into())),
-            Number(x) => x.resolve().into_steelval(),
-            StringLiteral(x) => Ok(StringV(x.into())),
-            Keyword(x) => Ok(crate::rvals::keyword_value(x.resolve())),
-            If => Ok(SymbolV("if".into())),
-            Define => Ok(SymbolV("define".into())),
-            Let => Ok(SymbolV("let".into())),
-            TestLet => Ok(SymbolV("%plain-let".into())),
-            Return => Ok(SymbolV("return!".into())),
-            Begin => Ok(SymbolV("begin".into())),
-            Lambda => Ok(SymbolV(LAMBDA_SYMBOL.with(|x| x.clone()))),
-            Quote => Ok(SymbolV("quote".into())),
-            DefineSyntax => Ok(SymbolV("define-syntax".into())),
-            SyntaxRules => Ok(SymbolV("syntax-rules".into())),
-            Ellipses => Ok(SymbolV("...".into())),
-            Set => Ok(SymbolV("set!".into())),
-            Require => Ok(SymbolV("require".into())),
-        }
+        SteelVal::try_from(e.ty)
     }
 }

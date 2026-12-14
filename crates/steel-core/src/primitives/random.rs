@@ -28,7 +28,12 @@ pub fn random_module() -> BuiltInModule {
         // .register_doc("thread-rng!", THREAD_RNG_DOC)
         .register_fn("rng->gen-usize", || rng().random::<u64>())
         // .register_doc("rng->gen-usize", RNG_GEN_USIZE)
-        .register_fn("rng->gen-range", |x: i64, y: i64| rng().random_range(x..y));
+        .register_fn("rng->gen-range", |x: i64, y: i64| -> crate::rvals::Result<i64> {
+            if x >= y {
+                crate::stop!(Generic => "rng->gen-range: the range {}..{} is empty", x, y);
+            }
+            Ok(rng().random_range(x..y))
+        });
 
     module
 }

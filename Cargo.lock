@@ -4974,6 +4974,7 @@ dependencies = [
  "lasso",
  "log",
  "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
  "once_cell",

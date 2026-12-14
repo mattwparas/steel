@@ -32,7 +32,11 @@ use crate::{
     steel_vm::register_fn::RegisterFn,
     values::lists::List,
 };
-use crate::{stdlib::KERNEL, steel_vm::engine::Engine, SteelVal};
+use crate::{
+    stdlib::KERNEL,
+    steel_vm::engine::{Capabilities, Engine},
+    SteelVal,
+};
 
 use steel_parser::expr_list;
 use thin_vec::{thin_vec, ThinVec};
@@ -46,51 +50,60 @@ use super::{
     visitors::VisitorMutRef,
 };
 
-steel_parser::process_state! {
-    #[state(Remade)]
-    thread_local! {
-        pub(crate) static KERNEL_IMAGE: Engine = Engine::new_bootstrap_kernel(false);
-    }
-    #[state(Remade)]
-    thread_local! {
-        pub(crate) static KERNEL_IMAGE_SB: Engine = Engine::new_bootstrap_kernel(true);
-    }
-}
-
-steel_parser::process_state! {
-    #[state(Remade)]
+/// A fresh copy of the kernel image for `capabilities`: an engine with the builtin modules
+/// and the code every engine starts with. Each set of capabilities has one, made the first
+/// time an engine needs it.
+pub(crate) fn fresh_kernel_image(capabilities: Capabilities) -> Engine {
     #[cfg(feature = "sync")]
-    pub static STATIC_KERNEL_IMAGE: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(false));
-}
-steel_parser::process_state! {
-    #[state(Remade)]
-    #[cfg(feature = "sync")]
-    pub static STATIC_KERNEL_IMAGE_SB: Lazy<Engine> = Lazy::new(|| Engine::new_bootstrap_kernel(true));
-}
-
-pub(crate) fn fresh_kernel_image(sandbox: bool) -> Engine {
-    // Just deep clone the env coming out
-
-    if sandbox {
-        #[cfg(feature = "sync")]
-        {
-            STATIC_KERNEL_IMAGE_SB.deep_clone()
+    {
+        steel_parser::process_state! {
+            #[state(Remade)]
+            static KERNEL_IMAGES: std::sync::Mutex<Vec<(Capabilities, Arc<Engine>)>> =
+                std::sync::Mutex::new(Vec::new());
         }
+        let found = KERNEL_IMAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(made_for, _)| *made_for == capabilities)
+            .map(|(_, image)| image.clone());
+        let image = found.unwrap_or_else(|| {
+            // Made outside the lock, which a nested image would wait on
+            let image = Arc::new(Engine::new_bootstrap_kernel(capabilities));
+            let mut images = KERNEL_IMAGES.lock().unwrap();
+            match images.iter().find(|(made_for, _)| *made_for == capabilities) {
+                Some((_, first)) => first.clone(),
+                None => {
+                    images.push((capabilities, image.clone()));
+                    image
+                }
+            }
+        });
+        image.deep_clone()
+    }
 
-        #[cfg(not(feature = "sync"))]
-        {
-            KERNEL_IMAGE_SB.with(|x| x.deep_clone())
+    #[cfg(not(feature = "sync"))]
+    {
+        steel_parser::process_state! {
+            #[state(Remade)]
+            thread_local! {
+                static KERNEL_IMAGES: core::cell::RefCell<Vec<(Capabilities, alloc::rc::Rc<Engine>)>> =
+                    const { core::cell::RefCell::new(Vec::new()) };
+            }
         }
-    } else {
-        #[cfg(feature = "sync")]
-        {
-            STATIC_KERNEL_IMAGE.deep_clone()
-        }
-
-        #[cfg(not(feature = "sync"))]
-        {
-            KERNEL_IMAGE.with(|x| x.deep_clone())
-        }
+        let found = KERNEL_IMAGES.with(|images| {
+            images
+                .borrow()
+                .iter()
+                .find(|(made_for, _)| *made_for == capabilities)
+                .map(|(_, image)| image.clone())
+        });
+        let image = found.unwrap_or_else(|| {
+            let image = alloc::rc::Rc::new(Engine::new_bootstrap_kernel(capabilities));
+            KERNEL_IMAGES.with(|images| images.borrow_mut().push((capabilities, image.clone())));
+            image
+        });
+        image.deep_clone()
     }
 }
 
@@ -1207,8 +1220,7 @@ fn instance_code(
 }
 
 // A module's code defines every name it imports, and the compiler drops the unused ones at
-// the top level. An instance would look all of them up, some in modules the sandbox leaves
-// out, so the unused ones are removed here.
+// the top level. An instance would look all of them up, so the unused ones are removed here.
 fn remove_unused_imports(body: &mut ThinVec<ExprKind>) {
     fn is_import(expr: &ExprKind) -> Option<InternedString> {
         let ExprKind::Define(d) = expr else {
@@ -1786,7 +1798,8 @@ pub struct Kernel {
     phase1_renames: FxHashMap<String, Vec<(String, String)>>,
     // The macros each module's templates refer to by the module's prefix
     macro_modules: FxHashMap<CompactString, MacroModule>,
-    sandboxed: bool,
+    // What its transformer code can reach outside the engine
+    pub(crate) capabilities: Capabilities,
     // The macros the kernel defines itself, in the default environment
     builtin_macros: FxHashSet<InternedString>,
     // Macros defined in functions, with the scopes where each is defined
@@ -1921,8 +1934,6 @@ fn register_transformer_functions(engine: &mut Engine, transformers: &Transforme
     );
 }
 
-// The builtin modules a sandboxed kernel leaves out
-const SANDBOXED_MODULES: &[&str] = &["steel/tcp", "steel/http", "steel/polling"];
 
 // Macros that a module's templates and procedural macros refer to by the module's prefix.
 // The module defines or imports them.
@@ -2352,7 +2363,7 @@ fn splice_phase1(expr: ExprKind, out: &mut Vec<ExprKind>) {
             if crate::parser::expand_visitor::is_begin(&l)
                 && l.args.iter().skip(1).any(has_phase1) =>
         {
-            l.args
+            l.into_args()
                 .into_iter()
                 .skip(1)
                 .for_each(|x| splice_phase1(x, out))
@@ -2401,7 +2412,7 @@ pub(crate) struct SavedKernel {
     phase1_macros: FxHashMap<String, FxHashMap<InternedString, SteelMacro>>,
     phase1_renames: FxHashMap<String, Vec<(String, String)>>,
     macro_modules: FxHashMap<CompactString, MacroModule>,
-    sandboxed: bool,
+    capabilities: u16,
     builtin_macros: FxHashSet<InternedString>,
     local_macros: FxHashMap<InternedString, LocalCaptures>,
     macro_scopes: FxHashMap<InternedString, steel_parser::scopes::ScopeSetId>,
@@ -2429,7 +2440,7 @@ impl Kernel {
             phase1_macros,
             phase1_renames,
             macro_modules,
-            sandboxed,
+            capabilities,
             builtin_macros,
             local_macros,
             macro_scopes,
@@ -2461,7 +2472,7 @@ impl Kernel {
             phase1_macros: phase1_macros.clone(),
             phase1_renames: phase1_renames.clone(),
             macro_modules: macro_modules.clone(),
-            sandboxed: *sandboxed,
+            capabilities: capabilities.bits(),
             builtin_macros: builtin_macros.clone(),
             local_macros: local_macros.clone(),
             macro_scopes: macro_scopes.clone(),
@@ -2504,7 +2515,7 @@ impl Kernel {
             phase1_macros: saved.phase1_macros,
             phase1_renames: saved.phase1_renames,
             macro_modules: saved.macro_modules,
-            sandboxed: saved.sandboxed,
+            capabilities: Capabilities::from_bits(saved.capabilities),
             builtin_macros: saved.builtin_macros,
             local_macros: saved.local_macros,
             macro_scopes: saved.macro_scopes,
@@ -2567,18 +2578,21 @@ impl Kernel {
     }
 
     pub fn new() -> Self {
-        Self::with_sandbox(Self::default_sandbox())
+        Self::with_capabilities(Self::default_capabilities())
     }
 
-    // Whether macros are sandboxed unless an engine asks otherwise
-    pub(crate) fn default_sandbox() -> bool {
-        !cfg!(feature = "unsandboxed-kernel")
+    // What macros can reach unless an engine says otherwise: nothing outside the engine
+    pub(crate) fn default_capabilities() -> Capabilities {
+        match cfg!(feature = "unsandboxed-kernel") {
+            true => Capabilities::ALL,
+            false => Capabilities::NONE,
+        }
     }
 
-    // Without the sandbox, transformer code can use the file system, processes and the
-    // network, like programs can
-    pub(crate) fn with_sandbox(sandbox: bool) -> Self {
-        let mut engine = fresh_kernel_image(sandbox);
+    pub(crate) fn with_capabilities(capabilities: Capabilities) -> Self {
+        // Made while a program compiles, which its interrupts would leave half made
+        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
+        let mut engine = fresh_kernel_image(capabilities);
         if RECORD_KERNEL_ENGINE.with(|x| x.get()) {
             engine.virtual_machine.recording.start();
         }
@@ -2596,8 +2610,7 @@ impl Kernel {
         // The kernel image imports the stdlib, control and ports modules, which kernel.scm uses
         // Run the script for building the core interface for structs
         if let Err(err) = engine.compile_and_run_raw_program(KERNEL) {
-            engine.raise_error(err);
-            panic!("Kernel failed to load: This shouldn't happen!");
+            panic!("Kernel failed to load: This shouldn't happen! {err}");
         }
 
         // The kernel's own macros, which a program's definitions don't replace
@@ -2625,7 +2638,7 @@ impl Kernel {
             phase1_macros: FxHashMap::default(),
             phase1_renames: FxHashMap::default(),
             macro_modules: FxHashMap::default(),
-            sandboxed: sandbox,
+            capabilities,
             local_macros: FxHashMap::default(),
             macro_scopes: FxHashMap::default(),
             phase1_aliases: FxHashMap::default(),
@@ -2840,7 +2853,7 @@ impl Kernel {
                 IndexKind::BeginForSyntax(i) => {
                     let begin_for_syntax = exprs.remove(i);
 
-                    let mut iter = begin_for_syntax.into_list().args.into_iter();
+                    let mut iter = begin_for_syntax.into_list().into_args().into_iter();
                     iter.next();
 
                     exprs_buffer.extend(iter.rev().map(|x| (false, x)));
@@ -3692,13 +3705,14 @@ impl Kernel {
     pub(crate) fn share_module(&mut self, module: &BuiltInModule) {
         let name = module.name();
 
-        if self.sandboxed && SANDBOXED_MODULES.contains(&name.as_ref()) {
+        if self.engine.has_module(name.as_ref()) {
             return;
         }
 
-        if !self.engine.has_module(name.as_ref()) {
-            self.engine.register_module(module.clone());
-        }
+        // A builtin module as the kernel's capabilities have it; the host's own are its call
+        let module = crate::steel_vm::sandbox::restricted(module, self.capabilities)
+            .unwrap_or_else(|| module.clone());
+        self.engine.register_module(module);
     }
 
     // Runs module code at phase 1. `shared` are the modules it instantiates for everyone.
@@ -4007,6 +4021,7 @@ impl Kernel {
         environment: &str,
         suspendable: bool,
     ) -> Result<SteelVal> {
+        crate::limits::check_scopes()?;
         let literals = crate::parser::expand_visitor::LiteralModule::set(Some(environment.into()));
         let can_ask = spec_requests::suspendable(suspendable);
         let result = self

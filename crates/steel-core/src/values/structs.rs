@@ -211,17 +211,24 @@ impl Custom for StructTypeDescriptor {
 // How many struct types there are, which is one past the largest key.
 steel_parser::process_state! {
     #[state(Remade)]
+    #[cfg(feature = "sync")]
     static STRUCT_TYPE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 }
 
 impl StructTypeDescriptor {
+    // How many struct types there are. Without `sync` each thread has its own.
+    fn count() -> usize {
+        #[cfg(feature = "sync")]
+        return STRUCT_TYPE_COUNT.load(Ordering::Acquire);
+        #[cfg(not(feature = "sync"))]
+        return with_vtable(|vtable| vtable.entries.len());
+    }
+
     /// The descriptor a `#%struct-type-key` result stands for.
     #[inline]
     pub(crate) fn from_key_value(key: &SteelVal) -> Result<Self> {
         match key {
-            SteelVal::IntV(key)
-                if *key >= 0 && (*key as usize) < STRUCT_TYPE_COUNT.load(Ordering::Acquire) =>
-            {
+            SteelVal::IntV(key) if *key >= 0 && (*key as usize) < Self::count() => {
                 Ok(Self(*key as usize))
             }
             _ => stop!(TypeMismatch => "expected a struct type key, found: {}", key),
@@ -716,16 +723,11 @@ impl MutableStructRef {
 
     #[inline]
     pub fn is_transparent(&self) -> bool {
-        self.get_property(&STATIC_TRANSPARENT_KEY)
-            .and_then(|x| x.as_bool())
-            .unwrap_or_default()
+        with_vtable(|vtable| vtable.entries[self.descriptor().0].transparent)
     }
 
     pub(crate) fn get_property(&self, val: &SteelVal) -> Option<SteelVal> {
-        STATIC_VTABLE.read().entries[self.descriptor().0]
-            .properties
-            .get(val)
-            .cloned()
+        with_vtable(|vtable| vtable.entries[self.descriptor().0].properties.get(val).cloned())
     }
 
     // Runs `f` on the fields, under the struct's lock once there is more
@@ -812,7 +814,7 @@ impl MutableStructRef {
 
     /// The field that holds the procedure an applicable struct runs.
     pub(crate) fn maybe_proc(&self) -> Option<SteelVal> {
-        let index = STATIC_VTABLE.read().entries[self.descriptor().0].proc?;
+        let index = with_vtable(|vtable| vtable.entries[self.descriptor().0].proc)?;
         self.get_index(index)
     }
 
@@ -1023,14 +1025,15 @@ impl StructRef {
     pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
         VTABLE
             .with(|x| x.borrow().entries[self.descriptor().0].proc)
-            .map(|s| &self.fields()[s])
+            .and_then(|s| self.fields().get(s))
     }
 
     #[cfg(feature = "sync")]
     pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
+        // `#%vtable-update-entry!` doesn't check the field is there
         STATIC_VTABLE.read().entries[self.descriptor().0]
             .proc
-            .map(|s| &self.fields()[s])
+            .and_then(|s| self.fields().get(s))
     }
 
     #[inline]
@@ -1319,8 +1322,7 @@ impl UserDefinedStruct {
         VTABLE.with(|x| {
             x.borrow().entries[self.type_descriptor.0]
                 .proc
-                .as_ref()
-                .map(|s| &self.fields[*s])
+                .and_then(|s| self.fields.get(s))
         })
     }
 
@@ -1328,8 +1330,7 @@ impl UserDefinedStruct {
     pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
         STATIC_VTABLE.read().entries[self.type_descriptor.0]
             .proc
-            .as_ref()
-            .map(|s| &self.fields[*s])
+            .and_then(|s| self.fields.get(s))
     }
 
     fn new_with_options(
@@ -1630,6 +1631,8 @@ fn populate_fields_offsets<'a>(
     Ok(())
 }
 
+const MAX_STRUCT_FIELDS: isize = 1 << 16;
+
 pub fn make_struct_type(args: &[SteelVal]) -> Result<SteelVal> {
     if !(args.len() == 2 || args.len() == 3) {
         stop!(ArityMismatch => "make-struct-type expects 2 or 3 args, found: {}", args.len())
@@ -1644,6 +1647,12 @@ pub fn make_struct_type(args: &[SteelVal]) -> Result<SteelVal> {
     let SteelVal::IntV(field_count) = &args[1] else {
         stop!(TypeMismatch => format!("make-struct-type expected an integer for the field count, found: {}", &args[0]));
     };
+
+    // A getter is made for each field, in a loop nothing interrupts
+    if !(0..=MAX_STRUCT_FIELDS).contains(field_count) {
+        stop!(Generic => "make-struct-type: a struct can have 0 to {} fields, found: {}", MAX_STRUCT_FIELDS, field_count);
+    }
+    crate::limits::reserve_values("make-struct-type", (*field_count as usize).saturating_mul(8))?;
 
     let relative_module = args.get(2).and_then(|x| x.as_string()).cloned();
 
@@ -1941,54 +1950,31 @@ impl VTable {
 
     /// Whether `descriptor` is a struct type with the name and module of
     /// `entry`.
-    #[cfg(feature = "sync")]
     pub(crate) fn matches_sendable_entry(
         descriptor: StructTypeDescriptor,
         entry: &SendableVTableEntry,
     ) -> bool {
-        STATIC_VTABLE
-            .read()
-            .entries
-            .get(descriptor.0)
-            .is_some_and(|existing| {
-                existing.module.as_ref().map(|x| x.as_str())
-                    == entry.module.as_ref().map(|x| x.as_str())
-                    && existing.name == entry.name
-            })
-    }
-
-    #[cfg(feature = "sync")]
-    pub fn get_by_sendable_entry(entry: &SendableVTableEntry) -> Option<StructTypeDescriptor> {
-        let guard = STATIC_VTABLE.read();
-
-        for (idx, existing_entry) in guard.entries.iter().enumerate() {
-            if existing_entry.module.as_ref().map(|x| x.as_str())
-                == entry.module.as_ref().map(|x| x.as_str())
-                && existing_entry.name == entry.name
-            {
-                return Some(StructTypeDescriptor(idx));
-            }
-        }
-
-        None
-    }
-
-    #[cfg(not(feature = "sync"))]
-    pub fn get_by_sendable_entry(entry: &SendableVTableEntry) -> Option<StructTypeDescriptor> {
-        VTABLE.with(|x| {
-            let guard = x.borrow();
-
-            for (idx, existing_entry) in guard.entries.iter().enumerate() {
-                if existing_entry.module.as_ref().map(|x| x.as_str())
-                    == entry.module.as_ref().map(|x| x.as_str())
-                    && existing_entry.name == entry.name
-                {
-                    return Some(StructTypeDescriptor(idx));
-                }
-            }
-
-            None
+        with_vtable(|vtable| {
+            vtable
+                .entries
+                .get(descriptor.0)
+                .is_some_and(|existing| Self::is_sendable_entry(existing, entry))
         })
+    }
+
+    pub fn get_by_sendable_entry(entry: &SendableVTableEntry) -> Option<StructTypeDescriptor> {
+        with_vtable(|vtable| {
+            vtable
+                .entries
+                .iter()
+                .position(|existing| Self::is_sendable_entry(existing, entry))
+                .map(StructTypeDescriptor)
+        })
+    }
+
+    fn is_sendable_entry(existing: &VTableEntry, entry: &SendableVTableEntry) -> bool {
+        existing.module.as_ref().map(|x| x.as_str()) == entry.module.as_ref().map(|x| x.as_str())
+            && existing.name == entry.name
     }
 
     #[cfg(feature = "sync")]
@@ -2122,18 +2108,16 @@ impl VTable {
     }
 
     // Returns a type descriptor, in this case it is just a usize
-    #[cfg(not(feature = "sync"))]
     pub fn new_entry(
         name: InternedString,
         proc: Option<usize>,
         module: Option<SteelString>,
     ) -> StructTypeDescriptor {
-        VTABLE.with(|x| {
-            let mut guard = x.borrow_mut();
-            let length = guard.entries.len();
-
-            guard.entries.push(VTableEntry::new(name, proc, module));
-
+        with_vtable_mut(|vtable| {
+            let length = vtable.entries.len();
+            vtable.entries.push(VTableEntry::new(name, proc, module));
+            #[cfg(feature = "sync")]
+            STRUCT_TYPE_COUNT.store(length + 1, Ordering::Release);
             StructTypeDescriptor(length)
         })
     }
@@ -2142,87 +2126,34 @@ impl VTable {
     /// by their fields, as `Ok`, `Err`, `Some`, `None` and `TypeId` do.
     pub fn new_transparent_entry(name: InternedString) -> StructTypeDescriptor {
         let descriptor = Self::new_entry(name, None, None);
-        #[cfg(feature = "sync")]
-        {
-            STATIC_VTABLE.write().entries[descriptor.0].transparent = true;
-        }
-        #[cfg(not(feature = "sync"))]
-        {
-            VTABLE.with(|x| x.borrow_mut().entries[descriptor.0].transparent = true);
-        }
+        with_vtable_mut(|vtable| vtable.entries[descriptor.0].transparent = true);
         descriptor
     }
 
-    #[cfg(feature = "sync")]
-    pub fn new_entry(
-        name: InternedString,
-        proc: Option<usize>,
-        module: Option<SteelString>,
-    ) -> StructTypeDescriptor {
-        let mut guard = STATIC_VTABLE.write();
-        let length = guard.entries.len();
-        guard.entries.push(VTableEntry::new(name, proc, module));
-        STRUCT_TYPE_COUNT.store(length + 1, Ordering::Release);
-        StructTypeDescriptor(length)
-    }
-
     // Updates the entry with the now available property information
-    #[cfg(not(feature = "sync"))]
     pub fn set_entry(
         descriptor: &StructTypeDescriptor,
         proc: Option<usize>,
         properties: Gc<HashMap<SteelVal, SteelVal>>,
     ) {
-        VTABLE.with(|x| {
-            let mut guard = x.borrow_mut();
-
-            let index = descriptor.0;
-
-            let value = &mut guard.entries[index];
-
+        let flag = |name: &str| {
+            properties
+                .get(&SteelVal::KeywordV(name.into()))
+                .and_then(|x| x.as_bool())
+                .unwrap_or_default()
+        };
+        let transparent = flag("transparent");
+        let mutable = flag("mutable");
+        let equality_skip =
+            equality_skip_of(&properties, &SteelVal::KeywordV("equality-skip".into()));
+        with_vtable_mut(|vtable| {
+            let value = &mut vtable.entries[descriptor.0];
             value.proc = proc;
-
-            // TODO: Lift these strings to the thread local
-            value.transparent = properties
-                .get(&TRANSPARENT_KEY.with(|x| x.clone()))
-                .and_then(|x| x.as_bool())
-                .unwrap_or_default();
-            value.mutable = properties
-                .get(&MUTABLE_KEY.with(|x| x.clone()))
-                .and_then(|x| x.as_bool())
-                .unwrap_or_default();
-            value.equality_skip = EQUALITY_SKIP_KEY.with(|key| equality_skip_of(&properties, key));
-
+            value.transparent = transparent;
+            value.mutable = mutable;
+            value.equality_skip = equality_skip;
             value.properties = properties;
         })
-    }
-
-    #[cfg(feature = "sync")]
-    pub fn set_entry(
-        descriptor: &StructTypeDescriptor,
-        proc: Option<usize>,
-        properties: Gc<HashMap<SteelVal, SteelVal>>,
-    ) {
-        let mut guard = STATIC_VTABLE.write();
-
-        let index = descriptor.0;
-
-        let value = &mut guard.entries[index];
-
-        value.proc = proc;
-
-        // TODO: Lift these strings to the thread local
-        value.transparent = properties
-            .get(&STATIC_TRANSPARENT_KEY)
-            .and_then(|x| x.as_bool())
-            .unwrap_or_default();
-        value.mutable = properties
-            .get(&STATIC_MUTABLE_KEY)
-            .and_then(|x| x.as_bool())
-            .unwrap_or_default();
-        value.equality_skip = equality_skip_of(&properties, &STATIC_EQUALITY_SKIP_KEY);
-
-        value.properties = properties;
     }
 
     // fn define_trait()
@@ -2321,6 +2252,21 @@ steel_parser::process_state! {
     #[state(Constant)]
     pub static STATIC_NONE_DESCRIPTOR: Lazy<StructTypeDescriptor> =
         Lazy::new(|| VTable::new_transparent_entry(*NONE_OPTION_LABEL));
+}
+
+/// The struct vtable: the process's with `sync`, else this thread's
+pub(crate) fn with_vtable<R>(f: impl FnOnce(&VTable) -> R) -> R {
+    #[cfg(feature = "sync")]
+    return f(&STATIC_VTABLE.read());
+    #[cfg(not(feature = "sync"))]
+    return VTABLE.with(|vtable| f(&vtable.borrow()));
+}
+
+pub(crate) fn with_vtable_mut<R>(f: impl FnOnce(&mut VTable) -> R) -> R {
+    #[cfg(feature = "sync")]
+    return f(&mut STATIC_VTABLE.write());
+    #[cfg(not(feature = "sync"))]
+    return VTABLE.with(|vtable| f(&mut vtable.borrow_mut()));
 }
 
 // TODO: Just make these Arc'd and lazy static instead of thread local.

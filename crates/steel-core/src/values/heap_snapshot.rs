@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_rational::{BigRational, Rational32};
 
+use crate::gc::shared::ShareableMut;
 use crate::gc::{unsafe_erased_pointers::OpaqueReference, Gc, GcMut};
 use crate::rvals::cycles::BreadthFirstSearchSteelValVisitor;
 use crate::rvals::{

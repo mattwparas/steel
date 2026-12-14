@@ -106,9 +106,14 @@ pub(crate) fn host() -> Result<SteelVal> {
     }
 }
 
-// `#%set-transformer-host!`
-pub(crate) fn set_host(host: SteelVal) {
+// `#%set-transformer-host!`. Only while a transformer that can ask runs: the host is put
+// back as it was when it ends, so nothing is left for another run or engine on this thread.
+pub(crate) fn set_host(host: SteelVal) -> Result<SteelVal> {
+    if !SUSPENDABLE.get() {
+        stop!(Generic => "#%set-transformer-host!: only available while a require or provide spec expands")
+    }
     TRANSFORMER_HOST.with(|x| *x.borrow_mut() = Some(host));
+    Ok(SteelVal::Void)
 }
 
 /// Sets whether the transformer running can ask, until dropped. What it escapes to is put back
@@ -116,9 +121,10 @@ pub(crate) fn set_host(host: SteelVal) {
 pub(crate) struct Suspendable(bool, Option<SteelVal>);
 
 pub(crate) fn suspendable(can: bool) -> Suspendable {
+    // The transformer sets its own host, an outer one isn't for it
     Suspendable(
         SUSPENDABLE.replace(can),
-        TRANSFORMER_HOST.with(|x| x.borrow().clone()),
+        TRANSFORMER_HOST.with(|x| x.borrow_mut().take()),
     )
 }
 
@@ -133,25 +139,34 @@ impl Drop for Suspendable {
 /// for an answer that compiles modules while an expander holds the kernel. `f` gives the
 /// kernel back in the slot.
 pub(crate) fn lend_kernel<R>(kernel: &mut Kernel, f: impl FnOnce(&mut Option<Kernel>) -> R) -> R {
-    // The kernel's place is empty while `f` runs: a panic can't be allowed to unwind past it
-    struct Abort;
-    impl Drop for Abort {
+    // The kernel's place is empty while `f` runs. Whatever way `f` ends, a kernel goes
+    // back in it: the one in the slot, or if a panic dropped that, a fresh one with the
+    // same capabilities. The panic goes on to the host, which can catch it.
+    struct GiveBack<'a> {
+        kernel: *mut Kernel,
+        slot: &'a mut Option<Kernel>,
+        capabilities: crate::steel_vm::engine::Capabilities,
+    }
+    impl Drop for GiveBack<'_> {
         fn drop(&mut self) {
-            eprintln!("the kernel lent for an answer wasn't given back");
-            std::process::abort();
+            let back = self
+                .slot
+                .take()
+                .unwrap_or_else(|| Kernel::with_capabilities(self.capabilities));
+            // SAFETY: the place was read out below and nothing has used it since
+            unsafe { core::ptr::write(self.kernel, back) };
         }
     }
-    // SAFETY: `kernel` isn't used until it's written back below. Every way out that doesn't
-    // write it back aborts, before the copy in `slot` is dropped (`abort` is dropped first).
+    let capabilities = kernel.capabilities;
+    // SAFETY: `kernel` isn't used until `GiveBack` writes a kernel back in it
     let mut slot = Some(unsafe { core::ptr::read(kernel) });
-    let abort = Abort;
-    let result = f(&mut slot);
-    let Some(back) = slot else {
-        drop(abort);
-        unreachable!()
+    let give_back = GiveBack {
+        kernel,
+        slot: &mut slot,
+        capabilities,
     };
-    unsafe { core::ptr::write(kernel, back) };
-    core::mem::forget(abort);
+    let result = f(give_back.slot);
+    drop(give_back);
     result
 }
 

@@ -276,6 +276,8 @@ impl SteelPasses {
         if let Some(engine) = &self.engine {
             return Ok(engine.clone());
         }
+        // Loaded once and shared, so the interrupts of the compile that loads it don't apply
+        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
         if self.sources.is_empty() {
             let shared = SHARED_ENGINE.with(|shared| shared.borrow().clone());
             let shared = match shared {
@@ -623,6 +625,10 @@ impl SteelPasses {
                     for (pass, rust) in group.iter().zip(rusts) {
                         match Self::run_steel(engine, pass, &pass.name, exprs) {
                             Ok(changed) => *exprs = changed,
+                            // The Rust version would only go further over
+                            Err(err) if err.kind() == crate::rerrs::ErrorKind::MemoryLimit => {
+                                return Err(err)
+                            }
                             Err(err) => {
                                 self.warn_once(pass.name.clone(), || {
                                     format!(
@@ -720,6 +726,7 @@ impl SteelPasses {
                     *exprs = changed;
                     Ok(Some(true))
                 }
+                Err(err) if err.kind() == crate::rerrs::ErrorKind::MemoryLimit => Err(err),
                 Err(err) => {
                     self.warn_once(pass.name.clone(), || {
                         format!(

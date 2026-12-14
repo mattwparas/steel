@@ -69,23 +69,30 @@ pub(crate) fn wait(fut: &FutureResult, timeout: Option<Duration>) -> Option<Resu
     });
     let waker = Waker::from(state.clone());
     let deadline = timeout.map(|t| Instant::now() + t);
-    loop {
-        if let Some(result) = poll_with(&mut fut, &waker) {
-            return Some(result);
-        }
-        while !state.woken.swap(false, Ordering::AcqRel) {
-            match deadline {
-                None => std::thread::park(),
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return None;
+    let thread = std::thread::current();
+    let waited = crate::steel_vm::vm::wait_interruptibly(
+        move || thread.unpark(),
+        || {
+            if let Some(result) = poll_with(&mut fut, &waker) {
+                return Some(Some(result));
+            }
+            // Woken by the future, or by an interrupt, which the wait looks for
+            if !state.woken.swap(false, Ordering::AcqRel) {
+                match deadline {
+                    None => std::thread::park(),
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Some(None);
+                        }
+                        std::thread::park_timeout(deadline - now);
                     }
-                    std::thread::park_timeout(deadline - now);
                 }
             }
-        }
-    }
+            None
+        },
+    );
+    waited.unwrap_or_else(|interrupted| Some(Err(interrupted)))
 }
 
 /// Returns the value of `future` if it's ready, else `pending`, so a future that finished

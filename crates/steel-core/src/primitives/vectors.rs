@@ -306,7 +306,7 @@ fn vector_append(
         let mut vector = HeapVec::new();
 
         // Checked as it goes: the same vector can be passed many times
-        let reserve = |len: usize| crate::memory::reserve_values("vector-append", len);
+        let reserve = |len: usize| crate::limits::reserve_values("vector-append", len);
         for arg in args {
             match arg {
                 SteelVal::VectorV(v) => {
@@ -355,7 +355,7 @@ fn immutable_vector_append(mut rest: RestArgsIter<'_, &SteelVector>) -> Result<S
 
     while let Some(vec) = rest.next().transpose()? {
         // Checked as it goes: the same vector can be passed many times
-        crate::memory::reserve_values("immutable-vector-append", vec.len())?;
+        crate::limits::reserve_values("immutable-vector-append", vec.len())?;
         vector.extend(vec.iter().cloned());
     }
 
@@ -392,7 +392,7 @@ fn make_immutable_vector(mut rest: RestArgsIter<'_, &SteelVal>) -> Result<SteelV
     }
 
     let fill = rest.next().transpose()?.unwrap_or(&SteelVal::Void);
-    crate::memory::reserve_values("make-immutable-vector", len as usize)?;
+    crate::limits::reserve_values("make-immutable-vector", len as usize)?;
 
     let vector: Vector<_> = core::iter::repeat(())
         .map(|_| fill.clone())
@@ -749,12 +749,21 @@ fn mutable_vector_to_string(vec: &HeapRef<HeapVec>) -> Result<SteelVal> {
     let guard = vec.strong_ptr();
     let mut buf = String::new();
 
-    for maybe_char in guard.lock().value.iter() {
-        if let SteelVal::CharV(c) = maybe_char {
-            buf.push(*c);
-        } else {
-            stop!(TypeMismatch => "mutable-vector->string expected a vector of chars, found: {:?}", maybe_char);
-        }
+    let bad = {
+        let guard = guard.lock();
+        let mut chars = guard.value.iter();
+        chars
+            .find_map(|x| match x {
+                SteelVal::CharV(c) => {
+                    buf.push(*c);
+                    None
+                }
+                other => Some(other.clone()),
+            })
+    };
+    // Printed once the lock is let go: it can be the vector itself
+    if let Some(bad) = bad {
+        stop!(TypeMismatch => "mutable-vector->string expected a vector of chars, found: {:?}", bad);
     }
 
     Ok(buf.into())
@@ -888,11 +897,11 @@ pub fn make_vector(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<SteelVa
     fn make_vector_impl(ctx: &mut VmCore, args: &[SteelVal]) -> Result<SteelVal> {
         match &args {
             &[SteelVal::IntV(i)] if *i >= 0 => {
-                crate::memory::reserve_values("make-vector", *i as usize)?;
+                crate::limits::reserve_values("make-vector", *i as usize)?;
                 Ok(ctx.make_mutable_vector(filled_heap_vec(SteelVal::IntV(0), *i as usize)))
             }
             &[SteelVal::IntV(i), initial_value] if *i >= 0 => {
-                crate::memory::reserve_values("make-vector", *i as usize)?;
+                crate::limits::reserve_values("make-vector", *i as usize)?;
                 Ok(ctx.make_mutable_vector(filled_heap_vec(initial_value.clone(), *i as usize)))
             }
             _ => {
@@ -1318,6 +1327,7 @@ pub fn vec_range(args: &[SteelVal]) -> Result<SteelVal> {
             if *lower < 0 || *upper < 0 {
                 stop!(Generic => "range-vec expects a positive integer");
             }
+            crate::limits::reserve_values("range-vec", (*upper - *lower).max(0) as usize)?;
             Ok(SteelVal::VectorV(
                 Gc::new((*lower..*upper).map(SteelVal::IntV).collect::<Vector<_>>()).into(),
             ))
@@ -1498,7 +1508,7 @@ pub fn vec_append(args: &[SteelVal]) -> Result<SteelVal> {
     let len = lsts
         .iter()
         .fold(0usize, |len, v| len.saturating_add(v.len()));
-    crate::memory::reserve_values("vec-append", len)?;
+    crate::limits::reserve_values("vec-append", len)?;
     let lsts: Vector<SteelVal> = lsts.into_iter().flatten().collect();
     Ok(SteelVal::VectorV(Gc::new(lsts).into()))
 }

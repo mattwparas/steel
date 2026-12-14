@@ -595,7 +595,7 @@ fn range(args: &[SteelVal]) -> Result<SteelVal> {
     if lower < 0 || upper < 0 {
         stop!(Generic => "range expects a positive integer");
     }
-    crate::memory::reserve_values("range", (upper - lower).max(0) as usize)?;
+    crate::limits::reserve_values("range", (upper - lower).max(0) as usize)?;
 
     Ok(SteelVal::ListV(
         (lower..upper).map(SteelVal::IntV).collect(),
@@ -701,9 +701,12 @@ fn first(list: &List<SteelVal>) -> Result<SteelVal> {
 #[steel_derive::function(name = "car", constant = true, args(List | Pair))]
 pub(crate) fn car(list: &SteelVal) -> Result<SteelVal> {
     match list {
-        SteelVal::ListV(l) => l
-            .car()
-            .ok_or_else(throw!(Generic => "car resulted in an error - empty list")),
+        // Cloned from a reference, straight into the result: an `Option` from
+        // `l.car()` gets copied whole, which stalls on the clone's narrower stores
+        SteelVal::ListV(l) => match l.first() {
+            Some(value) => Ok(value.clone()),
+            None => stop!(Generic => "car resulted in an error - empty list"),
+        },
 
         SteelVal::Pair(p) => Ok(p.car()),
 
@@ -909,7 +912,7 @@ fn append(args: &mut [SteelVal]) -> Result<SteelVal> {
             if let SteelVal::ListV(lst) = value {
                 // Checked as it goes: the same list can be passed many
                 // times. Each item becomes a pair.
-                crate::memory::reserve_values("append", lst.len().saturating_mul(2))?;
+                crate::limits::reserve_values("append", lst.len().saturating_mul(2))?;
                 // TODO: potentially save this allocation
                 for item in lst.clone().reverse().into_iter() {
                     last = SteelVal::Pair(Gc::new(Pair::cons(item, last)));
@@ -930,7 +933,7 @@ fn append(args: &mut [SteelVal]) -> Result<SteelVal> {
         for value in rest {
             if let SteelVal::ListV(r) = value {
                 // Checked as it goes: the same list can be passed many times
-                crate::memory::reserve_values("append", r.len())?;
+                crate::limits::reserve_values("append", r.len())?;
                 initial.append_mut(r.clone());
             } else {
                 stop!(TypeMismatch => "append expects a list, found: {}", value);

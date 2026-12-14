@@ -1,6 +1,7 @@
 use crate::compiler::process_tables::{LOCAL_MACRO_NAMES, REGISTERED_PROCEDURAL, STRUCT_INFO};
 use crate::compiler::session::{
     BINDER_TABLES, BODY_USE_SITES, COMPILES, CURRENT_MODULE, FORM_SCOPES, LAST_USE_SITE,
+    TOP_LEVEL_STRUCTS,
     LITERAL_MODULE, LITERAL_SCOPES, PATHS, PROCEDURAL_HEADS, SUFFIXES, USE_CHAIN,
 };
 use std::collections::HashSet;
@@ -1423,6 +1424,15 @@ pub(crate) fn import_origin(
 
 pub(crate) fn record_struct_info(name: InternedString, fields: Vec<InternedString>, mutable: bool) {
     let module = current_module().unwrap_or_else(|| InternedString::from_static("top-level"));
+    // A top level's go in its compiler, and outside of expanding one, nowhere
+    if module.resolve() == "top-level" {
+        TOP_LEVEL_STRUCTS.with(|x| {
+            if let Some(structs) = x.borrow_mut().last_mut() {
+                structs.insert(name, (fields, mutable));
+            }
+        });
+        return;
+    }
     STRUCT_INFO
         .write()
         .unwrap()
@@ -1433,7 +1443,33 @@ pub(crate) fn struct_info(
     module: InternedString,
     name: InternedString,
 ) -> Option<(Vec<InternedString>, bool)> {
+    if module.resolve() == "top-level" {
+        return TOP_LEVEL_STRUCTS.with(|x| x.borrow().last().and_then(|x| x.get(&name).cloned()));
+    }
     STRUCT_INFO.read().unwrap().get(&(module, name)).cloned()
+}
+
+/// Puts `structs` where the top level's structs are recorded, until `take_back`
+pub(crate) struct TopLevelStructs(bool);
+
+impl TopLevelStructs {
+    pub(crate) fn set(structs: crate::compiler::compiler::TopLevelStructs) -> Self {
+        TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().push(structs));
+        TopLevelStructs(true)
+    }
+
+    pub(crate) fn take_back(mut self) -> crate::compiler::compiler::TopLevelStructs {
+        self.0 = false;
+        TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().pop()).unwrap_or_default()
+    }
+}
+
+impl Drop for TopLevelStructs {
+    fn drop(&mut self) {
+        if self.0 {
+            TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().pop());
+        }
+    }
 }
 
 // Whether two names, each in its module, have the same global binding. None when either
@@ -1823,7 +1859,7 @@ pub(crate) enum UseKind {
 pub(crate) fn use_input(l: &mut List, identifier: bool) -> ExprKind {
     let l = core::mem::replace(l, List::new(ThinVec::new()));
     match l.args.len() {
-        1 if identifier => l.args.into_iter().next().unwrap(),
+        1 if identifier => l.into_args().into_iter().next().unwrap(),
         _ => ExprKind::List(l),
     }
 }
@@ -4923,8 +4959,10 @@ impl<'a> Expander<'a> {
 
                     // A head that expands to just a procedural macro's name is an identifier use
                     // of that macro, not a use of the form it heads. Keep it as written for a
-                    // later pass with the kernel.
-                    if i == 0 && self.kernel.is_none() && matches!(expr, ExprKind::List(_)) {
+                    // later pass with the kernel. Only a form headed by a name can expand to one,
+                    // and copying every other head made deeply nested heads quadratic.
+                    let headed_by_name = matches!(expr, ExprKind::List(l) if matches!(l.first(), Some(ExprKind::Atom(_))));
+                    if i == 0 && self.kernel.is_none() && headed_by_name {
                         let written = expr.clone();
                         self.visit(expr)?;
                         if names_procedural(expr, &self.in_scope_values) {

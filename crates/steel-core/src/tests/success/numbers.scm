@@ -315,6 +315,10 @@
 (assert-equal! 1/4 (expt 1/2 2))
 (assert-equal! 0.25 (expt 1/2 2.0))
 (assert-equal! 2.0 (expt 4 1/2))
+;; Bignum exponents: zero stays zero, and a rational base gives a float
+(assert-equal! 0 (expt 0 (expt 10 30)))
+(assert-equal! 1 (expt 1 (expt 10 30)))
+(assert-equal! 0.0 (expt 1/2 (expt 10 30)))
 (assert-equal! 2.0 (expt 4 0.5))
 
 (assert-equal! 1 (exp 0))
@@ -365,6 +369,11 @@
 (assert-equal! 255 (string->number "ff" 16))
 (assert-equal! 1+2i (string->number "1+10i" 2))
 (assert-equal! 1/8 (string->number "1/10" 8))
+(assert-equal! #f (string->number "é/1"))
+(assert-equal! #f (string->number "1/é"))
+(assert-equal! #f (string->number "1/0"))
+(assert-equal! #f (string->number "100000000000000000000000000/0"))
+(assert-equal! #f (string->number "1/00000000000000000000000000000"))
 
 (define assert-number-roundtrip!
   (case-lambda

@@ -975,7 +975,7 @@ fn parse_real(s: &str, radix: u32) -> Option<RealLiteral> {
     let mut has_dot = false;
     let mut has_exponent = false;
     let mut frac_position = None;
-    for (idx, ch) in s.chars().enumerate() {
+    for (idx, ch) in s.char_indices() {
         match ch {
             'e' | 'E' if radix < 15 => {
                 if has_exponent {
@@ -1009,16 +1009,16 @@ fn parse_real(s: &str, radix: u32) -> Option<RealLiteral> {
     } else if let Some(p) = frac_position {
         let (n_str, d_str) = s.split_at(p);
         let d_str = &d_str[1..];
-        let n = IntLiteral::from_str_radix(n_str, radix).ok()?;
-        let d = IntLiteral::from_str_radix(d_str, radix).ok()?;
+        let n = IntLiteral::from_str_radix(n_str, radix)?;
+        let d = IntLiteral::from_str_radix(d_str, radix)?;
         Some(RealLiteral::Rational(n, d))
     } else {
-        let int = IntLiteral::from_str_radix(s, radix).ok()?;
+        let int = IntLiteral::from_str_radix(s, radix)?;
         Some(RealLiteral::Int(int))
     }
 }
 
-fn try_parse_number(s: &str, radix: Option<u32>) -> Result<Option<NumberLiteral>> {
+pub fn try_parse_number(s: &str, radix: Option<u32>) -> Result<Option<NumberLiteral>> {
     let Some(n) = parse_number(s, radix) else {
         return Ok(None);
     };

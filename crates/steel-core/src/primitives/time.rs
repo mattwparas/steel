@@ -39,8 +39,14 @@ fn duration_to_string(duration: Duration) -> String {
 ///
 /// * fmt : string?
 #[function(name = "local-time/now!", args(String | Symbol))]
-fn current_time_formatted(format_string: String) -> String {
-    Local::now().format(&format_string).to_string()
+fn current_time_formatted(format_string: String) -> crate::rvals::Result<SteelVal> {
+    use std::fmt::Write;
+    // `to_string` panics on a format chrono can't do
+    let mut formatted = String::new();
+    match write!(formatted, "{}", Local::now().format(&format_string)) {
+        Ok(()) => Ok(SteelVal::StringV(formatted.into())),
+        Err(_) => crate::stop!(Generic => "local-time/now!: bad format: {}", format_string),
+    }
 }
 
 // enum TimeZones {
@@ -182,8 +188,22 @@ fn system_time_lte(left: SystemTime, right: SystemTime) -> bool {
 ///
 /// * ms : int?
 #[function(name = "time/sleep-ms", args(Number))]
-fn sleep_millis(millis: usize) {
-    std::thread::sleep(Duration::from_millis(millis.try_into().unwrap()))
+fn sleep_millis(millis: usize) -> crate::rvals::Result<SteelVal> {
+    // Past what an `Instant` holds it never ends, short of an interrupt
+    let deadline = std::time::Instant::now().checked_add(Duration::from_millis(millis as u64));
+    let thread = std::thread::current();
+    crate::steel_vm::vm::wait_interruptibly(
+        move || thread.unpark(),
+        || {
+            let now = std::time::Instant::now();
+            match deadline {
+                Some(deadline) if now >= deadline => return Some(SteelVal::Void),
+                Some(deadline) => std::thread::park_timeout(deadline - now),
+                None => std::thread::park(),
+            }
+            None
+        },
+    )
 }
 
 /// Returns the number of milliseconds since the Unix epoch as an integer.

@@ -730,7 +730,7 @@ impl<'a> ConsumingVisitor for ConstantEvaluator<'a> {
         }
 
         if l.args.len() == 1 {
-            let mut args_iter = l.args.into_iter();
+            let mut args_iter = l.into_args().into_iter();
             let func_expr = args_iter.next().unwrap();
             let func = self.visit(func_expr)?;
 
@@ -771,7 +771,7 @@ impl<'a> ConsumingVisitor for ConstantEvaluator<'a> {
             }
         }
 
-        let mut args = l.args.into_iter();
+        let mut args = l.into_args().into_iter();
 
         let func_expr = args.next().expect("Function missing");
         let mut args: ThinVec<_> = args.map(|x| self.visit(x)).collect::<Result<_>>()?;

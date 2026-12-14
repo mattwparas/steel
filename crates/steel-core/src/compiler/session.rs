@@ -193,6 +193,16 @@ compile_session! {
             RefCell::new(Vec::new());
         /// The module being compiled
         CURRENT_MODULE current_module: Cell<Option<InternedString>> = Cell::new(None);
+        /// What interrupts the engine compiling, which expanding looks at where it
+        /// loops without a safepoint
+        COMPILE_INTERRUPTS compile_interrupts: RefCell<Option<crate::steel_vm::vm::ThreadStateController>> =
+            RefCell::new(None)
+            => |x: &RefCell<Option<crate::steel_vm::vm::ThreadStateController>>| x.borrow().is_some().to_string();
+        /// The structs of the top levels being expanded, innermost last. Each engine's
+        /// top level is "top-level", so what one defines is kept in its compiler, not
+        /// with the modules' structs, which every engine sees.
+        TOP_LEVEL_STRUCTS top_level_structs: RefCell<Vec<crate::compiler::compiler::TopLevelStructs>> =
+            RefCell::new(Vec::new());
         /// The module of the macro whose patterns are being matched
         LITERAL_MODULE literal_module: Cell<Option<InternedString>> = Cell::new(None);
         /// The scope chain where the syntax-rules macro being expanded is used

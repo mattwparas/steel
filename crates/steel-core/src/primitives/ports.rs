@@ -43,16 +43,6 @@ pub fn port_module() -> BuiltInModule {
     module
 }
 
-pub fn port_module_without_filesystem() -> BuiltInModule {
-    let mut module = BuiltInModule::new("steel/ports");
-    module
-        .register_native_fn_definition(OPEN_INPUT_FILE_SANDBOXED_DEFINITION)
-        .register_native_fn_definition(OPEN_OUTPUT_FILE_SANDBOXED_DEFINITION)
-        .register_native_fn_definition(OPEN_INPUT_OUTPUT_FILE_SANDBOXED_DEFINITION);
-    register_common(&mut module);
-    module
-}
-
 // Everything but opening files, which differs between the two
 fn register_common(module: &mut BuiltInModule) {
     module
@@ -261,53 +251,6 @@ pub fn create_open_options(args: &[SteelVal], default: &str) -> Result<OpenOptio
     };
 
     Ok(options)
-}
-
-/// Takes a filename `path` referring to an existing file and returns an input port. Raises an error
-/// if the file does not exist
-///
-/// (open-input-file string?) -> input-port?
-///
-/// # Examples
-/// ```scheme
-/// > (open-input-file "foo-bar.txt") ;; => #<input-port:foo-bar.txt>
-/// > (open-input-file "file-does-not-exist.txt")
-/// error[E08]: Io
-///   ┌─ :1:2
-///   │
-/// 1 │ (open-input-file "foo-bar.txt")
-///   │  ^^^^^^^^^^^^^^^ No such file or directory (os error 2)
-/// ```
-#[function(name = "open-input-file", args(String))]
-pub fn open_input_file_sandboxed(_: &SteelString) -> Result<SteelVal> {
-    stop!(Generic => "A sandboxed engine cannot open the file system.")
-}
-
-/// Takes a filename `path` referring to a file to be created and returns an output port.
-///
-/// (open-output-file path [#:exists exists]) -> output-port?
-///
-/// * path : string?
-/// * exists : symbol? = 'error
-///
-/// # Examples
-/// ```scheme
-/// > (open-output-file "foo-bar.txt") ;; => #<output-port:foo-bar.txt>
-/// ```
-#[native(name = "open-output-file", arity = AtLeast(1))]
-pub fn open_output_file_sandboxed(_args: &[SteelVal]) -> Result<SteelVal> {
-    stop!(Generic => "A sandboxed engine cannot open the file system.")
-}
-
-/// Takes a filename `path` and returns a port that both reads and writes that file.
-///
-/// (open-input-output-file path [#:exists exists]) -> port?
-///
-/// * path : string?
-/// * exists : symbol? = 'can-update
-#[native(name = "open-input-output-file", arity = AtLeast(1))]
-pub fn open_input_output_file_sandboxed(_args: &[SteelVal]) -> Result<SteelVal> {
-    stop!(Generic => "A sandboxed engine cannot open the file system.")
 }
 
 /// Creates an output port that accumulates what is written into a string.

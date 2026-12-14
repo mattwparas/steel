@@ -27,7 +27,7 @@ pub fn string_to_jsexpr_interned(ctx: &mut VmCore, args: &[SteelVal]) -> Option<
     let SteelVal::StringV(value) = &args[0] else {
         builtin_stop!(TypeMismatch => "string->jsexpr expected a string, found: {}", &args[0]);
     };
-    Some(string_to_jsexpr(value).map(|value| ctx.intern_symbols(value)))
+    Some(string_to_jsexpr(value).and_then(|value| ctx.intern_symbols(value)))
 }
 
 pub fn string_to_jsexpr(value: &SteelString) -> Result<SteelVal> {
@@ -142,6 +142,23 @@ impl FromSteelVal for Value {
 impl TryFrom<SteelVal> for Value {
     type Error = SteelErr;
     fn try_from(val: SteelVal) -> core::result::Result<Self, Self::Error> {
+        to_json(val, 0)
+    }
+}
+
+// Deeper than this, converting (and dropping the `Value`, and printing it) would
+// overflow the native stack
+const JSON_DEPTH: usize = 512;
+
+fn to_json(val: SteelVal, depth: usize) -> Result<Value> {
+    if depth > JSON_DEPTH {
+        stop!(ConversionError => "value nested more than {} deep can't be made into JSON", JSON_DEPTH);
+    }
+    // Shared parts are converted each time they're reached, so a small value can make a
+    // lot of JSON
+    crate::limits::check_now_and_then("making JSON")?;
+    let inner = |x: SteelVal| to_json(x, depth + 1);
+    {
         match val {
             SteelVal::BoolV(b) => Ok(Value::Bool(b)),
             SteelVal::NumV(n) => match Number::from_f64(n) {
@@ -154,17 +171,17 @@ impl TryFrom<SteelVal> for Value {
             SteelVal::CharV(c) => Ok(Value::String(c.to_string())),
             // SteelVal::Pair(_) => Ok(Value::Array(
             //     SteelVal::iter(val)
-            //         .map(|x| x.try_into())
+            //         .map(inner)
             //         .collect::<Result<Vec<_>>>()?,
             // )),
             SteelVal::ListV(l) => Ok(Value::Array(
                 l.into_iter()
-                    .map(|x| x.try_into())
+                    .map(inner)
                     .collect::<Result<Vec<_>>>()?,
             )),
             SteelVal::VectorV(v) => Ok(Value::Array(
                 v.iter()
-                    .map(|x| x.clone().try_into())
+                    .map(|x| inner(x.clone()))
                     .collect::<Result<Vec<_>>>()?,
             )),
             SteelVal::Void => Ok(Value::Null),
@@ -177,13 +194,13 @@ impl TryFrom<SteelVal> for Value {
             SteelVal::HashMapV(hm) => {
                 let mut map: Map<String, Value> = Map::new();
                 for (key, value) in hm.iter() {
-                    map.insert(key.clone().try_into()?, value.clone().try_into()?);
+                    map.insert(key.clone().try_into()?, inner(value.clone())?);
                 }
                 Ok(Value::Object(map))
             }
             SteelVal::HashSetV(hs) => Ok(Value::Array(
                 hs.iter()
-                    .map(|x| x.clone().try_into())
+                    .map(|x| inner(x.clone()))
                     .collect::<Result<Vec<_>>>()?,
             )),
             // SteelVal::StructV(_) => stop!(Generic => "built in struct not serializable yet"),

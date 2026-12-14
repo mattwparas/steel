@@ -8,11 +8,12 @@ use super::*;
 use crate::values::structs::StructStorage;
 
 // Byte offset from the pointer a HeapRef holds to the boxed value's lock.
-// A strong box is `Gc<SpinLock<SteelVal>>`: the lock word, then the value, in
+// A strong box is `Gc<SpinLock<BoxContents>>`: the lock word, then the value, in
 // the BiasedRc box's data.
 const fn strong_box_lock_offset() -> i64 {
-    (steel_rc::BiasedRc::<SpinLock<SteelVal>>::data_offset() + SpinLock::<SteelVal>::lock_offset())
-        as i64
+    use crate::rvals::BoxContents;
+    (steel_rc::BiasedRc::<SpinLock<BoxContents>>::data_offset()
+        + SpinLock::<BoxContents>::lock_offset()) as i64
 }
 
 const fn heap_box_lock_offset() -> i64 {

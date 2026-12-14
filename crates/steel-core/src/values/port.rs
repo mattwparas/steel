@@ -822,7 +822,7 @@ fn reserve_file(who: &str, file: &mut Peekable<BufReader<File>>) -> Result<()> {
         .metadata()
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    crate::memory::reserve_memory(who, len as usize)
+    crate::limits::reserve(who, len as usize)
 }
 
 pub enum SteelPortRepr {
@@ -1712,7 +1712,7 @@ impl SteelPort {
     }
 
     pub fn read_bytes(&self, amount: usize) -> Result<MaybeBlocking<Vec<u8>>> {
-        crate::memory::reserve_memory("read-bytes", amount)?;
+        crate::limits::reserve("read-bytes", amount)?;
         // TODO: This is going to allocate unnecessarily
         let mut buf = vec![0; amount];
         match self.port.write().read_bytes_amt(&mut buf)? {

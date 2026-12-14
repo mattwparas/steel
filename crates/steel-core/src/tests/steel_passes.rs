@@ -308,11 +308,30 @@ const REST_AND_LOOPS: &str = r##"
 ;; A global argument can't move (lower-rest binds it to a name first)
 (define fill 9)
 (define (use-global) (opt 1 fill))
-(list (use-kw 1) (use-opt 2) (use-rest 3) (kw 1 #:b 5) (opt 7) (sum '(1 2 3) 0) (pairs '(1 2 3)) (app) counter (use-global))
+;; apply with arguments before the list
+(define (wrap a . r) (apply list a r))
+(define (wrap-lambda a . r) (apply (lambda (x y z) (list z y x)) a r))
+(define (use-wrap x) (wrap (bump!) x 5))
+;; Reads of a rest list, some resolved, the list itself still used
+(define (parts a . r) (list (null? r) (pair? (cdr r)) (car (cdr r)) (length (cdr r)) r))
+(define (pick a . r) (if (null? r) a (+ a (car r) (length r))))
+(define (mut a . r) (set! r (cons a r)) (length r))
+(list (use-kw 1) (use-opt 2) (use-rest 3) (kw 1 #:b 5) (opt 7) (sum '(1 2 3) 0) (pairs '(1 2 3)) (app) counter (use-global)
+      (wrap 1 2 3) (wrap-lambda 1 2 3) (use-wrap 6) (parts 1 2 3) (pick 1) (pick 1 2) (mut 1 2))
 "##;
 
 const REST_AND_LOOPS_RESULT: &str =
-    "((1 2 1) (2 2 3) (3 1 3) (1 5 3) (7 10 8) 6 (2 4 6) 3 3 (1 9 2))";
+    "((1 2 1) (2 2 3) (3 1 3) (1 5 3) (7 10 8) 6 (2 4 6) 3 3 (1 9 2) (1 2 3) (3 2 1) (4 6 5) (#false #true 3 1 (2 3)) 1 4 2)";
+
+// The same program as a module, where definitions are inlined into their callers
+fn rest_and_loops_module(engine: &mut Engine) {
+    let source = REST_AND_LOOPS.replacen(
+        "(list (use-kw",
+        "(provide result) (define result (list (use-kw",
+        1,
+    ) + ")";
+    engine.register_steel_module("test/rest-and-loops".to_string(), source);
+}
 
 #[test]
 fn lower_rest_and_hoist_car_match_their_rust_versions() {
@@ -325,6 +344,14 @@ fn lower_rest_and_hoist_car_match_their_rust_versions() {
             REST_AND_LOOPS_RESULT,
             "{pass}"
         );
+        rest_and_loops_module(&mut engine);
+        assert_eq!(
+            run(&mut engine, r#"(require "test/rest-and-loops") result"#)
+                .unwrap()
+                .to_string(),
+            REST_AND_LOOPS_RESULT,
+            "{pass} in a module"
+        );
     }
 
     let mut engine = Engine::new();
@@ -334,6 +361,76 @@ fn lower_rest_and_hoist_car_match_their_rust_versions() {
         run(&mut engine, REST_AND_LOOPS).unwrap().to_string(),
         REST_AND_LOOPS_RESULT
     );
+}
+
+// (apply f x ... rest) on an inlined rest argument becomes a plain call, and
+// the list goes
+#[test]
+fn apply_with_leading_arguments_is_lowered() {
+    for mode in [PassMode::Steel, PassMode::Rust] {
+        let mut engine = Engine::new();
+        engine.set_compiler_pass_mode("lower-rest", mode);
+        engine.add_compiler_pass_module(
+            "test/leftovers",
+            r##"
+            (require "#%private/steel/passes")
+            (define found '())
+            (define (mentions? stx name)
+              (match-syntax stx
+                [(list parts ...) (let loop ([parts parts]) (and (pair? parts) (or (mentions? (car parts) name) (loop (cdr parts)))))]
+                [_ (equal? (syntax->datum stx) name)]))
+            (define (look stx)
+              (match-syntax stx
+                [(list 'define name body)
+                 #:when (string-contains? (symbol->string (syntax-e name)) "caller")
+                 (set! found (cons (list (mentions? body '#%prim.apply)
+                                         (mentions? body '#%prim.#%const-list))
+                                   found))]
+                [(list parts ...) (for-each look parts)]
+                [_ void]))
+            (define (answer stx)
+              (match-syntax stx
+                [(list 'quote _) stx]
+                [(list parts ...) (rebuild stx (map answer parts))]
+                [_ (if (equal? (syntax->datum stx) "leftovers")
+                       (datum->syntax stx (list 'quote (reverse found)))
+                       stx)]))
+            (register-pass! 'look 'before-code-generation 'steel
+              (lambda (exprs context) (for-each look exprs) (map answer exprs)))
+            "##,
+        );
+        // In a module, where definitions are inlined
+        engine.register_steel_module(
+            "test/wrappers".to_string(),
+            r##"
+            (provide results)
+            (define (wrap a . r) (apply vector a r))
+            (define (wrap-lambda a . r) (apply (lambda (x y z) (+ x y z)) a r))
+            (define (caller-1 x) (wrap x 1 2))
+            (define (caller-2 x) (wrap-lambda x 1 2))
+            ;; Reads of the list resolve, and the list goes
+            (define (pick a . r) (if (null? r) a (+ a (car (cdr r)) (length r))))
+            (define (caller-3 x) (+ (pick x) (pick x 5 6)))
+            ;; Constant folding resolves (length r) first, leaving the list unread
+            (define (count a . r) (+ a (length r)))
+            (define (caller-4 x) (count x 7 8))
+            (define results (list (caller-1 0) (caller-2 3) (caller-3 4) (caller-4 1)))
+            "##
+            .to_string(),
+        );
+        assert_eq!(
+            run(&mut engine, r##"(require "test/wrappers") "leftovers""##)
+                .unwrap()
+                .to_string(),
+            "((#false #false) (#false #false) (#false #false) (#false #false))",
+            "{mode:?}"
+        );
+        assert_eq!(
+            run(&mut engine, "results").unwrap().to_string(),
+            "(#(0 1 2) 6 16 3)",
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]

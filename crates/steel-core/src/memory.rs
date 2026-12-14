@@ -1,30 +1,5 @@
-// Memory limits, with the `memory-limits` feature: `Engine::set_memory_limit`
-// and the checks behind it. Without the feature these are no-ops, so the
-// rest of the crate calls them either way.
-
-use crate::rvals::{Result, SteelVal};
-
-/// Fails with a `MemoryLimit` error if allocating `bytes` would take the
-/// running code's memory budget over its limit. For primitives that allocate
-/// a size taken from their arguments, before they allocate it.
-#[cfg(feature = "memory-limits")]
-pub(crate) fn reserve_memory(who: &str, bytes: usize) -> Result<()> {
-    use crate::rerrs::{ErrorKind, SteelErr};
-    steel_alloc::try_reserve(bytes)
-        .map_err(|e| SteelErr::new(ErrorKind::MemoryLimit, format!("{who}: {e}")))
-}
-
-#[cfg(not(feature = "memory-limits"))]
-#[inline(always)]
-pub(crate) fn reserve_memory(_who: &str, _bytes: usize) -> Result<()> {
-    Ok(())
-}
-
-/// As `reserve_memory`, for `count` values
-#[inline]
-pub(crate) fn reserve_values(who: &str, count: usize) -> Result<()> {
-    reserve_memory(who, count.saturating_mul(core::mem::size_of::<SteelVal>()))
-}
+// What memory and thread limits keep apart from the checks in `limits`: allocating
+// outside every budget, and counting an engine's threads.
 
 /// Runs `f` with nothing it allocates charged to any budget, for what
 /// outlives every engine
@@ -34,30 +9,6 @@ pub(crate) fn unscoped<R>(f: impl FnOnce() -> R) -> R {
     return steel_alloc::unscoped(f);
     #[cfg(not(feature = "memory-limits"))]
     f()
-}
-
-/// Fails with a `MemoryLimit` error if the running code's memory budget is
-/// over its limit. For loops with no safepoint, like macro expansion, which
-/// would otherwise allocate on unchecked.
-#[cfg(feature = "memory-limits")]
-pub(crate) fn check_memory(doing: &str) -> Result<()> {
-    use crate::rerrs::{ErrorKind, SteelErr};
-    match steel_alloc::try_reserve(0) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(SteelErr::new(
-            ErrorKind::MemoryLimit,
-            format!(
-                "out of memory while {doing}: {} bytes in use, over the limit of {} bytes",
-                e.live, e.limit
-            ),
-        )),
-    }
-}
-
-#[cfg(not(feature = "memory-limits"))]
-#[inline(always)]
-pub(crate) fn check_memory(_doing: &str) -> Result<()> {
-    Ok(())
 }
 
 /// How many threads an engine's code has spawned that are still running,
@@ -95,11 +46,14 @@ impl Threads {
 
     /// Counts a thread about to start, or fails if the engine is at its
     /// limit. The thread holds what this returns until it finishes.
-    pub(crate) fn start(self: &alloc::sync::Arc<Self>, who: &str) -> Result<RunningThread> {
+    pub(crate) fn start(self: &alloc::sync::Arc<Self>, who: &str) -> crate::rvals::Result<RunningThread> {
         use core::sync::atomic::Ordering;
         let limit = self.limit.load(Ordering::Relaxed);
         if self.running.fetch_add(1, Ordering::SeqCst) >= limit {
             self.running.fetch_sub(1, Ordering::SeqCst);
+            if limit == 0 {
+                crate::stop!(MemoryLimit => "{}: this engine can't spawn threads", who);
+            }
             crate::stop!(MemoryLimit => "{}: the engine already runs {} threads, its limit", who, limit);
         }
         Ok(RunningThread(self.clone()))

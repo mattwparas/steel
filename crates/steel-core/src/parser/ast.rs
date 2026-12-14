@@ -51,6 +51,8 @@ pub(crate) struct TryFromSteelValVisitorForExprKind {
     pub(crate) scopes: steel_parser::scopes::ScopeSetId,
     // Inside a procedural macro's definition. Definitions in it stay lists, like in written code
     pub(crate) in_transformer: bool,
+    // The mutable vectors being converted, outermost first. One inside itself has no code.
+    pub(crate) vectors: Vec<usize>,
 }
 
 // Whether this is a `(syntax-rules ...)` form, either as data or as syntax
@@ -77,6 +79,7 @@ impl TryFromSteelValVisitorForExprKind {
             force_hir: false,
             scopes: steel_parser::scopes::ScopeSetId::EMPTY,
             in_transformer: false,
+            vectors: Vec::new(),
         }
         .visit(value)
     }
@@ -88,6 +91,7 @@ impl TryFromSteelValVisitorForExprKind {
             force_hir: true,
             scopes: steel_parser::scopes::ScopeSetId::EMPTY,
             in_transformer: false,
+            vectors: Vec::new(),
         }
         .visit(value)
     }
@@ -133,9 +137,29 @@ impl TryFromSteelValVisitorForExprKind {
         Some(items.map(|items| ExprKind::List(List::new(items))))
     }
 
-    // Macro output can nest arbitrarily deep
+    // Macro output can nest arbitrarily deep. Shared parts are converted each time they're
+    // reached, so a small value can make a lot of code: that has to stop at the limits.
     pub fn visit(&mut self, value: &SteelVal) -> core::result::Result<ExprKind, SteelErr> {
+        crate::limits::check_now_and_then("converting a value to code")?;
         crate::compiler::passes::with_stack(|| self.visit_value(value))
+    }
+
+    pub(crate) fn visit_mutable_vector(
+        &mut self,
+        vector: &crate::values::closed::HeapRef<crate::values::closed::HeapVec>,
+    ) -> core::result::Result<ThinVec<ExprKind>, SteelErr> {
+        let address = vector.as_ptr_usize();
+        if self.vectors.contains(&address) {
+            stop!(Generic => "can't convert a vector that contains itself to code")
+        }
+        self.vectors.push(address);
+        let items = vector
+            .borrow(|x| x.clone())
+            .iter()
+            .map(|x| self.visit(x))
+            .collect();
+        self.vectors.pop();
+        items
     }
 
     fn visit_value(&mut self, value: &SteelVal) -> core::result::Result<ExprKind, SteelErr> {
@@ -163,11 +187,7 @@ impl TryFromSteelValVisitorForExprKind {
                 }))
             }
             MutableVector(v) => {
-                let items: core::result::Result<ThinVec<ExprKind>, _> = v
-                    .borrow(|x| x.clone())
-                    .iter()
-                    .map(|x| self.visit(x))
-                    .collect();
+                let items = self.visit_mutable_vector(v);
                 Ok(ExprKind::Vector(Vector {
                     args: items?,
                     bytes: false,
