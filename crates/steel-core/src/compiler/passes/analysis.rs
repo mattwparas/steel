@@ -1165,11 +1165,17 @@ impl<'a> VisitorMutUnitRef<'a> for AnalysisPass<'a> {
                 // Assuming this information is here, otherwise we'll panic for whatever reason the symbol is missing
                 // But this shouldn't happen given that we're checking this _after_ we visit the function
                 if let Some(func_info) = self.info.get(func) {
+                    // a later program may set! a user global, e.g. to wrap it: the
+                    // call must go through the global then, not jump into this body
+                    let late_bound = func_info.kind == IdentifierStatus::Global
+                        && !func.ty.identifier().is_some_and(is_generated_name);
+
                     // If we've managed to resolve this call site to the definition, then we should be able
                     // to identify if this refers to the correct definition
                     if call_site_kind == CallKind::TailCall
                         && self.defining_context.is_some()
                         && func_info.refers_to == self.defining_context
+                        && !late_bound
                     {
                         call_site_kind = CallKind::SelfTailCall(self.defining_context_depth);
                     }
@@ -5178,6 +5184,19 @@ pub enum RequiredIdentifierInformation<'a> {
     Unresolved(InternedString, String, Option<InternedString>),
 }
 
+// Top-level user definitions are globals: a later program run against the same
+// engine can `set!` them, and callers compiled now must see the new value, so
+// their bodies must not be copied into call sites. Compiler-generated
+// definitions (lifted lambdas, `##mm` module names) cannot be named by user
+// code, so inlining those stays sound.
+fn is_generated_name(name: &InternedString) -> bool {
+    name.resolve().starts_with("##")
+}
+
+fn is_generated(d: &Define) -> bool {
+    d.name.atom_identifier().is_some_and(is_generated_name)
+}
+
 impl<'a> SemanticAnalysis<'a> {
     pub fn into_analysis(self) -> Analysis {
         self.analysis
@@ -5475,7 +5494,7 @@ impl<'a> SemanticAnalysis<'a> {
         // Only inline forwards, as to not run in to any issues with visibility
         for expr in self.exprs.iter() {
             match expr {
-                ExprKind::Define(d) => {
+                ExprKind::Define(d) if is_generated(d) => {
                     let name = if let Some(name) = d.name.atom_syntax_object() {
                         name
                     } else {
@@ -5510,6 +5529,9 @@ impl<'a> SemanticAnalysis<'a> {
                 ExprKind::Begin(b) => {
                     for expr in b.exprs.iter() {
                         if let ExprKind::Define(d) = expr {
+                            if !is_generated(d) {
+                                continue;
+                            }
                             let name = if let Some(name) = d.name.atom_syntax_object() {
                                 name
                             } else {
@@ -5830,17 +5852,6 @@ impl<'a> SemanticAnalysis<'a> {
                 }
             }
         }
-
-        // Top-level user definitions are globals: a later program run against the same
-        // engine can `set!` them, and callers compiled now must see the new value, so
-        // their bodies must not be copied into call sites. Compiler-generated
-        // definitions (lifted lambdas) cannot be named by user code, so inlining those
-        // stays sound. Module definitions above are compiled as closed units.
-        let is_generated = |d: &Define| {
-            d.name
-                .atom_identifier()
-                .is_some_and(|name| name.resolve().starts_with("##"))
-        };
 
         // Only inline forwards, as to not run in to any issues with visibility
         for expr in self.exprs.iter() {
@@ -7838,10 +7849,17 @@ mod analysis_pass_tests {
             .analysis
             .call_info
             .values()
-            .filter(|x| matches!(x.kind, CallKind::SelfTailCall(_)))
+            // a top-level function is a global that a later program may set!,
+            // so its 3 self calls stay plain tail calls, next to the let's call
+            .filter(|x| matches!(x.kind, CallKind::TailCall))
             .collect::<Vec<_>>();
 
-        assert_eq!(tail_calls.len(), 3);
+        assert_eq!(tail_calls.len(), 4);
+        assert!(!analysis
+            .analysis
+            .call_info
+            .values()
+            .any(|x| matches!(x.kind, CallKind::SelfTailCall(_))));
 
         for var in tail_calls {
             println!("{var:?}");

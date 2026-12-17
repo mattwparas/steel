@@ -2970,6 +2970,33 @@ mod resolver_tests {
         }
     }
 
+    fn run_after_set(define: &'static str, set: &'static str, call: &'static str) -> String {
+        let mut engine = Engine::new();
+        engine.compile_and_run_raw_program(define).unwrap();
+        engine.compile_and_run_raw_program(set).unwrap();
+        engine.compile_and_run_raw_program(call).unwrap()[0].to_string()
+    }
+
+    #[test]
+    fn later_set_reaches_definitions_in_begin() {
+        let result = run_after_set(
+            "(begin (define x 5) (define (f) 'orig) (begin (define (g) (list (f) x))))",
+            "(set! x 6) (set! f (lambda () 'new))",
+            "(g)",
+        );
+        assert_eq!(result, "(new 6)");
+    }
+
+    #[test]
+    fn later_set_reaches_self_tail_calls() {
+        let result = run_after_set(
+            "(define calls 0) (define (f n) (if (= n 0) calls (f (- n 1))))",
+            "(define old-f f) (set! f (lambda (n) (set! calls (+ calls 1)) (old-f n)))",
+            "(f 3)",
+        );
+        assert_eq!(result, "4");
+    }
+
     impl Default for ModuleContainer {
         fn default() -> Self {
             let foo_mod = foo_module();
