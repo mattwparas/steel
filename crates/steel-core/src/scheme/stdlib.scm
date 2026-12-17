@@ -1746,13 +1746,41 @@
   (syntax-rules ()
     [(contract/out name contract) (%require-ident-spec name (bind/c contract name 'name))]))
 
+;; What `delay` makes: a box with the function that computes the value, then
+;; with a list of the value once it has.
+(define promise-type (make-struct-type 'promise 1))
+(define make-delayed (list-ref promise-type 1))
+(define delayed? (list-ref promise-type 2))
+(define delayed-box (car (list-ref promise-type 4)))
+
+;;@doc
+;; The value of a promise made with `delay`, computed the first time it is
+;; forced. Anything else is returned as it is.
+;;
+;; (force any/c) -> any/c
+;;
+;; # Examples
+;; ```scheme
+;; (define p (delay (begin (displayln "computing") 3)))
+;; (force p) ;; prints computing => 3
+;; (force p) ;; => 3
+;; ```
 (define (force promise)
-  (promise))
+  (if (delayed? promise)
+      (let ([state (delayed-box promise)])
+        (if (pair? (unbox state))
+            (car (unbox state))
+            (let ([value ((unbox state))])
+              ;; Computing it can force the promise too, and the first value stays
+              (unless (pair? (unbox state))
+                (set-box! state (list value)))
+              (car (unbox state)))))
+      promise))
 
 ;; syntax
 (define-syntax delay
   (syntax-rules ()
-    [(delay expr) (lambda () expr)]))
+    [(delay expr) (make-delayed (box (lambda () expr)))]))
 
 (define values list)
 

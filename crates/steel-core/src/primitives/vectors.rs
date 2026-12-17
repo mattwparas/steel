@@ -1314,7 +1314,6 @@ pub fn vec_length(args: &[SteelVal]) -> Result<SteelVal> {
 /// ```
 #[steel_derive::native(
     name = "range-vec",
-    constant = true,
     arity = Exact(2),
     returns = Vector,
     args(Int, Int)

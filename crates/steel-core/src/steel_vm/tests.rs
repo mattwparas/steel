@@ -1120,6 +1120,17 @@ mod builtin_reference_tests {
     use crate::steel_vm::engine::Engine;
     use crate::SteelVal;
 
+    // Folding it would write every element into the program
+    #[test]
+    fn a_range_vector_is_made_at_run_time() {
+        let mut engine = Engine::new();
+        let program = engine
+            .emit_expanded_ast("(define numbers (range-vec 0 100))", None)
+            .unwrap();
+        let text: String = program.iter().map(|expr| expr.to_string()).collect();
+        assert!(text.contains("range-vec"), "{text}");
+    }
+
     #[test]
     fn program_uses_its_own_car_defined_after_the_use() {
         let mut engine = Engine::new();
