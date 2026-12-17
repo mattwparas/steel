@@ -1,6 +1,7 @@
 use crate::rerrs::ErrorKind;
 use crate::rvals::SteelVal;
 use crate::steel_vm::engine::Engine;
+use crate::tests::last_value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -11,14 +12,6 @@ fn limited() -> Engine {
     let mut engine = Engine::new();
     engine.set_memory_limit(Some(LIMIT)).unwrap();
     engine
-}
-
-fn run(engine: &mut Engine, program: &str) -> SteelVal {
-    engine
-        .compile_and_run_raw_program(program.to_string())
-        .unwrap_or_else(|e| panic!("{program}: {e}"))
-        .pop()
-        .unwrap_or(SteelVal::Void)
 }
 
 fn over_limit(engine: &mut Engine, program: &str) -> String {
@@ -47,14 +40,14 @@ fn a_runaway_list_stops() {
     );
     stopped_promptly(&engine);
     assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 // This loop allocates through the jit's cons helper
 #[test]
 fn a_runaway_list_stops_in_jitted_code() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define (grow acc n) (if (= n 0) acc (grow (cons n acc) (- n 1))))
          (grow '() 10000)
@@ -68,8 +61,7 @@ fn a_runaway_list_stops_in_jitted_code() {
 
 #[test]
 fn deep_recursion_stops() {
-    for engine in [limited(), limited().clone()] {
-        let mut engine = engine;
+    for mut engine in [limited(), limited().clone()] {
         over_limit(
             &mut engine,
             "(define (deep n) (+ 1 (deep (+ n 1)))) (deep 0)",
@@ -77,24 +69,24 @@ fn deep_recursion_stops() {
         // A stack grows by doubling
         let peak = engine.memory_budget().unwrap().peak();
         assert!(peak < 2 * LIMIT, "went {} bytes over", peak - LIMIT);
-        assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+        assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
     }
 }
 
 #[test]
 fn deep_recursion_under_a_small_limit_leaves_the_engine_usable() {
-    let mut probe = limited();
-    run(&mut probe, "(+ 1 2)");
-    let base = live(&probe);
-
+    // The budget counts with no limit set, so the limit can sit just above this engine's
+    // own baseline, with room for the run itself but not a deep stack
     let mut engine = Engine::new();
+    engine.set_memory_limit(None).unwrap();
+    last_value(&mut engine, "(+ 1 2)");
+    let base = live(&engine);
     engine.set_memory_limit(Some(base + (2 << 20))).unwrap();
-    run(&mut engine, "(+ 1 2)");
     over_limit(
         &mut engine,
         "(define (deep n) (+ 1 (deep (+ n 1)))) (deep 0)",
     );
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 #[test]
@@ -146,13 +138,13 @@ fn sized_allocations_are_refused_before_they_are_made() {
     }
     let budget = engine.memory_budget().unwrap();
     assert!(budget.peak() < LIMIT, "peak {}", budget.peak());
-    run(&mut engine, "(make-vector 1000 0)");
+    last_value(&mut engine, "(make-vector 1000 0)");
 }
 
 #[test]
 fn copies_of_shared_values_are_refused_as_they_grow() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define (repeat x n) (if (= n 0) '() (cons x (repeat x (- n 1)))))
          (define s (make-string 100000 #\\a))
@@ -184,7 +176,7 @@ fn copies_of_shared_values_are_refused_as_they_grow() {
     // The result grows by doubling, so it can reach twice the limit
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < 2 * LIMIT, "peak {peak}");
-    run(
+    last_value(
         &mut engine,
         "(string-replace s \"a\" \"bb\") (string-replace s \"x\" s)",
     );
@@ -196,7 +188,7 @@ fn printing_a_shared_value_stops() {
     const SMALL: usize = 8 << 20;
     let mut engine = Engine::new();
     engine.set_memory_limit(Some(SMALL)).unwrap();
-    run(
+    last_value(
         &mut engine,
         "(define (dag n) (if (= n 0) 'x (let ([s (dag (- n 1))]) (list s s))))
          (define big (dag 27))",
@@ -215,13 +207,13 @@ fn printing_a_shared_value_stops() {
         message.len()
     );
     assert!(message.contains("..."));
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 #[test]
 fn make_vector_in_jitted_code_is_refused_too() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define (make n) (make-vector n 0))
          (define (warm i) (if (= i 0) #t (begin (make 4) (warm (- i 1)))))
@@ -236,7 +228,7 @@ fn make_vector_in_jitted_code_is_refused_too() {
 #[test]
 fn a_handler_that_keeps_allocating_is_stopped_again() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define kept '())
          (define (hoard) (set! kept (cons (make-vector 1000 0) kept)) (hoard))",
@@ -245,10 +237,10 @@ fn a_handler_that_keeps_allocating_is_stopped_again() {
     stopped_promptly(&engine);
     // `kept` holds about the whole limit, so the limit is raised to clear it
     engine.set_memory_limit(None).unwrap();
-    run(&mut engine, "(set! kept '())");
+    last_value(&mut engine, "(set! kept '())");
     engine.set_memory_limit(Some(LIMIT)).unwrap();
     assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 // Expansion has no safepoints, so it checks the budget itself
@@ -267,7 +259,7 @@ fn a_macro_that_keeps_growing_stops() {
         let peak = engine.memory_budget().unwrap().peak();
         assert!(peak < 2 * LIMIT, "peak {peak}");
         assert!(live(&engine) < LIMIT / 2, "{} still charged", live(&engine));
-        assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+        assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
     }
 }
 
@@ -282,25 +274,25 @@ fn a_macro_written_in_steel_is_stopped() {
     );
     assert!(message.contains("bytes in use"), "{message}");
     stopped_promptly(&engine);
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 #[test]
 fn the_limit_can_be_lowered_and_raised() {
     let mut engine = limited();
-    run(&mut engine, "(define held (make-vector 1000000 0))");
+    last_value(&mut engine, "(define held (make-vector 1000000 0))");
     assert!(live(&engine) >= 16_000_000);
     engine.set_memory_limit(Some(8 << 20)).unwrap();
     over_limit(&mut engine, "(+ 1 2)");
     engine.set_memory_limit(Some(LIMIT)).unwrap();
-    assert_eq!(run(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last_value(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
 }
 
 #[test]
 fn values_outlive_their_engine_and_stay_charged() {
     let mut engine = limited();
     let watch = engine.memory_budget().unwrap().watch();
-    run(&mut engine, "(define big (make-string 1000000 #\\a))");
+    last_value(&mut engine, "(define big (make-string 1000000 #\\a))");
     let big = engine.extract_value("big").unwrap();
     drop(engine);
     assert!(watch.live() >= 1_000_000, "{}", watch.live());
@@ -316,7 +308,7 @@ fn values_outlive_their_engine_and_stay_charged() {
 fn threads_are_capped() {
     let mut engine = limited();
     engine.set_thread_limit(Some(2));
-    run(
+    last_value(
         &mut engine,
         "(define ch (channels/new))
          (define (wait) (channel/recv (channels-receiver ch)))
@@ -326,7 +318,7 @@ fn threads_are_capped() {
     assert_eq!(engine.running_threads(), 2);
     let message = over_limit(&mut engine, "(spawn-native-thread wait)");
     assert!(message.contains("spawn-native-thread"), "{message}");
-    run(
+    last_value(
         &mut engine,
         "(channel/send (channels-sender ch) 1)
          (channel/send (channels-sender ch) 1)
@@ -335,7 +327,7 @@ fn threads_are_capped() {
     );
     assert_eq!(engine.running_threads(), 0);
     assert_eq!(
-        run(
+        last_value(
             &mut engine,
             "(thread-join! (spawn-native-thread (lambda () 7)))"
         ),
@@ -343,7 +335,7 @@ fn threads_are_capped() {
     );
     engine.set_thread_limit(Some(1));
     assert_eq!(
-        run(
+        last_value(
             &mut engine,
             "(thread-join!
                (spawn-native-thread
@@ -386,7 +378,7 @@ fn sandboxed_threads_are_capped() {
 fn a_copy_of_an_engine_has_limits_of_its_own() {
     let mut engine = limited();
     engine.set_thread_limit(Some(1));
-    run(
+    last_value(
         &mut engine,
         "(define ch (channels/new))
          (define waiting (spawn-native-thread (lambda () (channel/recv (channels-receiver ch)))))",
@@ -399,15 +391,15 @@ fn a_copy_of_an_engine_has_limits_of_its_own() {
     assert_ne!(original.id(), own.id());
     assert_eq!(own.limit(), Some(LIMIT));
     assert_eq!(copy.running_threads(), 0);
-    run(
+    last_value(
         &mut copy,
         "(thread-join! (spawn-native-thread (lambda () 1)))",
     );
     let before = engine.memory_budget().unwrap().live();
-    run(&mut copy, "(define kept (make-string 1000000 #\\a))");
+    last_value(&mut copy, "(define kept (make-string 1000000 #\\a))");
     assert!(copy.memory_budget().unwrap().live() >= 1_000_000);
     assert!(engine.memory_budget().unwrap().live() < before + 100_000);
-    run(
+    last_value(
         &mut engine,
         "(channel/send (channels-sender ch) 1) (thread-join! waiting)",
     );
@@ -500,7 +492,7 @@ fn a_dropped_engine_releases_its_budget() {
     let mut engine = Engine::new();
     engine.set_memory_limit(Some(LIMIT)).unwrap();
     let watch = engine.memory_budget().unwrap().watch();
-    run(
+    last_value(
         &mut engine,
         "(define names-only-this-engine-has (list 1 2 3))
          (define (a-function-only-this-engine-has n) (+ n 1))
@@ -514,7 +506,7 @@ fn a_dropped_engine_releases_its_budget() {
             break;
         }
         let mut other = Engine::new();
-        run(&mut other, "(#%jit-drain)");
+        last_value(&mut other, "(#%jit-drain)");
     }
     assert!(watch.released(), "{} bytes still charged", watch.live());
 }
@@ -523,7 +515,7 @@ fn a_dropped_engine_releases_its_budget() {
 #[test]
 fn copies_of_one_large_value_stop() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define s (make-string 8000000 #\\a))
          (define l (map (lambda (i) s) (range 0 100)))",
@@ -541,10 +533,27 @@ fn copies_of_one_large_value_stop() {
     }
 }
 
+// Each path of this value is 2^40 nodes
+#[test]
+fn shared_values_stop_by_limit_and_interrupt() {
+    let shared = "(define (dbl x n) (if (= n 0) x (dbl (list x x) (- n 1))))
+                  (define d (dbl \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" 40))";
+    for use_it in ["(eval (list 'quote d))", "(value->jsexpr-string d)"] {
+        let mut engine = Engine::new_sandboxed();
+        let program = format!("{shared} {use_it}");
+        engine.set_memory_limit(Some(LIMIT)).unwrap();
+        over_limit(&mut engine, &program);
+        let peak = engine.memory_budget().unwrap().peak();
+        assert!(peak < 2 * LIMIT, "{use_it}: peaked at {peak}");
+        engine.set_memory_limit(None).unwrap();
+        crate::tests::interrupting::assert_interrupted_once_allocating(&mut engine, &program);
+    }
+}
+
 #[test]
 fn primitives_that_grow_their_input_stop() {
     let mut engine = limited();
-    run(
+    last_value(
         &mut engine,
         "(define s (make-string 20000000 #\\a))
          (define b (make-bytes 20000000 0))",
@@ -563,7 +572,8 @@ fn primitives_that_grow_their_input_stop() {
     }
 }
 
-// A buffer that doubles can take one step to twice the limit
+// A buffer that doubles can take one step to twice the limit, on top of the inputs
+// already live
 fn stayed_near_limit(engine: &Engine, program: &str) {
     let peak = engine.memory_budget().unwrap().peak();
     assert!(peak < 3 * LIMIT, "{program}: peaked at {peak} bytes");

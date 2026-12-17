@@ -183,8 +183,7 @@ impl ConsumingVisitor for TryFromExprKindForSteelVal {
     }
 
     fn visit_list(&mut self, l: super::ast::List) -> Self::Output {
-        // Converting nests of quotes is quadratic in how deep they go
-        crate::limits::check_now_and_then("converting code")?;
+        check_converting_code()?;
         if !l.improper {
             let items: core::result::Result<List<_>, SteelErr> =
                 l.into_args().into_iter().map(|x| self.visit(x)).collect();
@@ -488,8 +487,7 @@ impl VisitorMut for SyntaxObjectFromExprKindRef {
     }
 
     fn visit_list(&mut self, l: &steel_parser::ast::List) -> Self::Output {
-        // Converting nests of quotes is quadratic in how deep they go
-        crate::limits::check_now_and_then("converting code")?;
+        check_converting_code()?;
         let list_scopes = &l.scopes;
         // The datum is made from the items when it's asked for, except for an improper list,
         // whose tail the items don't show. Copying it at every level is quadratic in the depth.
@@ -777,8 +775,7 @@ impl ConsumingVisitor for SyntaxObjectFromExprKind {
     }
 
     fn visit_list(&mut self, l: super::ast::List) -> Self::Output {
-        // Converting nests of quotes is quadratic in how deep they go
-        crate::limits::check_now_and_then("converting code")?;
+        check_converting_code()?;
         let list_scopes = l.scopes.clone();
         let location = l.location;
         let raw = TryFromExprKindForSteelVal::try_from_expr_kind_quoted(ExprKind::List(l.clone()))?;
@@ -963,4 +960,9 @@ mod tests {
 
         println!("{result:?}");
     }
+}
+
+// Converting nests of quotes is quadratic in how deep they go
+fn check_converting_code() -> Result<()> {
+    crate::limits::check_now_and_then("converting code")
 }

@@ -235,25 +235,14 @@ impl StructTypeDescriptor {
         }
     }
 
-    #[cfg(not(feature = "sync"))]
     pub(crate) fn name(&self) -> InternedString {
-        VTABLE.with(|x| x.borrow().entries[self.0].name)
+        with_vtable(|vtable| vtable.entries[self.0].name)
     }
 
-    #[cfg(feature = "sync")]
-    pub(crate) fn name(&self) -> InternedString {
-        STATIC_VTABLE.read().entries[self.0].name
-    }
-
-    // TODO: Use inline reference to avoid reference count when getting the fields
-    #[cfg(not(feature = "sync"))]
-    fn fields(&self) -> SteelVal {
-        FIELDS_KEY.with(|key| VTABLE.with(|x| x.borrow().entries[self.0].properties[&key].clone()))
-    }
-
-    #[cfg(feature = "sync")]
-    fn fields(&self) -> SteelVal {
-        STATIC_VTABLE.read().entries[self.0].properties[&STATIC_FIELDS_KEY].clone()
+    // A type made without them (from Rust) has none
+    fn declared_fields(&self) -> Option<SteelVal> {
+        FIELDS_KEY
+            .with(|key| with_vtable(|vtable| vtable.entries[self.0].properties.get(key).cloned()))
     }
 
     pub fn key(&self) -> usize {
@@ -263,16 +252,7 @@ impl StructTypeDescriptor {
     /// The names of its fields, in order, as the type was declared with
     /// them; empty for a type made without them
     pub(crate) fn field_names(&self) -> Vec<String> {
-        // A type made without them (from Rust) has none
-        #[cfg(feature = "sync")]
-        let fields = STATIC_VTABLE.read().entries[self.0]
-            .properties
-            .get(&STATIC_FIELDS_KEY)
-            .cloned();
-        #[cfg(not(feature = "sync"))]
-        let fields = FIELDS_KEY
-            .with(|key| VTABLE.with(|x| x.borrow().entries[self.0].properties.get(key).cloned()));
-        let Some(fields) = fields else {
+        let Some(fields) = self.declared_fields() else {
             return Vec::new();
         };
         // Kept as the quoted list the declaration wrote, or the list itself
@@ -299,21 +279,9 @@ impl StructTypeDescriptor {
 
     /// How `equal?` and hashing treat this type's instances. Copied out, so
     /// the table isn't locked while the fields are compared or hashed.
-    #[cfg(feature = "sync")]
     pub(crate) fn equality(&self) -> StructEquality {
-        let guard = STATIC_VTABLE.read();
-        let entry = &guard.entries[self.0];
-        StructEquality {
-            transparent: entry.transparent,
-            skip: entry.equality_skip.clone(),
-        }
-    }
-
-    #[cfg(not(feature = "sync"))]
-    pub(crate) fn equality(&self) -> StructEquality {
-        VTABLE.with(|x| {
-            let guard = x.borrow();
-            let entry = &guard.entries[self.0];
+        with_vtable(|vtable| {
+            let entry = &vtable.entries[self.0];
             StructEquality {
                 transparent: entry.transparent,
                 skip: entry.equality_skip.clone(),
@@ -324,6 +292,15 @@ impl StructTypeDescriptor {
     /// The descriptor whose `key` this is.
     pub(crate) fn from_key(key: usize) -> Self {
         Self(key)
+    }
+
+    fn property(&self, key: &SteelVal) -> Option<SteelVal> {
+        with_vtable(|vtable| vtable.entries[self.0].properties.get(key).cloned())
+    }
+
+    // The field that holds the procedure an instance is called as
+    fn proc_field(&self) -> Option<usize> {
+        with_vtable(|vtable| vtable.entries[self.0].proc)
     }
 }
 
@@ -727,7 +704,12 @@ impl MutableStructRef {
     }
 
     pub(crate) fn get_property(&self, val: &SteelVal) -> Option<SteelVal> {
-        with_vtable(|vtable| vtable.entries[self.descriptor().0].properties.get(val).cloned())
+        with_vtable(|vtable| {
+            vtable.entries[self.descriptor().0]
+                .properties
+                .get(val)
+                .cloned()
+        })
     }
 
     // Runs `f` on the fields, under the struct's lock once there is more
@@ -1003,36 +985,14 @@ impl StructRef {
         }
     }
 
-    #[cfg(not(feature = "sync"))]
     pub(crate) fn get(&self, val: &SteelVal) -> Option<SteelVal> {
-        VTABLE.with(|x| {
-            x.borrow().entries[self.descriptor().0]
-                .properties
-                .get(val)
-                .cloned()
-        })
+        self.descriptor().property(val)
     }
 
-    #[cfg(feature = "sync")]
-    pub(crate) fn get(&self, val: &SteelVal) -> Option<SteelVal> {
-        STATIC_VTABLE.read().entries[self.descriptor().0]
-            .properties
-            .get(val)
-            .cloned()
-    }
-
-    #[cfg(not(feature = "sync"))]
-    pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
-        VTABLE
-            .with(|x| x.borrow().entries[self.descriptor().0].proc)
-            .and_then(|s| self.fields().get(s))
-    }
-
-    #[cfg(feature = "sync")]
     pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
         // `#%vtable-update-entry!` doesn't check the field is there
-        STATIC_VTABLE.read().entries[self.descriptor().0]
-            .proc
+        self.descriptor()
+            .proc_field()
             .and_then(|s| self.fields().get(s))
     }
 
@@ -1265,22 +1225,8 @@ impl UserDefinedStruct {
         }
     }
 
-    #[cfg(not(feature = "sync"))]
     pub(crate) fn get(&self, val: &SteelVal) -> Option<SteelVal> {
-        VTABLE.with(|x| {
-            x.borrow().entries[self.type_descriptor.0]
-                .properties
-                .get(val)
-                .cloned()
-        })
-    }
-
-    #[cfg(feature = "sync")]
-    pub(crate) fn get(&self, val: &SteelVal) -> Option<SteelVal> {
-        STATIC_VTABLE.read().entries[self.type_descriptor.0]
-            .properties
-            .get(val)
-            .cloned()
+        self.type_descriptor.property(val)
     }
 
     #[inline(always)]
@@ -1317,19 +1263,9 @@ impl UserDefinedStruct {
         self.type_descriptor.name() == *ERR_RESULT_LABEL
     }
 
-    #[cfg(not(feature = "sync"))]
     pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
-        VTABLE.with(|x| {
-            x.borrow().entries[self.type_descriptor.0]
-                .proc
-                .and_then(|s| self.fields.get(s))
-        })
-    }
-
-    #[cfg(feature = "sync")]
-    pub(crate) fn maybe_proc(&self) -> Option<&SteelVal> {
-        STATIC_VTABLE.read().entries[self.type_descriptor.0]
-            .proc
+        self.type_descriptor
+            .proc_field()
             .and_then(|s| self.fields.get(s))
     }
 
@@ -1538,10 +1474,11 @@ pub fn struct_update_primitive(args: &mut [SteelVal]) -> Result<SteelVal> {
     if let Some((SteelVal::CustomStruct(s), fields)) = args.split_first_mut() {
         let mut fields = fields.iter_mut();
 
-        let struct_fields = s.descriptor().fields();
+        let struct_fields = s.descriptor().declared_fields();
 
         let struct_fields_list = struct_fields
-            .list()
+            .as_ref()
+            .and_then(|x| x.list())
             .ok_or_else(throw!(TypeMismatch => "struct fields are not a list!"))?;
 
         // Fast path, we have less than 5 pairs of keys to change. Past that
@@ -1574,10 +1511,11 @@ pub fn struct_update_primitive(args: &mut [SteelVal]) -> Result<SteelVal> {
             }
         }
     } else if let Some((SteelVal::MutableStruct(s), fields)) = args.split_first_mut() {
-        let struct_fields = s.descriptor().fields();
+        let struct_fields = s.descriptor().declared_fields();
 
         let struct_fields_list = struct_fields
-            .list()
+            .as_ref()
+            .and_then(|x| x.list())
             .ok_or_else(throw!(TypeMismatch => "struct fields are not a list!"))?;
 
         let mut fields_to_update = smallvec::SmallVec::<[(usize, &mut SteelVal); 5]>::new();
@@ -1633,6 +1571,10 @@ fn populate_fields_offsets<'a>(
 
 const MAX_STRUCT_FIELDS: isize = 1 << 16;
 
+// Each field gets a getter closure, which is kept in two lists, so this many values
+// is a rough upper bound on what one field costs
+const VALUES_PER_STRUCT_FIELD: usize = 8;
+
 pub fn make_struct_type(args: &[SteelVal]) -> Result<SteelVal> {
     if !(args.len() == 2 || args.len() == 3) {
         stop!(ArityMismatch => "make-struct-type expects 2 or 3 args, found: {}", args.len())
@@ -1652,7 +1594,10 @@ pub fn make_struct_type(args: &[SteelVal]) -> Result<SteelVal> {
     if !(0..=MAX_STRUCT_FIELDS).contains(field_count) {
         stop!(Generic => "make-struct-type: a struct can have 0 to {} fields, found: {}", MAX_STRUCT_FIELDS, field_count);
     }
-    crate::limits::reserve_values("make-struct-type", (*field_count as usize).saturating_mul(8))?;
+    crate::limits::reserve_values(
+        "make-struct-type",
+        (*field_count as usize).saturating_mul(VALUES_PER_STRUCT_FIELD),
+    )?;
 
     let relative_module = args.get(2).and_then(|x| x.as_string()).cloned();
 
@@ -1702,22 +1647,6 @@ steel_parser::process_state! {
         Lazy::new(|| Mutex::new(Default::default()));
 }
 
-#[cfg(feature = "sync")]
-pub fn fetch_from_type_map(
-    StructConstructorRefSpec { descriptor, typ }: StructConstructorRefSpec,
-) -> Option<SteelVal> {
-    let guard = STRUCT_MAP.lock();
-
-    let payload = guard.get(&descriptor)?;
-
-    match typ {
-        StructFunctionType::Constructor => Some(payload.constructor.clone()),
-        StructFunctionType::Predicate => Some(payload.predicate.clone()),
-        StructFunctionType::GetterProto => Some(payload.getter_prototype.clone()),
-        StructFunctionType::GetterProtoVec(index) => payload.getter_prototypes.get(index).cloned(),
-    }
-}
-
 steel_parser::process_state! {
     #[state(Remade)]
     thread_local! {
@@ -1727,11 +1656,20 @@ steel_parser::process_state! {
     }
 }
 
-#[cfg(not(feature = "sync"))]
+// Process wide with `sync`, per thread without
+fn with_struct_map<R>(
+    f: impl FnOnce(&mut FxHashMap<StructTypeDescriptor, SteelStructTypePayload>) -> R,
+) -> R {
+    #[cfg(feature = "sync")]
+    return f(&mut STRUCT_MAP.lock());
+    #[cfg(not(feature = "sync"))]
+    return STRUCT_MAP.with_borrow_mut(f);
+}
+
 pub fn fetch_from_type_map(
     StructConstructorRefSpec { descriptor, typ }: StructConstructorRefSpec,
 ) -> Option<SteelVal> {
-    STRUCT_MAP.with_borrow(|guard| {
+    with_struct_map(|guard| {
         let payload = guard.get(&descriptor)?;
         match typ {
             StructFunctionType::Constructor => Some(payload.constructor.clone()),
@@ -1744,49 +1682,8 @@ pub fn fetch_from_type_map(
     })
 }
 
-#[cfg(feature = "sync")]
 pub(crate) fn create_struct_spec(func: SteelVal) -> Option<StructConstructorRefSpec> {
-    let guard = STRUCT_MAP.lock();
-
-    for (descriptor, value) in guard.iter() {
-        let descriptor = *descriptor;
-        if value.constructor == func {
-            return Some(StructConstructorRefSpec {
-                descriptor,
-                typ: StructFunctionType::Constructor,
-            });
-        }
-
-        if value.predicate == func {
-            return Some(StructConstructorRefSpec {
-                descriptor,
-                typ: StructFunctionType::Predicate,
-            });
-        }
-
-        if value.getter_prototype == func {
-            return Some(StructConstructorRefSpec {
-                descriptor,
-                typ: StructFunctionType::GetterProto,
-            });
-        }
-
-        for (i, g) in value.getter_prototypes.iter().enumerate() {
-            if g == &func {
-                return Some(StructConstructorRefSpec {
-                    descriptor,
-                    typ: StructFunctionType::GetterProtoVec(i),
-                });
-            }
-        }
-    }
-
-    None
-}
-
-#[cfg(not(feature = "sync"))]
-pub(crate) fn create_struct_spec(func: SteelVal) -> Option<StructConstructorRefSpec> {
-    STRUCT_MAP.with_borrow(|guard| {
+    with_struct_map(|guard| {
         for (descriptor, value) in guard.iter() {
             let descriptor = *descriptor;
             if value.constructor == func {
@@ -1851,9 +1748,8 @@ fn make_struct_type_inner(
     }
 
     // Just find all the structs that we need?
-    #[cfg(feature = "sync")]
-    {
-        STRUCT_MAP.lock().insert(
+    with_struct_map(|map| {
+        map.insert(
             struct_type_descriptor,
             SteelStructTypePayload {
                 constructor: struct_constructor.clone(),
@@ -1861,23 +1757,8 @@ fn make_struct_type_inner(
                 getter_prototype: getter_prototype.clone(),
                 getter_prototypes: getter_prototypes.clone(),
             },
-        );
-    }
-
-    #[cfg(not(feature = "sync"))]
-    {
-        STRUCT_MAP.with_borrow_mut(|x| {
-            x.insert(
-                struct_type_descriptor,
-                SteelStructTypePayload {
-                    constructor: struct_constructor.clone(),
-                    predicate: struct_predicate.clone(),
-                    getter_prototype: getter_prototype.clone(),
-                    getter_prototypes: getter_prototypes.clone(),
-                },
-            );
-        })
-    }
+        )
+    });
 
     (
         struct_type_descriptor,
@@ -1921,30 +1802,20 @@ impl VTable {
 
     /// How instances of the struct type are laid out, if there is such a
     /// type.
-    #[cfg(feature = "sync")]
     pub(crate) fn shape(descriptor: StructTypeDescriptor) -> Option<StructShape> {
-        let field_count = STRUCT_MAP
-            .lock()
-            .get(&descriptor)
-            .map(|payload| payload.getter_prototypes.len());
-        let guard = STATIC_VTABLE.read();
-        let entry = guard.entries.get(descriptor.0)?;
-        Some(StructShape::new(
-            entry,
-            entry.properties.get(&STATIC_FIELDS_KEY),
-            field_count,
-        ))
-    }
-
-    #[cfg(not(feature = "sync"))]
-    pub(crate) fn shape(descriptor: StructTypeDescriptor) -> Option<StructShape> {
-        let field_count =
-            STRUCT_MAP.with_borrow(|map| map.get(&descriptor).map(|x| x.getter_prototypes.len()));
-        VTABLE.with(|x| {
-            let guard = x.borrow();
-            let entry = guard.entries.get(descriptor.0)?;
-            let fields = FIELDS_KEY.with(|key| entry.properties.get(key).cloned());
-            Some(StructShape::new(entry, fields.as_ref(), field_count))
+        let field_count = with_struct_map(|map| {
+            map.get(&descriptor)
+                .map(|payload| payload.getter_prototypes.len())
+        });
+        FIELDS_KEY.with(|key| {
+            with_vtable(|vtable| {
+                let entry = vtable.entries.get(descriptor.0)?;
+                Some(StructShape::new(
+                    entry,
+                    entry.properties.get(key),
+                    field_count,
+                ))
+            })
         })
     }
 
@@ -2136,16 +2007,13 @@ impl VTable {
         proc: Option<usize>,
         properties: Gc<HashMap<SteelVal, SteelVal>>,
     ) {
-        let flag = |name: &str| {
-            properties
-                .get(&SteelVal::KeywordV(name.into()))
-                .and_then(|x| x.as_bool())
+        let flag = |key: &'static std::thread::LocalKey<SteelVal>| {
+            key.with(|key| properties.get(key).and_then(|x| x.as_bool()))
                 .unwrap_or_default()
         };
-        let transparent = flag("transparent");
-        let mutable = flag("mutable");
-        let equality_skip =
-            equality_skip_of(&properties, &SteelVal::KeywordV("equality-skip".into()));
+        let transparent = flag(&TRANSPARENT_KEY);
+        let mutable = flag(&MUTABLE_KEY);
+        let equality_skip = EQUALITY_SKIP_KEY.with(|key| equality_skip_of(&properties, key));
         with_vtable_mut(|vtable| {
             let value = &mut vtable.entries[descriptor.0];
             value.proc = proc;
@@ -2208,29 +2076,6 @@ steel_parser::process_state! {
             entries: Vec::new(),
         })
     });
-}
-
-steel_parser::process_state! {
-    #[state(Constant)]
-    #[cfg(feature = "sync")]
-    pub static STATIC_TRANSPARENT_KEY: Lazy<SteelVal> =
-        Lazy::new(|| SteelVal::KeywordV("transparent".into()));
-}
-steel_parser::process_state! {
-    #[state(Constant)]
-    #[cfg(feature = "sync")]
-    pub static STATIC_MUTABLE_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::KeywordV("mutable".into()));
-}
-steel_parser::process_state! {
-    #[state(Constant)]
-    #[cfg(feature = "sync")]
-    pub static STATIC_FIELDS_KEY: Lazy<SteelVal> = Lazy::new(|| SteelVal::KeywordV("fields".into()));
-}
-steel_parser::process_state! {
-    #[state(Constant)]
-    #[cfg(feature = "sync")]
-    pub static STATIC_EQUALITY_SKIP_KEY: Lazy<SteelVal> =
-        Lazy::new(|| SteelVal::KeywordV("equality-skip".into()));
 }
 
 steel_parser::process_state! {

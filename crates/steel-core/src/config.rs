@@ -135,9 +135,13 @@ steel_config! {
     jit_code_cache_max_mib: u64 = 512, "STEEL_JIT_CODE_CACHE_MAX_MIB";
     /// A cleanup runs at most this often, in seconds.
     jit_code_cache_cleanup_secs: u64 = 3600, "STEEL_JIT_CODE_CACHE_CLEANUP_SECS";
-    /// Experiment: generated code refers to the addresses it bakes in (heap
-    /// objects, functions) through named symbols instead of constants.
-    jit_named_addresses: bool = false, "STEEL_JIT_NAMED_ADDRESSES";
+    /// Generated code refers to the addresses it bakes in (heap objects,
+    /// functions) through named symbols instead of constants, so the same
+    /// function compiled for two engines has the same IR and is compiled once.
+    jit_named_addresses: bool = true, "STEEL_JIT_NAMED_ADDRESSES";
+    /// Compiled functions kept in memory for other engines to reuse, in MiB.
+    /// 0 turns it off.
+    jit_shared_code_mib: u64 = 64, "STEEL_JIT_SHARED_CODE_MIB";
     /// Size of the code arena in MiB (default 1024, 256 on windows; at most 2047).
     jit_memory_size: Option<usize> = None, "STEEL_JIT_MEMORY_SIZE";
     /// Past this many speculation exits a function is recompiled without

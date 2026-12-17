@@ -1346,14 +1346,7 @@ pub struct List {
     pub scopes: crate::scopes::ScopeSetId,
 }
 
-impl List {
-    /// Moves the elements out, since `List` has a `Drop`
-    pub fn into_args(mut self) -> ThinVec<ExprKind> {
-        core::mem::take(&mut self.args)
-    }
-}
-
-// Dropping recurses once per level of nesting, so it grows the stack as it goes, like cloning
+// Dropping recurses once per level of nesting, so deep lists drop on a grown stack
 impl Drop for List {
     fn drop(&mut self) {
         if self.args.iter().any(|x| !matches!(x, ExprKind::Atom(_))) {
@@ -1374,6 +1367,11 @@ impl PartialEq for List {
 impl List {
     pub fn empty() -> Self {
         Self::new(ThinVec::new())
+    }
+
+    /// Moves the elements out, since `List` has a `Drop`
+    pub fn into_args(mut self) -> ThinVec<ExprKind> {
+        core::mem::take(&mut self.args)
     }
 
     pub fn new(args: ThinVec<ExprKind>) -> Self {
@@ -3081,6 +3079,21 @@ mod display_tests {
         let parsed_expr = parse(expression);
         let expected = "(eval (quote a))";
         assert_eq!(parsed_expr.to_string(), expected);
+    }
+}
+
+// Without `stacker`, dropping a tree this deep overflows the native stack
+#[cfg(all(test, feature = "stacker"))]
+mod deep_drop_tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_lists_drop() {
+        let mut nested = ExprKind::atom("x");
+        for _ in 0..100_000 {
+            nested = ExprKind::List(List::new(core::iter::once(nested).collect()));
+        }
+        drop(nested);
     }
 }
 

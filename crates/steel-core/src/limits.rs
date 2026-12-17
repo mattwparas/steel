@@ -1,5 +1,10 @@
 use crate::rvals::{Result, SteelVal};
 
+// For builtins that block, so an interrupt can stop the wait
+pub(crate) use crate::steel_vm::interrupt::{
+    park_interruptibly, select_interruptibly, wait_interruptibly,
+};
+
 // For primitives that allocate a size taken from their arguments, before allocating it
 #[cfg(feature = "memory-limits")]
 pub(crate) fn reserve_memory(who: &str, bytes: usize) -> Result<()> {
@@ -76,7 +81,7 @@ pub(crate) fn check_memory(_doing: &str) -> Result<()> {
 }
 
 pub(crate) fn check_interrupt() -> Result<()> {
-    match crate::steel_vm::vm::pending_interrupt(true) {
+    match crate::steel_vm::interrupt::take_current_interrupt() {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -84,7 +89,7 @@ pub(crate) fn check_interrupt() -> Result<()> {
 
 // Doesn't take the interrupt, for code that stops early and leaves the run to raise it
 pub(crate) fn interrupt_pending() -> bool {
-    crate::steel_vm::vm::pending_interrupt(false).is_some()
+    crate::steel_vm::interrupt::current_interrupt_pending()
 }
 
 // Scopes are numbered across the process and making one past the last panics

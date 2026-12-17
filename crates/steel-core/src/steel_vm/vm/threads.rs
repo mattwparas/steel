@@ -80,7 +80,7 @@ impl SteelMutex {
     pub fn lock(&self) -> Result<SteelVal> {
         // Nothing can wake a wait for the lock, so it waits in slices, between
         // which an interrupt is seen
-        let guard = super::wait_interruptibly(
+        let guard = crate::limits::wait_interruptibly(
             || {},
             || {
                 self.mutex
@@ -128,18 +128,12 @@ pub fn thread_join(handle: &SteelVal) -> Result<SteelVal> {
     // The wait can be interrupted, and the thread joined later
     let finished = ThreadHandle::as_ref(handle)?.finished.clone();
     if let Some(finished) = finished {
-        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
-        super::wait_interruptibly(
-            move || {
-                let _ = wake.try_send(());
-            },
-            || {
-                crossbeam_channel::select! {
-                    recv(finished) -> _ => Some(()),
-                    recv(woken) -> _ => None,
-                }
-            },
-        )?;
+        crate::limits::select_interruptibly(|woken| {
+            crossbeam_channel::select! {
+                recv(finished) -> _ => Some(()),
+                recv(woken) -> _ => None,
+            }
+        })?;
     }
 
     let (join_handle, result) = {
@@ -972,36 +966,26 @@ impl Channels {
 /// Returns the index of the channel arguments passed in which is ready.
 ///
 /// Using this directly is not recommended.
-#[steel_derive::native(name = "receivers-select", arity = AtLeast(0), returns = Number)]
+#[steel_derive::native(name = "receivers-select", arity = AtLeast(1), returns = Number)]
 pub fn select(values: &[SteelVal]) -> Result<SteelVal> {
-    if values.is_empty() {
-        stop!(ArityMismatch => "receivers-select expects at least one receiver");
-    }
     let borrows = values
         .iter()
         .map(|x| SteelReceiver::as_ref(x))
         .collect::<Result<smallvec::SmallVec<[_; 8]>>>()?;
 
-    // An interrupt wakes the wait through `woken`
-    let (wake, woken) = crossbeam_channel::bounded::<()>(1);
-    let ready = super::wait_interruptibly(
-        move || {
-            let _ = wake.try_send(());
-        },
-        || {
-            let mut selector = crossbeam_channel::Select::new();
-            for channel in &borrows {
-                selector.recv(&channel.receiver);
-            }
-            selector.recv(&woken);
-            let ready = selector.ready();
-            if ready == borrows.len() {
-                let _ = woken.try_recv();
-                return None;
-            }
-            Some(ready)
-        },
-    )?;
+    let ready = crate::limits::select_interruptibly(|woken| {
+        let mut selector = crossbeam_channel::Select::new();
+        for channel in &borrows {
+            selector.recv(&channel.receiver);
+        }
+        selector.recv(woken);
+        let ready = selector.ready();
+        if ready == borrows.len() {
+            let _ = woken.try_recv();
+            return None;
+        }
+        Some(ready)
+    })?;
     ready.into_steelval()
 }
 
@@ -1074,19 +1058,12 @@ fn send_locked(sender: &SteelSender, in_transit: &mut Sent, value: SteelVal) -> 
 #[steel_derive::function(name = "channel/recv")]
 pub fn channel_recv(receiver: &SteelVal) -> Result<SteelVal> {
     let receiver = SteelReceiver::as_ref(receiver)?;
-    // An interrupt wakes the wait through `woken`
-    let (wake, woken) = crossbeam_channel::bounded::<()>(1);
-    let received = super::wait_interruptibly(
-        move || {
-            let _ = wake.try_send(());
-        },
-        || {
-            crossbeam_channel::select! {
-                recv(receiver.receiver) -> received => Some(received),
-                recv(woken) -> _ => None,
-            }
-        },
-    )?;
+    let received = crate::limits::select_interruptibly(|woken| {
+        crossbeam_channel::select! {
+            recv(receiver.receiver) -> received => Some(received),
+            recv(woken) -> _ => None,
+        }
+    })?;
     let (message, value) = received.map_err(|_| {
         throw!(Generic => "Unable to receive on the channel.
                 The channel is empty and disconnected")()
@@ -1306,7 +1283,7 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     // Let this thread have its own interrupt handler
     let controller = ThreadStateController::default();
     thread.synchronizer.state = controller.clone();
-    ctx.thread.synchronizer.state.adopt(controller.clone(), false);
+    ctx.thread.synchronizer.state.adopt_spawned(&controller);
     // This thread needs its own context
     thread.synchronizer.ctx = Arc::new(std::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
@@ -1343,51 +1320,32 @@ pub(crate) fn spawn_native_thread(ctx: &mut VmCore, args: &[SteelVal]) -> Option
     // Dropping `done` as the thread ends wakes `thread-join!`
     let (done, finished) = crossbeam_channel::bounded::<()>(0);
 
+    let body = move || {
+        let _done = done;
+        #[cfg(feature = "memory-limits")]
+        let _running = running;
+        let mut thread = thread;
+        wait_to_be_registered(&mut thread, &func, &registered);
+
+        let constant_map = thread.compiler.read().constant_map.clone();
+
+        // TODO: We have to use the `execute` function in vm.rs - this sets up
+        // the proper dynamic wind stuff that is built in. Otherwise, it seems
+        // like we're not getting it installed correctly, and things are dying
+        let returned = thread
+            .call_function(constant_map, func, Vec::new())
+            .map_err(|e| e.to_string());
+        // Before the thread is gone, while a collection still waits on it.
+        if let Ok(value) = &returned {
+            *result.lock().unwrap() = Some(value.clone());
+        }
+        returned
+    };
+
     #[cfg(feature = "biased")]
-    let handle = steel_rc::try_with_explicit_merge(std::thread::Builder::new(), move || {
-        let _done = done;
-        #[cfg(feature = "memory-limits")]
-        let _running = running;
-        let mut thread = thread;
-        wait_to_be_registered(&mut thread, &func, &registered);
-
-        let constant_map = thread.compiler.read().constant_map.clone();
-
-        // TODO: We have to use the `execute` function in vm.rs - this sets up
-        // the proper dynamic wind stuff that is built in. Otherwise, it seems
-        // like we're not getting it installed correctly, and things are dying
-        let returned = thread
-            .call_function(constant_map, func, Vec::new())
-            .map_err(|e| e.to_string());
-        // Before the thread is gone, while a collection still waits on it.
-        if let Ok(value) = &returned {
-            *result.lock().unwrap() = Some(value.clone());
-        }
-        returned
-    });
-
+    let handle = steel_rc::try_with_explicit_merge(body);
     #[cfg(not(feature = "biased"))]
-    let handle = std::thread::Builder::new().spawn(move || {
-        let _done = done;
-        #[cfg(feature = "memory-limits")]
-        let _running = running;
-        let mut thread = thread;
-        wait_to_be_registered(&mut thread, &func, &registered);
-
-        let constant_map = thread.compiler.read().constant_map.clone();
-
-        // TODO: We have to use the `execute` function in vm.rs - this sets up
-        // the proper dynamic wind stuff that is built in. Otherwise, it seems
-        // like we're not getting it installed correctly, and things are dying
-        let returned = thread
-            .call_function(constant_map, func, Vec::new())
-            .map_err(|e| e.to_string());
-        // Before the thread is gone, while a collection still waits on it.
-        if let Ok(value) = &returned {
-            *result.lock().unwrap() = Some(value.clone());
-        }
-        returned
-    });
+    let handle = std::thread::Builder::new().spawn(body);
 
     let handle = match handle {
         Ok(handle) => handle,

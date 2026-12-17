@@ -9,6 +9,7 @@
 //! thread of its own; a marker file keeps the time the last one finished and a
 //! lock file (holding the pid) keeps two processes from running one at once.
 
+use cranelift_codegen::incremental_cache::CacheKeyHash;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -229,6 +230,51 @@ pub(crate) fn clean(dir: &Path, limits: Limits) -> Option<usize> {
     }
     let _ = std::fs::remove_file(&lock);
     Some(removed)
+}
+
+// Compiled functions every engine in the process can link instead of
+// compiling, keyed like the disk cache. Engines that replay the same image
+// (the main engine and the pass engine) emit the same IR once addresses are
+// named, so only the first one compiles it.
+struct SharedCode {
+    entries: std::collections::HashMap<CacheKeyHash, std::sync::Arc<[u8]>>,
+    bytes: usize,
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static SHARED_CODE: std::sync::LazyLock<std::sync::Mutex<SharedCode>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Mutex::new(SharedCode {
+                entries: std::collections::HashMap::new(),
+                bytes: 0,
+            })
+        });
+}
+
+fn with_shared_code<T>(f: impl FnOnce(&mut SharedCode) -> T) -> T {
+    // Only ever holds finished entries, so a panic elsewhere leaves it usable
+    let mut shared = SHARED_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut shared)
+}
+
+pub(crate) fn shared_code(key: &CacheKeyHash) -> Option<std::sync::Arc<[u8]>> {
+    with_shared_code(|shared| shared.entries.get(key).cloned())
+}
+
+// Kept until the limit is reached, then nothing more is: what repeats is the
+// prelude, which every engine compiles first
+pub(crate) fn keep_shared_code(key: CacheKeyHash, blob: &[u8]) {
+    let limit = crate::config::config()
+        .jit_shared_code_mib
+        .saturating_mul(1 << 20);
+    with_shared_code(|shared| {
+        let bytes = shared.bytes + blob.len();
+        if bytes as u64 <= limit && !shared.entries.contains_key(&key) {
+            shared.entries.insert(key, blob.into());
+            shared.bytes = bytes;
+        }
+    })
 }
 
 #[cfg(test)]

@@ -361,7 +361,6 @@ impl ConstantMap {
         self.intern_symbols_checking(value, Some("interning symbols"))
     }
 
-    // With `doing`, checks the limits as it goes
     fn intern_symbols_checking(&mut self, value: SteelVal, doing: Option<&str>) -> Result<SteelVal> {
         use crate::rvals::rebuild::{rebuild_value, Part};
 

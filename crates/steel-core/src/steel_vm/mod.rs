@@ -26,5 +26,5 @@ pub(crate) mod vm;
 
 pub mod interrupt;
 
-pub use vm::ThreadStateController;
+pub use interrupt::ThreadStateController;
 pub use vm::{mutex_lock, mutex_unlock};

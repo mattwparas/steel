@@ -41,18 +41,7 @@ pub(crate) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
 
 // A body of thousands of internal defines nests that many functions deep, which every
 // pass recurses through
-#[inline(always)]
-pub(crate) fn with_stack<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(feature = "stacker")]
-    {
-        stacker::maybe_grow(256 * 1024, 8 * 1024 * 1024, f)
-    }
-
-    #[cfg(not(feature = "stacker"))]
-    {
-        f()
-    }
-}
+pub(crate) use steel_parser::visitors::with_stack;
 
 pub trait Folder {
     fn fold(&mut self, ast: Vec<ExprKind>) -> Vec<ExprKind> {

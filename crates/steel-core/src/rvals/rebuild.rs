@@ -9,7 +9,7 @@ pub(crate) enum Part {
     // Rebuild a list, pair, vector or hash map from its rebuilt elements
     Elements,
     // Replace it with this value, rebuilt
-    Rebuild(SteelVal),
+    ReplaceRebuilt(SteelVal),
 }
 
 enum Step {
@@ -21,18 +21,18 @@ enum Step {
 // Shared containers are only remembered past this many values, so small data skips the table
 const SHARING_PAST: usize = 4096;
 
-fn container_identity(value: &SteelVal) -> Option<(u8, usize, usize)> {
-    match value {
-        SteelVal::ListV(l) if !l.is_empty() => {
-            let (run, count) = l.identity_tuple();
-            Some((0, run, count))
-        }
-        SteelVal::VectorV(v) => Some((1, v.0.as_ptr() as usize, 0)),
-        SteelVal::Pair(p) => Some((2, Gc::as_ptr(p) as usize, 0)),
-        SteelVal::HashMapV(m) => Some((3, m.0.as_ptr() as usize, 0)),
-        SteelVal::SyntaxObject(s) => Some((4, Gc::as_ptr(s) as usize, 0)),
-        _ => None,
-    }
+type Identity = (core::mem::Discriminant<SteelVal>, usize, usize);
+
+fn container_identity(value: &SteelVal) -> Option<Identity> {
+    let (address, count) = match value {
+        SteelVal::ListV(l) if !l.is_empty() => l.identity_tuple(),
+        SteelVal::VectorV(v) => (v.0.as_ptr() as usize, 0),
+        SteelVal::Pair(p) => (Gc::as_ptr(p) as usize, 0),
+        SteelVal::HashMapV(m) => (m.0.as_ptr() as usize, 0),
+        SteelVal::SyntaxObject(s) => (Gc::as_ptr(s) as usize, 0),
+        _ => return None,
+    };
+    Some((core::mem::discriminant(value), address, count))
 }
 
 // A hash map's elements are each key followed by its value
@@ -48,7 +48,8 @@ fn container_elements(value: &SteelVal) -> Option<Vec<SteelVal>> {
 
 // Returns `None` when nothing changes. Iterative, since data can be deeper than the stack,
 // and each shared part is rebuilt once so shared data stays small. With `doing`, checks the
-// limits as it goes.
+// limits as it goes. `built` gets each container and its rebuilt copy (`None` when nothing
+// in it changed) and returns what to use instead.
 pub(crate) fn rebuild_value(
     value: &SteelVal,
     doing: Option<&str>,
@@ -57,7 +58,7 @@ pub(crate) fn rebuild_value(
 ) -> Result<Option<SteelVal>> {
     let mut steps = vec![Step::Visit(value.clone())];
     let mut done: Vec<Option<SteelVal>> = Vec::new();
-    let mut rebuilt = FxHashMap::<(u8, usize, usize), Option<SteelVal>>::default();
+    let mut rebuilt = FxHashMap::<Identity, Option<SteelVal>>::default();
     let mut seen = 0usize;
 
     let remember =
@@ -87,7 +88,7 @@ pub(crate) fn rebuild_value(
                 match part(&value)? {
                     Part::Keep => done.push(None),
                     Part::Replace(new) => done.push(Some(new)),
-                    Part::Rebuild(inner) => {
+                    Part::ReplaceRebuilt(inner) => {
                         steps.push(Step::Finish(value, inner.clone()));
                         steps.push(Step::Visit(inner));
                     }

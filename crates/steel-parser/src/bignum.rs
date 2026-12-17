@@ -9,7 +9,15 @@ const LEAF_DIGITS: usize = 1024;
 // Reciprocals of numbers with no more bits than this are found by dividing
 const RECIPROCAL_LEAF_BITS: u64 = 4096;
 
-/// Parses an optionally signed integer in `radix`. Unlike num-bigint, `_` is not a digit.
+// Divisions with a quotient or divisor of fewer bits than this are left to
+// num-bigint
+const DIV_LEAF_BITS: u64 = 8192;
+
+// Square roots of numbers of fewer bits than this are left to num-integer
+const SQRT_LEAF_BITS: u64 = 8192;
+
+/// Parses an optionally signed integer in `radix`, in subquadratic time. Unlike num-bigint,
+/// `_` is not a digit.
 pub fn parse_int(src: &str, radix: u32) -> Option<BigInt> {
     let (sign, digits) = match src.as_bytes().first() {
         Some(b'-') => (Sign::Minus, &src[1..]),
@@ -28,6 +36,7 @@ pub fn parse_int(src: &str, radix: u32) -> Option<BigInt> {
     Some(BigInt::from_biguint(sign, magnitude))
 }
 
+/// `n` in `radix`, in subquadratic time
 pub fn int_to_string(n: &BigInt, radix: u32) -> String {
     let digits = digit_count(n.magnitude(), radix);
     if digits <= 2 * LEAF_DIGITS || radix.is_power_of_two() {
@@ -65,14 +74,8 @@ pub fn digit_count(n: &BigUint, radix: u32) -> usize {
     (n.bits() as u128 * 1_000_000 / LOG2_MILLIONTHS[radix as usize] as u128) as usize + 1
 }
 
-// Divisions with a quotient or divisor of fewer bits than this are left to
-// num-bigint
-const DIV_LEAF_BITS: u64 = 8192;
-
-// Square roots of numbers of fewer bits than this are left to num-integer
-const SQRT_LEAF_BITS: u64 = 8192;
-
-/// Like num-bigint's `div_rem`, rounding toward zero. Panics if `b` is zero.
+/// Like num-bigint's `div_rem` in subquadratic time, rounding toward zero. Panics if `b` is
+/// zero.
 pub fn div_rem(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
     let (q, r) = div_rem_magnitude(a.magnitude(), b.magnitude());
     (
@@ -160,7 +163,7 @@ fn fix_quotient(a: &BigUint, b: &BigUint, mut q: BigUint) -> (BigUint, BigUint) 
     (q, remainder)
 }
 
-/// Rounded down
+/// The square root rounded down, in subquadratic time
 pub fn integer_sqrt(n: &BigUint) -> BigUint {
     if n.bits() < SQRT_LEAF_BITS {
         return n.sqrt();
@@ -342,7 +345,7 @@ fn newton_reciprocal(d: &BigUint) -> BigUint {
     let bits = d.bits();
     let full = BigInt::one() << (2 * bits);
     if bits <= RECIPROCAL_LEAF_BITS {
-        return (full.magnitude()) / d;
+        return full.magnitude() / d;
     }
     let top_bits = bits / 2 + 1;
     let shift = bits - top_bits;
@@ -381,7 +384,7 @@ mod tests {
 
     #[test]
     fn matches_num_bigint() {
-        for radix in [3, 7, 10, 12, 16] {
+        for radix in [3, 7, 10, 12, 36] {
             for (i, bits) in [1, 64, 3000, 7000, 20_000, 70_000, 200_000]
                 .into_iter()
                 .enumerate()
@@ -448,7 +451,8 @@ mod tests {
                         assert!(
                             r.sign() != Sign::Minus
                                 && r.magnitude() < b.magnitude()
-                                && q * &b + r == a
+                                && q * &b + r == a,
+                            "{a_bits} / {b_bits}"
                         );
                     }
                 }

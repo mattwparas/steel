@@ -2333,24 +2333,20 @@ mod futures_tests {
         );
     }
 
-
     #[cfg(feature = "sync")]
-
     #[test]
     fn block_on_is_woken_by_another_thread() {
         let mut engine = Engine::new();
-        let start = std::time::Instant::now();
         assert_eq!(
             run(
                 &mut engine,
                 "(require-builtin steel/time)
                  (define c (make-completer))
                  (spawn-native-thread (lambda () (time/sleep-ms 50) (complete! c 'from-thread)))
-                 (block-on (completer-future c) 5000 'timed-out)"
+                 (block-on (completer-future c))"
             ),
             "from-thread"
         );
-        assert!(start.elapsed() < std::time::Duration::from_secs(4));
     }
 
     #[test]
@@ -2390,9 +2386,7 @@ mod futures_tests {
         );
     }
 
-
     #[cfg(feature = "sync")]
-
     #[test]
     fn forwarding_to_a_channel() {
         let mut engine = Engine::new();
@@ -2426,9 +2420,7 @@ mod futures_tests {
         );
     }
 
-
     #[cfg(feature = "sync")]
-
     #[test]
     fn spawn_future_runs_on_a_thread() {
         let mut engine = Engine::new();
@@ -2476,9 +2468,7 @@ mod futures_tests {
         });
     }
 
-
     #[cfg(feature = "sync")]
-
     #[test]
     fn a_forwarded_value_survives_a_collection_before_it_is_sent() {
         let mut engine = Engine::new();
@@ -2504,9 +2494,7 @@ mod futures_tests {
         );
     }
 
-
     #[cfg(feature = "sync")]
-
     #[test]
     fn a_panicking_future_is_forwarded_as_an_error() {
         use crate::gc::Gc;

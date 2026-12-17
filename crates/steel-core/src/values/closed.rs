@@ -561,7 +561,7 @@ impl WillExecutor {
     // The timeout covers an interrupt sent between its check and the wait
     fn wait_until_ready(&self) -> Result<(), SteelErr> {
         let woken = self.state.clone();
-        crate::steel_vm::vm::wait_interruptibly(
+        crate::limits::wait_interruptibly(
             move || {
                 let _wills = woken.lock();
                 woken.readied.notify_all();
@@ -2339,7 +2339,7 @@ impl<T: HeapAble + crate::rvals::MaybeSendSyncStatic> FreeList<T> {
             }
             let mut guard = element.lock();
             // Free slots are unreachable too and already hold the empty value
-            if !guard.value.is_empty() {
+            if !guard.value.is_empty_placeholder() {
                 released.push(core::mem::replace(&mut guard.value, T::empty()));
             }
         }
@@ -2652,7 +2652,7 @@ pub(crate) struct MutatorState {
     // Held to write through `thread`, and to take it away.
     thread_in_use: Mutex<()>,
     pub(crate) flags: std::sync::OnceLock<Arc<core::sync::atomic::AtomicU8>>,
-    // Set while a builtin waits in `vm::wait_interruptibly`
+    // Set while a builtin waits in `wait_interruptibly`
     waker: Mutex<Option<Box<dyn Fn() + Send>>>,
     // The heap the thread allocates from, by its address. Threads read
     // each other's cells only if they share one, so those are the only
@@ -2691,16 +2691,18 @@ fn my_family() -> Option<usize> {
         .flatten()
 }
 
+#[cfg(test)]
+impl MutatorState {
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waker.lock().unwrap().is_some()
+    }
+}
+
 impl MutatorState {
     pub(crate) fn wake(&self) {
         if let Some(wake) = self.waker.lock().unwrap().as_ref() {
             wake();
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_waiting(&self) -> bool {
-        self.waker.lock().unwrap().is_some()
     }
 
     // Returns the previous waker
@@ -3196,7 +3198,7 @@ pub(crate) struct Running {
     #[cfg(feature = "memory-limits")]
     _budget: Option<steel_alloc::Scope>,
     // A run inside a compile has its own interrupts
-    _compiling: crate::steel_vm::vm::CompileSlot,
+    _compiling: crate::steel_vm::interrupt::CompileGuard,
 }
 
 impl Drop for Running {
@@ -3267,7 +3269,7 @@ pub(crate) fn enter_mutator(
         outer_thread,
         #[cfg(feature = "memory-limits")]
         _budget: budget,
-        _compiling: crate::steel_vm::vm::CompileSlot::set(None),
+        _compiling: crate::steel_vm::interrupt::CompileGuard::for_run(),
     }
 }
 
@@ -4575,8 +4577,8 @@ impl ParallelMarker {
 pub trait HeapAble: Clone + core::fmt::Debug + PartialEq + Eq {
     fn empty() -> Self;
 
-    // Cheaper than `==`, which for a value is `equal?`
-    fn is_empty(&self) -> bool;
+    // Whether it's what `empty` gives. Cheaper than `==`, which for a value is `equal?`
+    fn is_empty_placeholder(&self) -> bool;
 
     /// What `set` returns for a value it swapped out of a cell that other
     /// threads read without its lock. See `retire_swapped`.
@@ -4606,7 +4608,7 @@ impl HeapAble for SteelVal {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    fn is_empty_placeholder(&self) -> bool {
         matches!(self, SteelVal::Void)
     }
 
@@ -4725,7 +4727,7 @@ impl HeapAble for HeapVec {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    fn is_empty_placeholder(&self) -> bool {
         self.len() == 0
     }
 
@@ -4972,8 +4974,7 @@ impl<T: HeapAble> HeapRef<T> {
     }
 
     pub(crate) fn strong_ptr(&self) -> steel_rc::weak::Arc<SpinLock<HeapAllocated<T>>> {
-        leave_safepoint_for_cells();
-        self.inner.upgrade().unwrap()
+        self.live_ptr().unwrap()
     }
 
     // `None` for a freed cell, which has nothing to mark

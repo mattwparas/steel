@@ -349,6 +349,13 @@ impl IntLiteral {
             IntLiteral::Big(i) => i.is_negative(),
         }
     }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            IntLiteral::Small(i) => *i == 0,
+            IntLiteral::Big(i) => **i == BigInt::ZERO,
+        }
+    }
 }
 
 impl FromStr for IntLiteral {

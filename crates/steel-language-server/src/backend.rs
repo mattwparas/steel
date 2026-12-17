@@ -661,19 +661,8 @@ fn find_associated_define(expr: &Define, ident: InternedString) -> Option<Syntax
     None
 }
 
-fn fetch_stdlib_doc(ident: &str) -> Option<SteelString> {
-    let mut guard = ENGINE.write().unwrap();
-
-    // Fetch the function pointer table, call the function pointer table function
-    let ptr_to_lookup = guard.extract_value(ident);
-
-    if let Ok(ptr_to_lookup) = ptr_to_lookup {
-        let fn_ptr_doc = guard.extract_value("#%function-ptr-table").unwrap();
-        let inner = steel::LambdaMetadataTable::as_ref(&fn_ptr_doc).ok()?;
-        return steel::LambdaMetadataTable::get(&inner, ptr_to_lookup);
-    }
-
-    None
+fn fetch_stdlib_doc(ident: &str) -> Option<String> {
+    ENGINE.read().unwrap().get_doc_for_identifier(ident)
 }
 
 impl Backend {

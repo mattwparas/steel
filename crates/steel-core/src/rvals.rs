@@ -130,8 +130,8 @@ pub type BoxedFutureResult = Pin<Box<dyn Future<Output = Result<SteelVal>> + Sen
 
 #[derive(Clone)]
 pub struct FutureResult(
-    // Moved out in `Drop`
-    core::mem::ManuallyDrop<Shared<BoxedFutureResult>>,
+    // Only `None` once dropped or taken by `into_shared`
+    Option<Shared<BoxedFutureResult>>,
     // A completer's state, whose value the collector sees before anything has polled it
     Option<crate::primitives::futures::Held>,
 );
@@ -139,26 +139,21 @@ pub struct FutureResult(
 // The result can be another future, nested arbitrarily deep
 impl Drop for FutureResult {
     fn drop(&mut self) {
-        // SAFETY: not used again after this
-        let future = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
-        crate::rvals::cycles::drop_nested((future, self.1.take()));
+        crate::rvals::cycles::drop_nested((self.0.take(), self.1.take()));
     }
 }
 
 impl FutureResult {
     pub fn new(fut: BoxedFutureResult) -> Self {
-        FutureResult(core::mem::ManuallyDrop::new(fut.shared()), None)
+        FutureResult(Some(fut.shared()), None)
     }
 
     pub(crate) fn held(fut: BoxedFutureResult, held: crate::primitives::futures::Held) -> Self {
-        FutureResult(core::mem::ManuallyDrop::new(fut.shared()), Some(held))
+        FutureResult(Some(fut.shared()), Some(held))
     }
 
-    pub fn into_shared(self) -> Shared<BoxedFutureResult> {
-        let mut this = core::mem::ManuallyDrop::new(self);
-        drop(this.1.take());
-        // SAFETY: `this` is never dropped
-        unsafe { core::mem::ManuallyDrop::take(&mut this.0) }
+    pub fn into_shared(mut self) -> Shared<BoxedFutureResult> {
+        self.0.take().unwrap()
     }
 
     /// The value it finished with, or its completer holds, for the collector
@@ -167,7 +162,7 @@ impl FutureResult {
         self.1
             .as_ref()
             .and_then(crate::primitives::futures::held_value)
-            .or_else(|| match self.0.peek() {
+            .or_else(|| match self.0.as_ref()?.peek() {
                 Some(Ok(value)) => Some(value.clone()),
                 _ => None,
             })
@@ -1084,7 +1079,6 @@ impl Syntax {
         self.checked_datum(None).expect("only limit checks fail")
     }
 
-    // With `doing`, checks the limits as it goes
     pub(crate) fn checked_datum(&self, doing: Option<&str>) -> Result<SteelVal> {
         use rebuild::{rebuild_value, Part};
 
@@ -1096,7 +1090,7 @@ impl Syntax {
             Ok(match value {
                 SyntaxObject(s) => match &s.raw {
                     Some(raw) => Part::Replace(raw.clone()),
-                    None => Part::Rebuild(s.syntax.clone()),
+                    None => Part::ReplaceRebuilt(s.syntax.clone()),
                 },
                 ListV(_) | VectorV(_) => Part::Elements,
                 _ => Part::Keep,
@@ -1393,8 +1387,9 @@ pub enum TypeKind {
 /// What a strong box (`box-strong`) holds its value in
 pub type StrongBox = Gc<crate::values::lock::SpinLock<BoxContents>>;
 
-/// The value in a strong box. Has the same layout as `SteelVal`, since the jit reads and
-/// writes it in place.
+/// The value in a strong box. Boxes can nest arbitrarily deep, so it drops its value
+/// without recursing. Has the same layout as `SteelVal`, since the jit reads and writes it
+/// in place.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BoxContents(pub SteelVal);
@@ -2202,10 +2197,7 @@ pub struct OpaqueIterator {
 // Can nest arbitrarily deep
 impl Drop for OpaqueIterator {
     fn drop(&mut self) {
-        let empty = BuiltInDataStructureIterator::String(Chunks {
-            remaining: Vec::new().into_iter(),
-        });
-        let iterator = core::mem::replace(&mut self.iterator, empty);
+        let iterator = core::mem::take(&mut self.iterator);
         crate::rvals::cycles::drop_nested((core::mem::take(&mut self.root), iterator));
     }
 }
@@ -2228,6 +2220,14 @@ pub enum BuiltInDataStructureIterator {
     Opaque(Box<dyn Iterator<Item = SteelVal>>),
     #[cfg(feature = "sync")]
     Opaque(Box<dyn Iterator<Item = SteelVal> + Send + Sync + 'static>),
+}
+
+impl Default for BuiltInDataStructureIterator {
+    fn default() -> Self {
+        BuiltInDataStructureIterator::String(Chunks {
+            remaining: Vec::new().into_iter(),
+        })
+    }
 }
 
 impl BuiltInDataStructureIterator {

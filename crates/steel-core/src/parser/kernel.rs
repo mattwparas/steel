@@ -52,57 +52,25 @@ use super::{
 
 // One kernel image per set of capabilities, made the first time an engine needs it
 pub(crate) fn fresh_kernel_image(capabilities: Capabilities) -> Engine {
+    use crate::steel_vm::sandbox::PerCapabilities;
     #[cfg(feature = "sync")]
-    {
-        steel_parser::process_state! {
-            #[state(Remade)]
-            static KERNEL_IMAGES: std::sync::Mutex<Vec<(Capabilities, Arc<Engine>)>> =
-                std::sync::Mutex::new(Vec::new());
-        }
-        let found = KERNEL_IMAGES
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(made_for, _)| *made_for == capabilities)
-            .map(|(_, image)| image.clone());
-        let image = found.unwrap_or_else(|| {
-            // Made outside the lock, since making one can need another
-            let image = Arc::new(Engine::new_bootstrap_kernel(capabilities));
-            let mut images = KERNEL_IMAGES.lock().unwrap();
-            match images.iter().find(|(made_for, _)| *made_for == capabilities) {
-                Some((_, first)) => first.clone(),
-                None => {
-                    images.push((capabilities, image.clone()));
-                    image
-                }
-            }
-        });
-        image.deep_clone()
+    steel_parser::process_state! {
+        #[state(Remade)]
+        static KERNEL_IMAGES: PerCapabilities<Engine> = PerCapabilities::new();
     }
-
     #[cfg(not(feature = "sync"))]
-    {
-        steel_parser::process_state! {
-            #[state(Remade)]
-            thread_local! {
-                static KERNEL_IMAGES: core::cell::RefCell<Vec<(Capabilities, alloc::rc::Rc<Engine>)>> =
-                    const { core::cell::RefCell::new(Vec::new()) };
-            }
+    steel_parser::process_state! {
+        #[state(Remade)]
+        thread_local! {
+            static KERNEL_IMAGES: PerCapabilities<Engine> = const { PerCapabilities::new() };
         }
-        let found = KERNEL_IMAGES.with(|images| {
-            images
-                .borrow()
-                .iter()
-                .find(|(made_for, _)| *made_for == capabilities)
-                .map(|(_, image)| image.clone())
-        });
-        let image = found.unwrap_or_else(|| {
-            let image = alloc::rc::Rc::new(Engine::new_bootstrap_kernel(capabilities));
-            KERNEL_IMAGES.with(|images| images.borrow_mut().push((capabilities, image.clone())));
-            image
-        });
-        image.deep_clone()
     }
+    let make = || Engine::new_bootstrap_kernel(capabilities);
+    #[cfg(feature = "sync")]
+    let image = KERNEL_IMAGES.get_or_make(capabilities, make);
+    #[cfg(not(feature = "sync"))]
+    let image = KERNEL_IMAGES.with(|images| images.get_or_make(capabilities, make));
+    image.deep_clone()
 }
 
 type TransformerMap = FxHashMap<String, FxHashSet<InternedString>>;
@@ -158,7 +126,7 @@ impl Drop for Phase1Program {
 }
 
 // A binding that a module's transformer code imports
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Phase1Import {
     // The name in the importing module
     pub(crate) local: InternedString,
@@ -1796,7 +1764,7 @@ pub struct Kernel {
     phase1_renames: FxHashMap<String, Vec<(String, String)>>,
     // The macros each module's templates refer to by the module's prefix
     macro_modules: FxHashMap<CompactString, MacroModule>,
-    pub(crate) capabilities: Capabilities,
+    capabilities: Capabilities,
     // The macros the kernel defines itself, in the default environment
     builtin_macros: FxHashSet<InternedString>,
     // Macros defined in functions, with the scopes where each is defined
@@ -1809,6 +1777,22 @@ pub struct Kernel {
     // Procedural macros each environment's transformer code can use, with the environment
     // and name they have where they're defined
     phase1_procedural: FxHashMap<String, FxHashMap<InternedString, (String, InternedString)>>,
+    // The imports the top level was last loaded with, while no other code has
+    // been loaded or compiled since that could change what they read
+    top_level_imports: Option<Vec<Phase1Import>>,
+}
+
+/// The top level loads that ran code in the kernel, for `tests/phase1_bindings.rs`.
+#[cfg(test)]
+pub(crate) mod top_level_load_watch {
+    use std::cell::Cell;
+
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        thread_local! {
+            pub(crate) static LOADS: Cell<usize> = const { Cell::new(0) };
+        }
+    }
 }
 
 /// Runs `f` with kernels made in it recording what their engine does
@@ -2409,12 +2393,13 @@ pub(crate) struct SavedKernel {
     phase1_macros: FxHashMap<String, FxHashMap<InternedString, SteelMacro>>,
     phase1_renames: FxHashMap<String, Vec<(String, String)>>,
     macro_modules: FxHashMap<CompactString, MacroModule>,
-    capabilities: u16,
+    capabilities: Capabilities,
     builtin_macros: FxHashSet<InternedString>,
     local_macros: FxHashMap<InternedString, LocalCaptures>,
     macro_scopes: FxHashMap<InternedString, steel_parser::scopes::ScopeSetId>,
     phase1_aliases: FxHashMap<String, FxHashMap<InternedString, InternedString>>,
     phase1_procedural: FxHashMap<String, FxHashMap<InternedString, (String, InternedString)>>,
+    top_level_imports: Option<Vec<Phase1Import>>,
 }
 
 impl Kernel {
@@ -2443,6 +2428,7 @@ impl Kernel {
             macro_scopes,
             phase1_aliases,
             phase1_procedural,
+            top_level_imports,
         } = self;
         debug_assert!(compiling.is_empty(), "a kernel is saved between compiles");
         let Transformers {
@@ -2469,12 +2455,13 @@ impl Kernel {
             phase1_macros: phase1_macros.clone(),
             phase1_renames: phase1_renames.clone(),
             macro_modules: macro_modules.clone(),
-            capabilities: capabilities.bits(),
+            capabilities: *capabilities,
             builtin_macros: builtin_macros.clone(),
             local_macros: local_macros.clone(),
             macro_scopes: macro_scopes.clone(),
             phase1_aliases: phase1_aliases.clone(),
             phase1_procedural: phase1_procedural.clone(),
+            top_level_imports: top_level_imports.clone(),
         }
     }
 
@@ -2501,6 +2488,7 @@ impl Kernel {
             transformers,
             engine: Box::new(engine),
             compiling: Vec::new(),
+            top_level_imports: saved.top_level_imports,
             constants: saved.constants,
             shared_instances: saved.shared_instances,
             share_host_modules: saved.share_host_modules,
@@ -2512,7 +2500,7 @@ impl Kernel {
             phase1_macros: saved.phase1_macros,
             phase1_renames: saved.phase1_renames,
             macro_modules: saved.macro_modules,
-            capabilities: Capabilities::from_bits(saved.capabilities),
+            capabilities: saved.capabilities,
             builtin_macros: saved.builtin_macros,
             local_macros: saved.local_macros,
             macro_scopes: saved.macro_scopes,
@@ -2579,15 +2567,20 @@ impl Kernel {
     }
 
     pub(crate) fn default_capabilities() -> Capabilities {
-        match cfg!(feature = "unsandboxed-kernel") {
-            true => Capabilities::ALL,
-            false => Capabilities::NONE,
+        if cfg!(feature = "unsandboxed-kernel") {
+            Capabilities::ALL
+        } else {
+            Capabilities::NONE
         }
+    }
+
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 
     pub(crate) fn with_capabilities(capabilities: Capabilities) -> Self {
         // Made during a compile, whose interrupts would leave it half made
-        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
+        let _uninterrupted = crate::steel_vm::interrupt::CompileGuard::uninterrupted();
         let mut engine = fresh_kernel_image(capabilities);
         if RECORD_KERNEL_ENGINE.with(|x| x.get()) {
             engine.virtual_machine.recording.start();
@@ -2639,6 +2632,7 @@ impl Kernel {
             macro_scopes: FxHashMap::default(),
             phase1_aliases: FxHashMap::default(),
             phase1_procedural: FxHashMap::default(),
+            top_level_imports: None,
         }
     }
 
@@ -2801,9 +2795,16 @@ impl Kernel {
             }
         }
 
-        // if def_macro_expr_indices.is_empty() {
-        //     return Ok(());
-        // }
+        // Nothing new for a top level loaded with these imports already. Loading
+        // it again would compile and run the same definitions on every compile.
+        let top_level = environment == "top-level";
+        if top_level
+            && def_macro_expr_indices.is_empty()
+            && self.top_level_imports.as_deref() == Some(imports)
+        {
+            return Ok(());
+        }
+        self.top_level_imports = None;
 
         // Fill up the define macro expressions with the correct ones
         // Lets do some debug logging to make sure this even makes sense
@@ -3124,6 +3125,11 @@ impl Kernel {
         // for the purposes of this.
         phase1_exprs.push(generated_module);
 
+        #[cfg(test)]
+        if top_level {
+            top_level_load_watch::LOADS.with(|x| x.set(x.get() + 1));
+        }
+
         let result = self.engine.run_raw_program_from_exprs(phase1_exprs);
 
         // self.engine
@@ -3133,6 +3139,10 @@ impl Kernel {
             "#%set-module",
             &mut [SteelVal::StringV("default".into())],
         )?;
+
+        if top_level && result.is_ok() {
+            self.top_level_imports = Some(imports.to_vec());
+        }
 
         // If the code failed, the names it didn't get to define aren't defined
         if result.is_err() {
@@ -3168,6 +3178,7 @@ impl Kernel {
     // From now on, macro uses are part of compiling this module, which gets its own
     // transformer environments for other modules' macros
     pub(crate) fn begin_compiling(&mut self, module: String) {
+        self.top_level_imports = None;
         // Drop the old code's phase 1 names
         self.transformers.phase1.write().unwrap().remove(&module);
         self.loaded.remove(&module);
@@ -3178,6 +3189,7 @@ impl Kernel {
     }
 
     pub(crate) fn end_compiling(&mut self) {
+        self.top_level_imports = None;
         let Some(module) = self.compiling.pop() else {
             return;
         };

@@ -155,7 +155,7 @@ pub(crate) fn lend_kernel<R>(kernel: &mut Kernel, f: impl FnOnce(&mut Option<Ker
             unsafe { core::ptr::write(self.kernel, back) };
         }
     }
-    let capabilities = kernel.capabilities;
+    let capabilities = kernel.capabilities();
     // SAFETY: `kernel` isn't used until `GiveBack` writes a kernel back in it
     let mut slot = Some(unsafe { core::ptr::read(kernel) });
     let give_back = GiveBack {

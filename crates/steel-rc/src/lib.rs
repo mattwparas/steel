@@ -938,15 +938,11 @@ where
     F: Send + 'static,
     T: Send + 'static,
 {
-    try_with_explicit_merge(std::thread::Builder::new(), f).expect("failed to spawn thread")
+    try_with_explicit_merge(f).expect("failed to spawn thread")
 }
 
-/// `with_explicit_merge` with a thread `builder`, returning an error when the system can't
-/// start the thread
-pub fn try_with_explicit_merge<F, T>(
-    builder: std::thread::Builder,
-    f: F,
-) -> std::io::Result<JoinHandle<T>>
+/// `with_explicit_merge`, returning an error when the system can't start the thread
+pub fn try_with_explicit_merge<F, T>(f: F) -> std::io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T,
     F: Send + 'static,
@@ -960,7 +956,7 @@ where
         }
     }
 
-    builder.spawn(|| {
+    std::thread::Builder::new().spawn(|| {
         QueueHandle::register_thread();
         let _merge = MergeOnExit;
         f()

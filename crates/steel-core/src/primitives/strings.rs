@@ -87,7 +87,7 @@ fn regexp_replace(
     input: SteelString,
     insert: SteelString,
 ) -> Result<SteelVal> {
-    replace_matches(pattern, input, insert, 1, "regexp-replace")
+    replace_matches("regexp-replace", pattern, input, insert, Some(1))
 }
 
 fn regexp_replace_all(
@@ -95,35 +95,37 @@ fn regexp_replace_all(
     input: SteelString,
     insert: SteelString,
 ) -> Result<SteelVal> {
-    replace_matches(pattern, input, insert, 0, "regexp-replace*")
+    replace_matches("regexp-replace*", pattern, input, insert, None)
 }
 
-// `limit` 0 replaces every match. A replacement can be much larger than its match, so each
-// is reserved first. Once one can't be, the rest are replaced by nothing and the error is
-// raised after.
+// Replaces the first `limit` matches, or every match without one. A replacement can be much
+// larger than its match, so each is reserved first. Once one can't be, the rest are replaced
+// by nothing and the error is raised after.
 fn replace_matches(
+    who: &str,
     pattern: SteelString,
     input: SteelString,
     insert: SteelString,
-    limit: usize,
-    who: &str,
+    limit: Option<usize>,
 ) -> Result<SteelVal> {
     let regex = compiled_regex(pattern.as_str())?;
     // Each reference inserts at most the whole match
     let references = insert.matches(['&', '\\']).count();
-    let mut over = Ok(());
-    let replaced = regex.replacen(input.as_str(), limit, |captures: &regex_lite::Captures| {
+    let mut reserved = Ok(());
+    // `replacen` replaces every match for 0
+    let count = limit.unwrap_or(0);
+    let replaced = regex.replacen(input.as_str(), count, |captures: &regex_lite::Captures| {
         let mut out = String::new();
-        if over.is_ok() {
+        if reserved.is_ok() {
             let most = references.saturating_mul(captures[0].len());
-            over = crate::limits::reserve_memory(who, most.saturating_add(insert.len()));
+            reserved = crate::limits::reserve_memory(who, most.saturating_add(insert.len()));
         }
-        if over.is_ok() {
+        if reserved.is_ok() {
             expand_insert(insert.as_str(), captures, &mut out);
         }
         out
     });
-    over?;
+    reserved?;
     Ok(SteelVal::StringV(replaced.as_ref().into()))
 }
 

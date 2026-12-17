@@ -15,6 +15,7 @@ mod module_loader;
 #[cfg(all(feature = "sync", feature = "jit2"))]
 mod counted_loops;
 mod cross_module_macros;
+mod deep_values;
 mod engine_isolation;
 mod global_slot_recycler;
 mod interned_functions;
@@ -83,6 +84,21 @@ pub(crate) fn assert_free_identifier<T: core::fmt::Debug>(
         "{error}"
     );
     assert!(error.to_string().contains(name), "{error}");
+}
+
+pub(crate) fn last_value(engine: &mut Engine, program: &str) -> crate::rvals::SteelVal {
+    engine
+        .compile_and_run_raw_program(program.to_string())
+        .unwrap_or_else(|e| panic!("{program}: {e}"))
+        .pop()
+        .unwrap_or(crate::rvals::SteelVal::Void)
+}
+
+pub(crate) fn error_message(engine: &mut Engine, program: &str) -> String {
+    match engine.compile_and_run_raw_program(program.to_string()) {
+        Ok(values) => panic!("{program} ran: {values:?}"),
+        Err(error) => error.to_string(),
+    }
 }
 
 pub(crate) fn assert_script_module<T: AsRef<str> + Into<Cow<'static, str>>>(name: &str, script: T) {
@@ -350,6 +366,7 @@ test_harness_success! {
     contract_signatures,
     dotted_ellipsis_patterns,
     jit_type_test_narrowing,
+    nested_lambda_tail_calls,
     transducer_paths_agree,
     runtime_symbols_are_interned,
     ranged_vector_copies,
@@ -587,6 +604,7 @@ test_harness_success_module! {
     contract_signatures,
     dotted_ellipsis_patterns,
     jit_type_test_narrowing,
+    nested_lambda_tail_calls,
     transducer_paths_agree,
     runtime_symbols_are_interned,
     ranged_vector_copies,

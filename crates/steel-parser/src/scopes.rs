@@ -94,17 +94,21 @@ pub fn restore_module_scopes(scopes: &[(String, Scope)]) -> bool {
     true
 }
 
+// Scope numbers stay below the flag bits
+const SCOPE_LIMIT: u32 = 1 << 30;
+// Room left for the current expansion to finish once expanding is told to stop
+const SCOPE_HEADROOM: u32 = 1 << 24;
+
 /// Whether expanding should stop because the process has nearly run out of scopes. Leaves
 /// room for the current expansion to finish before making one would panic.
 pub fn scopes_running_out() -> bool {
-    SCOPE_COUNTER.load(Ordering::Relaxed) >= (1 << 30) - (1 << 24)
+    SCOPE_COUNTER.load(Ordering::Relaxed) >= SCOPE_LIMIT - SCOPE_HEADROOM
 }
 
-// The next scope number, which has to stay below the flag bits
 fn next_scope() -> u32 {
     let n = SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);
     assert!(
-        n < 1 << 30,
+        n < SCOPE_LIMIT,
         "out of scopes: more than 2^30 made in this process"
     );
     n
@@ -177,7 +181,7 @@ impl Scope {
     pub fn reserve(count: u32) -> u32 {
         let start = SCOPE_COUNTER.fetch_add(count, Ordering::Relaxed);
         assert!(
-            start + count < 1 << 30,
+            start + count < SCOPE_LIMIT,
             "out of scopes: more than 2^30 made in this process"
         );
         start

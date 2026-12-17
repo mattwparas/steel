@@ -290,8 +290,7 @@ enum SavedBootStep {
 /// How to make one engine again
 #[derive(Serialize, Deserialize)]
 struct SavedEngine {
-    // `Capabilities` bits
-    capabilities: u16,
+    capabilities: Capabilities,
     // The slots the builtin modules' values had
     builtins: SymbolMap,
     programs: Vec<SavedBootStep>,
@@ -478,7 +477,7 @@ impl SavedBootImage {
 
         let saved = SavedBootImage {
             main: SavedEngine {
-                capabilities: Capabilities::ALL.bits(),
+                capabilities: Capabilities::ALL,
                 builtins: image
                     .builtins
                     .virtual_machine
@@ -502,7 +501,7 @@ impl SavedBootImage {
             },
             kernel: kernel.save(),
             kernel_engine: SavedEngine {
-                capabilities: macros.bits(),
+                capabilities: macros,
                 builtins: kernel_builtins,
                 programs: kernel_programs,
                 plain_globals: Some(PlainGlobals::save(&kernel.engine)?),
@@ -539,7 +538,7 @@ impl SavedBootImage {
         } = self;
         process.restore()?;
 
-        let mut builtins = builtins_engine(Capabilities::from_bits(main.capabilities), &main.builtins);
+        let mut builtins = builtins_engine(main.capabilities, &main.builtins);
         let constants = restore_constants(&main.constants, &mut builtins)?;
         let mut compiler =
             Compiler::restore(main.compiler, constants.clone(), builtins.modules.clone());
@@ -1158,7 +1157,7 @@ fn undefined_slots(engine: &Engine) -> Vec<usize> {
 
 // The macro kernel's engine, made again
 fn make_kernel_engine(saved: SavedEngine, register: &dyn Fn(&mut Engine)) -> Result<Engine> {
-    let builtins = builtins_engine(Capabilities::from_bits(saved.capabilities), &saved.builtins);
+    let builtins = builtins_engine(saved.capabilities, &saved.builtins);
 
     // The transformer functions, made in another engine and put in the slots they had
     let mut scratch = builtins.deep_clone();

@@ -1449,25 +1449,25 @@ pub(crate) fn struct_info(
     STRUCT_INFO.read().unwrap().get(&(module, name)).cloned()
 }
 
-pub(crate) struct TopLevelStructs(bool);
+// Keeps a top level's structs where its expansion records them, until `finish` gives
+// them back
+pub(crate) struct ExpandingTopLevel(());
 
-impl TopLevelStructs {
-    pub(crate) fn set(structs: crate::compiler::compiler::TopLevelStructs) -> Self {
+impl ExpandingTopLevel {
+    pub(crate) fn enter(structs: crate::compiler::compiler::TopLevelStructs) -> Self {
         TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().push(structs));
-        TopLevelStructs(true)
+        ExpandingTopLevel(())
     }
 
-    pub(crate) fn take_back(mut self) -> crate::compiler::compiler::TopLevelStructs {
-        self.0 = false;
+    pub(crate) fn finish(self) -> crate::compiler::compiler::TopLevelStructs {
+        core::mem::forget(self);
         TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().pop()).unwrap_or_default()
     }
 }
 
-impl Drop for TopLevelStructs {
+impl Drop for ExpandingTopLevel {
     fn drop(&mut self) {
-        if self.0 {
-            TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().pop());
-        }
+        TOP_LEVEL_STRUCTS.with(|x| x.borrow_mut().pop());
     }
 }
 

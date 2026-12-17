@@ -749,18 +749,16 @@ fn mutable_vector_to_string(vec: &HeapRef<HeapVec>) -> Result<SteelVal> {
     let guard = vec.strong_ptr();
     let mut buf = String::new();
 
-    let bad = {
-        let guard = guard.lock();
-        let mut chars = guard.value.iter();
-        chars
-            .find_map(|x| match x {
-                SteelVal::CharV(c) => {
-                    buf.push(*c);
-                    None
-                }
-                other => Some(other.clone()),
-            })
-    };
+    let mut bad = None;
+    for value in guard.lock().value.iter() {
+        match value {
+            SteelVal::CharV(c) => buf.push(*c),
+            other => {
+                bad = Some(other.clone());
+                break;
+            }
+        }
+    }
     // Printed after unlocking, since it can be the vector itself
     if let Some(bad) = bad {
         stop!(TypeMismatch => "mutable-vector->string expected a vector of chars, found: {:?}", bad);

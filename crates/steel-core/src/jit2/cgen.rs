@@ -375,6 +375,18 @@ pub(crate) mod atomic_load_watch {
     }
 }
 
+/// The functions linked from code another engine compiled, for
+/// `tests/engine_isolation.rs`.
+#[cfg(test)]
+pub(crate) mod shared_code_watch {
+    use std::sync::Mutex;
+
+    steel_parser::process_state! {
+        #[state(Runtime)]
+        pub(crate) static LINKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    }
+}
+
 /// The functions compiled with a strip mined loop, for
 /// `tests/counted_loops.rs`.
 #[cfg(test)]
@@ -1998,90 +2010,199 @@ pub(crate) fn jit_leak<T: Clone + 'static>(value: &T) -> T {
     })
 }
 
-// `STEEL_JIT_CODE_CACHE` (experiment): `define_function`, with Cranelift's own
-// cache of compiled functions kept on disk. A function is looked up by its IR
-// and the target, so a hit is the code that IR compiles to.
+// Why a function the jit emitted wasn't defined
+enum NotDefined {
+    Invalid(cranelift::codegen::verifier::VerifierErrors),
+    Failed(cranelift_module::ModuleError),
+}
+
+// Checks a translated function with Cranelift's verifier, so a translation bug
+// leaves the function interpreted, and defines it. Returns the code size.
+fn verify_and_define(
+    module: &mut JITModule,
+    id: FuncId,
+    ctx: &mut codegen::Context,
+) -> Result<usize, NotDefined> {
+    define_reusing(module, id, ctx, |func, isa| {
+        cranelift::codegen::verify_function(func, isa)
+    })
+}
+
+// For functions built here, not translated: the trampoline and stubs
 fn define_function_cached(
     module: &mut JITModule,
     id: FuncId,
     ctx: &mut codegen::Context,
-) -> cranelift_module::ModuleResult<()> {
+) -> cranelift_module::ModuleResult<usize> {
+    define_reusing(module, id, ctx, |_, _| Ok(())).map_err(|e| match e {
+        NotDefined::Invalid(errors) => cranelift_module::ModuleError::Compilation(
+            cranelift::codegen::CodegenError::Verifier(errors),
+        ),
+        NotDefined::Failed(e) => e,
+    })
+}
+
+// Code compiled before from the same IR and target is linked instead of
+// compiled: by any engine in this process (`STEEL_JIT_SHARED_CODE_MIB`; the
+// pass engine replays the main engine's prelude), or by an earlier process
+// (`STEEL_JIT_CODE_CACHE`). Its IR passed `check` then, so it isn't checked
+// again. Named addresses are what make two engines' IR the same.
+fn define_reusing(
+    module: &mut JITModule,
+    id: FuncId,
+    ctx: &mut codegen::Context,
+    check: impl FnOnce(
+        &cranelift::codegen::ir::Function,
+        &dyn cranelift::codegen::isa::TargetIsa,
+    ) -> Result<(), cranelift::codegen::verifier::VerifierErrors>,
+) -> Result<usize, NotDefined> {
+    use cranelift_codegen::incremental_cache::{compute_cache_key, try_finish_recompile};
+    use NotDefined::{Failed, Invalid};
     let config = crate::config::config();
     if config.jit_named_addresses {
-        name_addresses(module, &mut ctx.func)?;
+        name_addresses(module, &mut ctx.func).map_err(Failed)?;
     }
-    let Some(mut store) = (!ctx.want_disasm && config.jit_code_cache)
+    let shared = config.jit_shared_code_mib > 0;
+    let disk = config
+        .jit_code_cache
         .then(super::code_cache::CodeCacheStore::open)
-        .flatten()
-    else {
-        return module.define_function(id, ctx);
-    };
+        .flatten();
+    if ctx.want_disasm || (!shared && disk.is_none()) {
+        check(&ctx.func, module.isa()).map_err(Invalid)?;
+        module.define_function(id, ctx).map_err(Failed)?;
+        return Ok(ctx.compiled_code().map_or(0, |code| code.code_buffer().len()));
+    }
     let start = std::time::Instant::now();
-    let hit = ctx
-        .compile_with_cache(
-            module.isa(),
-            &mut store,
-            &mut cranelift_codegen::control::ControlPlane::default(),
-        )
-        .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner))?
-        .1;
-    let compiled = ctx.compiled_code().unwrap();
-    let alignment = compiled.buffer.min_alignment as u64;
+    let key = shared.then(|| compute_cache_key(module.isa(), &ctx.func));
+    let reused = key
+        .as_ref()
+        .and_then(super::code_cache::shared_code)
+        .and_then(|blob| try_finish_recompile(&ctx.func, &blob).ok());
+    let (size, how) = match reused {
+        Some(compiled) => {
+            #[cfg(test)]
+            if let Ok(mut linked) = shared_code_watch::LINKED.lock() {
+                let decl = module.declarations().get_function_decl(id);
+                linked.push(decl.name.clone().unwrap_or_default());
+            }
+            (
+                define_compiled(module, id, &ctx.func, &compiled).map_err(Failed)?,
+                "shared",
+            )
+        }
+        None => {
+            check(&ctx.func, module.isa()).map_err(Invalid)?;
+            let mut store = KeepingCompiled { disk, blob: None };
+            let hit = ctx
+                .compile_with_cache(
+                    module.isa(),
+                    &mut store,
+                    &mut cranelift_codegen::control::ControlPlane::default(),
+                )
+                .map_err(|e| Failed(cranelift_module::ModuleError::Compilation(e.inner)))?
+                .1;
+            if let (Some(key), Some(blob)) = (key, store.blob) {
+                super::code_cache::keep_shared_code(key, &blob);
+            }
+            let compiled = ctx.compiled_code().unwrap();
+            let size = define_compiled(module, id, &ctx.func, compiled).map_err(Failed)?;
+            (size, if hit { "hit" } else { "miss" })
+        }
+    };
+    if config.jit_code_cache_log {
+        eprintln!(
+            "jit-cache: {how} us {} bytes {size}",
+            start.elapsed().as_micros()
+        );
+    }
+    Ok(size)
+}
+
+fn define_compiled(
+    module: &mut JITModule,
+    id: FuncId,
+    func: &cranelift::codegen::ir::Function,
+    compiled: &cranelift::codegen::CompiledCode,
+) -> cranelift_module::ModuleResult<usize> {
     let relocs: Vec<_> = compiled
         .buffer
         .relocs()
         .iter()
-        .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id))
+        .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, func, id))
         .collect();
-    let bytes = compiled.code_buffer().to_vec();
-    if config.jit_code_cache_log {
-        eprintln!(
-            "jit-cache: {} us {} bytes {}",
-            if hit { "hit" } else { "miss" },
-            start.elapsed().as_micros(),
-            bytes.len()
-        );
-    }
-    module.define_function_bytes(id, alignment, &bytes, &relocs)
+    let bytes = compiled.code_buffer();
+    module.define_function_bytes(id, compiled.buffer.min_alignment as u64, bytes, &relocs)?;
+    Ok(bytes.len())
 }
 
-// `STEEL_JIT_NAMED_ADDRESSES` (experiment): every 64-bit constant that is an
-// address (inside memory the process has mapped) becomes the address of a
-// symbol named for it, as code that names what it bakes in (instead of its
-// address) would be. The value is the same.
+// What Cranelift's cache sees when nothing could be reused: the disk cache if
+// there is one, and a copy of what it compiles for the shared store
+struct KeepingCompiled {
+    disk: Option<super::code_cache::CodeCacheStore>,
+    blob: Option<Vec<u8>>,
+}
+
+impl cranelift_codegen::incremental_cache::CacheKvStore for KeepingCompiled {
+    fn get(&self, key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.disk.as_ref()?.get(key)
+    }
+
+    fn insert(&mut self, key: &[u8], value: Vec<u8>) {
+        if let Some(disk) = &mut self.disk {
+            disk.insert(key, value.clone());
+        }
+        self.blob = Some(value);
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    static MAPPED: std::sync::Mutex<MappedRanges> = std::sync::Mutex::new(MappedRanges {
+        ranges: Vec::new(),
+        readable: true,
+    });
+}
+
+// The ranges the process has mapped, sorted as /proc/self/maps lists them
+struct MappedRanges {
+    ranges: Vec<(u64, u64)>,
+    readable: bool,
+}
+
+impl MappedRanges {
+    fn contains(&self, value: u64) -> bool {
+        let i = self.ranges.partition_point(|(start, _)| *start <= value);
+        i > 0 && value < self.ranges[i - 1].1
+    }
+
+    // Linux only; elsewhere nothing is named
+    fn read_again(&mut self) {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            self.readable = false;
+            return;
+        };
+        self.ranges = maps
+            .lines()
+            .filter_map(|line| {
+                let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+                Some((
+                    u64::from_str_radix(start, 16).ok()?,
+                    u64::from_str_radix(end, 16).ok()?,
+                ))
+            })
+            .collect();
+    }
+}
+
+// Every 64-bit constant that is an address (inside memory the process has
+// mapped) becomes the address of a symbol named for it, as code that names
+// what it bakes in (instead of its address) would be. The value is the same.
 fn name_addresses(
     module: &mut JITModule,
     func: &mut cranelift::codegen::ir::Function,
 ) -> cranelift_module::ModuleResult<()> {
     use cranelift::codegen::ir::{InstructionData, Opcode};
-    // The mapped ranges (sorted, as the file lists them), read again for each
-    // function: the heap grows. Linux only.
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        steel_parser::process_state! {
-            #[state(Host)]
-            static WARNED: std::sync::Once = std::sync::Once::new();
-        }
-        WARNED.call_once(|| {
-            eprintln!("STEEL_JIT_NAMED_ADDRESSES needs /proc/self/maps; doing nothing")
-        });
-        return Ok(());
-    };
-    let mapped: Vec<(u64, u64)> = maps
-        .lines()
-        .filter_map(|line| {
-            let (start, end) = line.split_whitespace().next()?.split_once('-')?;
-            Some((
-                u64::from_str_radix(start, 16).ok()?,
-                u64::from_str_radix(end, 16).ok()?,
-            ))
-        })
-        .collect();
-    let is_address = |value: u64| {
-        let i = mapped.partition_point(|(start, _)| *start <= value);
-        i > 0 && value < mapped[i - 1].1
-    };
-    let mut named: HashMap<u64, cranelift::codegen::ir::GlobalValue> = HashMap::new();
-    let mut sites = Vec::new();
+    let mut constants = Vec::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             if let InstructionData::UnaryImm {
@@ -2090,13 +2211,31 @@ fn name_addresses(
             } = func.dfg.insts[inst]
             {
                 let value = imm.bits() as u64;
-                let result = func.dfg.first_result(inst);
-                if func.dfg.value_type(result) == types::I64 && is_address(value) {
-                    sites.push((inst, value));
+                // Below the lowest page anything can map, or past user space
+                let could_be_address = (0x10000..1 << 48).contains(&value);
+                if could_be_address && func.dfg.value_type(func.dfg.first_result(inst)) == types::I64
+                {
+                    constants.push((inst, value));
                 }
             }
         }
     }
+    let sites: Vec<_> = {
+        let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        if !mapped.readable {
+            return Ok(());
+        }
+        // The heap grows, so a constant outside every known range may be in
+        // one mapped since they were read
+        if constants.iter().any(|(_, value)| !mapped.contains(*value)) {
+            mapped.read_again();
+        }
+        constants
+            .into_iter()
+            .filter(|(_, value)| mapped.contains(*value))
+            .collect()
+    };
+    let mut named: HashMap<u64, cranelift::codegen::ir::GlobalValue> = HashMap::new();
     for (inst, value) in sites {
         let global = match named.get(&value) {
             Some(global) => *global,
@@ -2669,60 +2808,55 @@ impl JIT {
             }
         }
 
-        let generic_failure = match translated {
-            Err(e) => Some(e),
-            Ok(_) => match cranelift::codegen::verify_function(&self.ctx.func, self.module.isa()) {
-                Err(e) => {
-                    // STEEL_JIT_DUMP_CLIF=1 prints the function that failed, for
-                    // tracing a dominance error back to the block that defines the value.
-                    if crate::config::config().jit_dump_clif.as_deref() == Some("1") {
-                        eprintln!("--- clif for failed function ---\n{}", self.ctx.func);
-                    }
-                    eprintln!("{:#?}", e);
-                    Some(format!("errors: {:#?}", e))
+        let defined = match translated {
+            Err(e) => Err(e),
+            Ok(_) => {
+                if crate::config::config()
+                    .jit_dump_asm
+                    .as_ref()
+                    .is_some_and(|filter| inner_name.contains(filter.as_str()))
+                {
+                    self.ctx.set_disasm(true);
                 }
-                Ok(()) => {
-                    if crate::config::config()
-                        .jit_dump_asm
-                        .as_ref()
-                        .is_some_and(|filter| inner_name.contains(filter.as_str()))
-                    {
-                        self.ctx.set_disasm(true);
+                self.watch_before_define();
+                let defined = verify_and_define(&mut self.module, inner_id, &mut self.ctx);
+                self.dump_asm_if_asked(&inner_name);
+                defined.map_err(|e| match e {
+                    NotDefined::Invalid(e) => {
+                        // STEEL_JIT_DUMP_CLIF=1 prints the function that failed, for
+                        // tracing a dominance error back to the block that defines the value.
+                        if crate::config::config().jit_dump_clif.as_deref() == Some("1") {
+                            eprintln!("--- clif for failed function ---\n{}", self.ctx.func);
+                        }
+                        eprintln!("{:#?}", e);
+                        format!("errors: {:#?}", e)
                     }
-                    self.watch_before_define();
-                    let defined = define_function_cached(&mut self.module, inner_id, &mut self.ctx);
-                    self.dump_asm_if_asked(&inner_name);
-                    defined.err().map(|e| {
+                    NotDefined::Failed(e) => {
                         eprintln!("error in defining function: {}", e);
                         e.to_string()
-                    })
-                }
-            },
+                    }
+                })
+            }
         };
 
-        if let Some(e) = generic_failure {
-            self.module.clear_context(&mut self.ctx);
-            // The specialized and frameless copies (and their stubs) call back
-            // into this one, so this name has to be defined before anything is
-            // finalized, or the next finalize can't resolve it. The error below
-            // keeps the function interpreted, so the stub hands the call to the
-            // interpreter from the first instruction.
-            {
+        // For perf
+        let code_size = match defined {
+            Ok(size) => size,
+            Err(e) => {
+                self.module.clear_context(&mut self.ctx);
+                // The specialized and frameless copies (and their stubs) call back
+                // into this one, so this name has to be defined before anything is
+                // finalized, or the next finalize can't resolve it. The error below
+                // keeps the function interpreted, so the stub hands the call to the
+                // interpreter from the first instruction.
                 if let Err(stub) = self.define_stub(inner_id, StubBody::InterpretFromStart) {
                     log::debug!(target: "jit", "{inner_name}: stub not defined either: {stub}");
                 }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         self.defined.insert(inner_name.clone());
-
-        // This is for perf
-        let code_size = self
-            .ctx
-            .compiled_code()
-            .map(|cc| cc.code_buffer().len())
-            .unwrap_or(0);
 
         self.module.clear_context(&mut self.ctx);
 
@@ -2848,7 +2982,9 @@ impl JIT {
         #[cfg(test)]
         {
             let before = atomic_load_watch::BEFORE.with(|before| before.get());
-            if before > 0 {
+            // Only when Cranelift compiled it: linked code reused from an
+            // earlier compile wasn't optimised here
+            if before > 0 && self.ctx.compiled_code().is_some() {
                 if let Ok(mut seen) = atomic_load_watch::SEEN.lock() {
                     seen.push((name.to_string(), before, self.count_atomic_loads()));
                 }
@@ -2930,22 +3066,10 @@ impl JIT {
                 )
             }));
             match translated {
-                Ok(Ok(info))
-                    if !info.untyped_non_deopt_exit
-                        && assume
-                            .map_or(true, |t| info.returned.iter().all(|r| r.boxed() == t)) =>
-                {
-                    match cranelift::codegen::verify_function(&this.ctx.func, this.module.isa()) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            if spec_debug_enabled() {
-                                eprintln!("[frameless] {name}: verify failed: {e:#?}");
-                            }
-                            false
-                        }
-                    }
+                Ok(Ok(info)) => {
+                    !info.untyped_non_deopt_exit
+                        && assume.map_or(true, |t| info.returned.iter().all(|r| r.boxed() == t))
                 }
-                Ok(Ok(_)) => false,
                 Ok(Err(e)) => {
                     if spec_debug_enabled() {
                         eprintln!("[frameless] {name}: {e}");
@@ -2957,22 +3081,27 @@ impl JIT {
         };
 
         let mut result = None;
-        if attempt(self, guess) {
-            result = Some(guess);
-        } else if guess.is_some() && attempt(self, None) {
-            result = Some(None);
-        }
-
-        if result.is_some() {
-            self.dump_clif_if_asked(&name);
-        }
-        if result.is_some() && {
+        let assumptions = if guess.is_some() { vec![guess, None] } else { vec![None] };
+        for assume in assumptions {
+            if !attempt(self, assume) {
+                continue;
+            }
+            self.dump_clif_if_asked(name);
             self.watch_before_define();
-            let defined = define_function_cached(&mut self.module, frameless_id, &mut self.ctx);
-            self.dump_asm_if_asked(&name);
-            defined.is_err()
-        } {
-            result = None;
+            let defined = verify_and_define(&mut self.module, frameless_id, &mut self.ctx);
+            self.dump_asm_if_asked(name);
+            match defined {
+                Ok(_) => {
+                    result = Some(assume);
+                    break;
+                }
+                Err(NotDefined::Invalid(e)) => {
+                    if spec_debug_enabled() {
+                        eprintln!("[frameless] {name}: verify failed: {e:#?}");
+                    }
+                }
+                Err(NotDefined::Failed(_)) => break,
+            }
         }
         if result.is_none() {
             if let Err(e) =
@@ -3128,21 +3257,20 @@ impl JIT {
             }
         }
 
+        let mut spec_size = 0;
         let failure = match translated {
             Ok(Ok(_)) => {
-                match cranelift::codegen::verify_function(&self.ctx.func, self.module.isa()) {
-                    Ok(()) => match {
-                        self.dump_clif_if_asked(&spec_name);
-                        self.watch_before_define();
-                        let defined =
-                            define_function_cached(&mut self.module, spec_id, &mut self.ctx);
-                        self.dump_asm_if_asked(&spec_name);
-                        defined
-                    } {
-                        Ok(()) => None,
-                        Err(e) => Some(format!("define: {e}")),
-                    },
-                    Err(e) => {
+                self.dump_clif_if_asked(&spec_name);
+                self.watch_before_define();
+                let defined = verify_and_define(&mut self.module, spec_id, &mut self.ctx);
+                self.dump_asm_if_asked(&spec_name);
+                match defined {
+                    Ok(size) => {
+                        spec_size = size;
+                        None
+                    }
+                    Err(NotDefined::Failed(e)) => Some(format!("define: {e}")),
+                    Err(NotDefined::Invalid(e)) => {
                         if crate::config::config().jit_dump_clif.as_deref() == Some("1") {
                             eprintln!(
                                 "--- clif for failed specialized copy ---\n{}",
@@ -3174,13 +3302,8 @@ impl JIT {
             eprintln!("[spec] compiled {spec_name}");
         }
 
-        let size = self
-            .ctx
-            .compiled_code()
-            .map(|cc| cc.code_buffer().len())
-            .unwrap_or(0);
         self.module.clear_context(&mut self.ctx);
-        (size, compiled)
+        (spec_size, compiled)
     }
 
     /// Define `func_id` as a tiny function, for a name that must exist but whose
@@ -3243,13 +3366,8 @@ impl JIT {
             builder.finalize(self.module.target_config());
         }
         let defined = define_function_cached(&mut self.module, func_id, &mut self.ctx);
-        let size = self
-            .ctx
-            .compiled_code()
-            .map(|cc| cc.code_buffer().len())
-            .unwrap_or(0);
         self.module.clear_context(&mut self.ctx);
-        defined.map(|()| size).map_err(|e| e.to_string())
+        defined.map_err(|e| e.to_string())
     }
 
     fn translate(

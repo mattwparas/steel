@@ -194,9 +194,9 @@ compile_session! {
         /// The module being compiled
         CURRENT_MODULE current_module: Cell<Option<InternedString>> = Cell::new(None);
         /// What interrupts the compile, for loops in the expander with no safepoint
-        COMPILE_INTERRUPTS compile_interrupts: RefCell<Option<crate::steel_vm::vm::ThreadStateController>> =
+        COMPILE_INTERRUPTS compile_interrupts: RefCell<Option<crate::steel_vm::ThreadStateController>> =
             RefCell::new(None)
-            => |x: &RefCell<Option<crate::steel_vm::vm::ThreadStateController>>| x.borrow().is_some().to_string();
+            => |x: &RefCell<Option<crate::steel_vm::ThreadStateController>>| x.borrow().is_some().to_string();
         /// The structs of the top levels being expanded, innermost last. Kept per compiler
         /// since every engine's top level is named "top-level".
         TOP_LEVEL_STRUCTS top_level_structs: RefCell<Vec<crate::compiler::compiler::TopLevelStructs>> =

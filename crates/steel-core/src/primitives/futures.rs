@@ -4,7 +4,6 @@
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -43,10 +42,7 @@ pub(crate) fn poll_with(
 }
 
 // Wakes a thread parked in `wait`
-struct ThreadWaker {
-    thread: std::thread::Thread,
-    woken: AtomicBool,
-}
+struct ThreadWaker(std::thread::Thread);
 
 impl std::task::Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
@@ -54,8 +50,7 @@ impl std::task::Wake for ThreadWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
-        self.thread.unpark();
+        self.0.unpark();
     }
 }
 
@@ -63,36 +58,10 @@ impl std::task::Wake for ThreadWaker {
 /// passes; the future can still be waited on again.
 pub(crate) fn wait(fut: &FutureResult, timeout: Option<Duration>) -> Option<Result<SteelVal>> {
     let mut fut = fut.clone().into_shared();
-    let state = Arc::new(ThreadWaker {
-        thread: std::thread::current(),
-        woken: AtomicBool::new(false),
-    });
-    let waker = Waker::from(state.clone());
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let deadline = timeout.map(|t| Instant::now() + t);
-    let thread = std::thread::current();
-    let waited = crate::steel_vm::vm::wait_interruptibly(
-        move || thread.unpark(),
-        || {
-            if let Some(result) = poll_with(&mut fut, &waker) {
-                return Some(Some(result));
-            }
-            // Woken by the future or by an interrupt
-            if !state.woken.swap(false, Ordering::AcqRel) {
-                match deadline {
-                    None => std::thread::park(),
-                    Some(deadline) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            return Some(None);
-                        }
-                        std::thread::park_timeout(deadline - now);
-                    }
-                }
-            }
-            None
-        },
-    );
-    waited.unwrap_or_else(|interrupted| Some(Err(interrupted)))
+    crate::limits::park_interruptibly(deadline, || poll_with(&mut fut, &waker))
+        .unwrap_or_else(|interrupted| Some(Err(interrupted)))
 }
 
 /// Returns the value of `future` if it's ready, else `pending`, so a future that finished

@@ -5,7 +5,8 @@ pub use super::sandbox::Capabilities;
 use super::{
     builtin::{BuiltInModule, FunctionSignatureMetadata},
     primitives::{register_builtin_modules, CONSTANTS},
-    vm::{threads::ThreadHandle, SteelThread, Synchronizer, ThreadStateController},
+    vm::{threads::ThreadHandle, SteelThread, Synchronizer},
+    ThreadStateController,
 };
 use crate::compiler::session::{BUILDING_BOOT_IMAGE, PREPARING_PASS_IMAGE};
 
@@ -435,7 +436,7 @@ pub(crate) struct BootRecord {
 }
 
 /// What engines made by `Engine::new` start from, built once per process (per
-/// thread without `sync`) for each pair of sandbox settings.
+/// thread without `sync`) for each set of macro capabilities.
 ///
 /// Compiling the prelude is most of the time it takes to make an engine, and
 /// the bytecode is the same each time. So it's compiled once, and each engine
@@ -838,46 +839,24 @@ pub(crate) fn boot_image_cache_requested() -> Option<&'static Option<PathBuf>> {
 // One boot image per set of macro capabilities, made when first needed. The program's
 // capabilities are applied when an engine is made from it.
 fn boot_image(macros: Capabilities) -> Arc<BootImage> {
+    use super::sandbox::PerCapabilities;
     #[cfg(feature = "sync")]
     steel_parser::process_state! {
         #[state(Remade)]
-        static IMAGES: std::sync::Mutex<Vec<(Capabilities, Arc<BootImage>)>> =
-            std::sync::Mutex::new(Vec::new());
+        static IMAGES: PerCapabilities<BootImage> = PerCapabilities::new();
     }
     #[cfg(not(feature = "sync"))]
     steel_parser::process_state! {
         #[state(Remade)]
         thread_local! {
-            static IMAGES: core::cell::RefCell<Vec<(Capabilities, Arc<BootImage>)>> =
-                const { core::cell::RefCell::new(Vec::new()) };
+            static IMAGES: PerCapabilities<BootImage> = const { PerCapabilities::new() };
         }
     }
-    let find = |images: &[(Capabilities, Arc<BootImage>)]| {
-        images
-            .iter()
-            .find(|(made_for, _)| *made_for == macros)
-            .map(|(_, image)| image.clone())
-    };
+    let make = || Engine::unscoped_boot_image(macros);
     #[cfg(feature = "sync")]
-    let found = find(&IMAGES.lock().unwrap());
+    return IMAGES.get_or_make(macros, make);
     #[cfg(not(feature = "sync"))]
-    let found = IMAGES.with(|images| find(&images.borrow()));
-    if let Some(image) = found {
-        return image;
-    }
-    // Made outside the lock, since making it makes engines, which can need another image
-    let image = Arc::new(Engine::unscoped_boot_image(macros));
-    let mut keep = |images: &mut Vec<(Capabilities, Arc<BootImage>)>| match find(images) {
-        Some(first) => first,
-        None => {
-            images.push((macros, image.clone()));
-            image.clone()
-        }
-    };
-    #[cfg(feature = "sync")]
-    return keep(&mut IMAGES.lock().unwrap());
-    #[cfg(not(feature = "sync"))]
-    return IMAGES.with(|images| keep(&mut images.borrow_mut()));
+    return IMAGES.with(|images| images.get_or_make(macros, make));
 }
 
 impl Engine {
@@ -1109,16 +1088,7 @@ impl Engine {
 
     #[doc(hidden)]
     pub fn disallow_dylib_loading(&mut self) -> &mut Self {
-        let mut module = self.modules.inner_mut();
-
-        // TODO: This should actually just clone the whole module, and then add this definition
-        // in. That way it has its own unique module loader.
-        if let Some(builtin_module) = module.get_mut("steel/meta") {
-            builtin_module.register_native_fn_definition(LOAD_MODULE_NOOP_DEFINITION);
-        }
-
-        drop(module);
-
+        super::sandbox::deny_capability(self, Capabilities::DYLIBS);
         self
     }
 
@@ -1988,14 +1958,14 @@ impl Engine {
 
     // Runs the compile `f` charged to the engine's memory budget and stoppable by its
     // interrupts
-    fn charged<T>(&self, f: impl FnOnce() -> T) -> T {
+    fn compile_within_limits<T>(&self, f: impl FnOnce() -> T) -> T {
         #[cfg(feature = "memory-limits")]
         let _scope = self
             .virtual_machine
             .memory_budget
             .as_ref()
             .map(steel_alloc::Budget::scope);
-        let _compiling = crate::steel_vm::vm::CompileGuard::enter(
+        let _compiling = crate::steel_vm::interrupt::CompileGuard::enter(
             self.get_thread_state_controller(),
             &self.virtual_machine.compiler,
         );
@@ -2179,7 +2149,7 @@ impl Engine {
 
     /// Lets the modules that macros require with `(require (for-syntax ...))` use the
     /// builtin modules registered with this engine, such as those of a host application.
-    /// Sandboxed macros still can't use the network.
+    /// The builtin modules keep the macros' own capabilities.
     pub fn share_modules_with_macros(&mut self) -> &mut Self {
         if let Some(kernel) = self.virtual_machine.compiler.write().kernel.as_mut() {
             kernel.share_host_modules = true;
@@ -2209,8 +2179,8 @@ impl Engine {
         let _ = BOOT_IMAGE_CACHE.set(dir);
     }
 
-    // An engine with the prelude loaded: `sandbox` for the engine's builtins,
-    // `kernel_sandbox` for its macros'
+    // An engine with the prelude loaded: `capabilities` for the engine's builtins,
+    // `macros` for its macros'
     fn booted(capabilities: Capabilities, macros: Capabilities) -> Self {
         #[cfg(all(feature = "sync", feature = "biased", not(feature = "triomphe")))]
         {
@@ -2277,7 +2247,7 @@ impl Engine {
     // The image outlives every engine, so no engine's memory budget pays for
     // it, whichever engine happens to need it first
     fn unscoped_boot_image(macros: Capabilities) -> BootImage {
-        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
+        let _uninterrupted = crate::steel_vm::interrupt::CompileGuard::uninterrupted();
         crate::memory::unscoped(|| Self::cached_boot_image(macros))
     }
 
@@ -2878,13 +2848,17 @@ impl Engine {
         self
     }
 
-    // Replaces the builtin module of the same name, in the slot compiled code already reads
+    // Replaces the builtin module of the same name
     pub(crate) fn replace_module(&mut self, module: BuiltInModule) {
         self.modules.insert(module.name(), module.clone());
-        let global = module.unreadable_name();
-        let value = module.into_steelval().unwrap();
-        if self.update_value(global.as_str(), value.clone()).is_none() {
-            self.register_value(global.as_str(), value);
+        self.replace_global(module.unreadable_name().as_str(), module.into_steelval().unwrap());
+    }
+
+    // Sets a global in place without recording a boot step, so engines with different
+    // capabilities can be made from the same boot image
+    pub(crate) fn replace_global(&mut self, name: &str, value: SteelVal) {
+        if self.update_value(name, value.clone()).is_none() {
+            self.register_value(name, value);
         }
     }
 
@@ -3078,7 +3052,7 @@ impl Engine {
         &mut self,
         exprs: Vec<ExprKind>,
     ) -> Result<Vec<SteelVal>> {
-        let program = self.charged(|| {
+        let program = self.compile_within_limits(|| {
             self.virtual_machine
                 .compiler
                 .write()
@@ -3219,7 +3193,7 @@ impl Engine {
 
     fn with_sources_guard<T>(&self, func: impl FnOnce() -> T) -> T {
         // Compiling is charged to the engine too
-        let res = self.charged(func);
+        let res = self.compile_within_limits(func);
 
         self.virtual_machine
             .compiler
@@ -4254,20 +4228,34 @@ mod resolver_tests {
         );
     }
 
-    // The loop is jitted and conses, so allocation shows it's running native code
-    #[cfg(feature = "memory-limits")]
+    // `spin` is jitted, and calls nothing and allocates nothing
+    #[cfg(feature = "jit2")]
     #[test]
     fn interrupt_reaches_a_loop_that_calls_nothing() {
-        use crate::tests::interrupting::assert_interrupted_once_allocating;
+        use crate::tests::interrupting::{assert_interrupted, spawn_when_ready};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let mut engine = Engine::new();
+        let started = Arc::new(AtomicBool::new(false));
+        engine.register_fn("started!", {
+            let started = started.clone();
+            move || started.store(true, Ordering::SeqCst)
+        });
         engine
             .run(
-                "(define (spin n acc stop) (if (= n stop) acc (spin (+ n 1) (cons n acc) stop)))
-                 (spin 0 '() 100000)
+                "(define (spin n stop) (if (= n stop) n (spin (+ n 1) stop)))
+                 (define (go stop) (started!) (spin 0 stop))
+                 (go 100000)
                  (#%jit-drain)",
             )
             .unwrap();
-        assert_interrupted_once_allocating(&mut engine, "(spin 0 '() -1)");
+        started.store(false, Ordering::SeqCst);
+        let controller = engine.get_thread_state_controller();
+        let _interrupter = spawn_when_ready(
+            move || started.load(Ordering::SeqCst),
+            move || controller.interrupt(),
+        );
+        assert_interrupted(&mut engine, "(go -1)");
     }
 
     #[test]

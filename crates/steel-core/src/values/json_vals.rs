@@ -147,72 +147,52 @@ impl TryFrom<SteelVal> for Value {
 }
 
 // Deeper than this, converting, dropping or printing the `Value` overflows the native stack
-const JSON_DEPTH: usize = 512;
+const MAX_JSON_DEPTH: usize = 512;
 
 fn to_json(val: SteelVal, depth: usize) -> Result<Value> {
-    if depth > JSON_DEPTH {
-        stop!(ConversionError => "value nested more than {} deep can't be made into JSON", JSON_DEPTH);
+    if depth > MAX_JSON_DEPTH {
+        stop!(ConversionError => "value nested more than {} deep can't be made into JSON", MAX_JSON_DEPTH);
     }
     // Shared parts are converted each time they're reached, so a small value can make a lot
     // of JSON
     crate::limits::check_now_and_then("making JSON")?;
     let inner = |x: SteelVal| to_json(x, depth + 1);
-    {
-        match val {
-            SteelVal::BoolV(b) => Ok(Value::Bool(b)),
-            SteelVal::NumV(n) => match Number::from_f64(n) {
-                Some(n) => Ok(Value::Number(n)),
-                None => {
-                    stop!(ConversionError => format!("{n} cannot be represented as a JSON number"))
-                }
-            },
-            SteelVal::IntV(n) => Ok(Value::Number(Number::from(n))),
-            SteelVal::CharV(c) => Ok(Value::String(c.to_string())),
-            // SteelVal::Pair(_) => Ok(Value::Array(
-            //     SteelVal::iter(val)
-            //         .map(inner)
-            //         .collect::<Result<Vec<_>>>()?,
-            // )),
-            SteelVal::ListV(l) => Ok(Value::Array(
-                l.into_iter()
-                    .map(inner)
-                    .collect::<Result<Vec<_>>>()?,
-            )),
-            SteelVal::VectorV(v) => Ok(Value::Array(
-                v.iter()
-                    .map(|x| inner(x.clone()))
-                    .collect::<Result<Vec<_>>>()?,
-            )),
-            SteelVal::Void => Ok(Value::Null),
-            SteelVal::StringV(s) => Ok(Value::String(s.to_string())),
-            SteelVal::FuncV(_) => stop!(Generic => "function not serializable"),
-            // SteelVal::LambdaV(_) => stop!(Generic => "function not serializable"),
-            // SteelVal::MacroV(_) => stop!(Generic => "macro not serializable"),
-            SteelVal::SymbolV(s) => Ok(Value::String(s.to_string())),
-            SteelVal::Custom(_) => stop!(Generic => "generic struct not serializable"),
-            SteelVal::HashMapV(hm) => {
-                let mut map: Map<String, Value> = Map::new();
-                for (key, value) in hm.iter() {
-                    map.insert(key.clone().try_into()?, inner(value.clone())?);
-                }
-                Ok(Value::Object(map))
+    match val {
+        SteelVal::BoolV(b) => Ok(Value::Bool(b)),
+        SteelVal::NumV(n) => match Number::from_f64(n) {
+            Some(n) => Ok(Value::Number(n)),
+            None => {
+                stop!(ConversionError => format!("{n} cannot be represented as a JSON number"))
             }
-            SteelVal::HashSetV(hs) => Ok(Value::Array(
-                hs.iter()
-                    .map(|x| inner(x.clone()))
-                    .collect::<Result<Vec<_>>>()?,
-            )),
-            // SteelVal::StructV(_) => stop!(Generic => "built in struct not serializable yet"),
-            _ => stop!(Generic => "type not serializable"),
-            // SteelVal::StructClosureV(_, _) => {}
-            // SteelVal::PortV(_) => {}
-            // SteelVal::Closure(_) => {}
-            // SteelVal::IterV(_) => {}
-            // SteelVal::FutureFunc(_) => {}
-            // SteelVal::FutureV(_) => {}
+        },
+        SteelVal::IntV(n) => Ok(Value::Number(Number::from(n))),
+        SteelVal::CharV(c) => Ok(Value::String(c.to_string())),
+        SteelVal::ListV(l) => Ok(Value::Array(
+            l.into_iter().map(inner).collect::<Result<Vec<_>>>()?,
+        )),
+        SteelVal::VectorV(v) => Ok(Value::Array(
+            v.iter()
+                .map(|x| inner(x.clone()))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        SteelVal::Void => Ok(Value::Null),
+        SteelVal::StringV(s) => Ok(Value::String(s.to_string())),
+        SteelVal::FuncV(_) => stop!(Generic => "function not serializable"),
+        SteelVal::SymbolV(s) => Ok(Value::String(s.to_string())),
+        SteelVal::Custom(_) => stop!(Generic => "generic struct not serializable"),
+        SteelVal::HashMapV(hm) => {
+            let mut map: Map<String, Value> = Map::new();
+            for (key, value) in hm.iter() {
+                map.insert(key.clone().try_into()?, inner(value.clone())?);
+            }
+            Ok(Value::Object(map))
         }
-
-        // unimplemented!()
+        SteelVal::HashSetV(hs) => Ok(Value::Array(
+            hs.iter()
+                .map(|x| inner(x.clone()))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        _ => stop!(Generic => "type not serializable"),
     }
 }
 

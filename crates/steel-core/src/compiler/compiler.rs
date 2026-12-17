@@ -480,7 +480,7 @@ pub struct Compiler {
     pub(crate) redefined_builtins: FxHashSet<InternedString>,
 
     top_level_variables: FxHashSet<InternedString>,
-    // Docs of the functions defined with them (`#%function-ptr-table-add`)
+    // Docs added by `#%function-ptr-table-add`
     pub(crate) function_docs: LambdaMetadataTable,
     top_level_structs: TopLevelStructs,
     template_imports: Vec<crate::parser::expand_visitor::TemplateImport>,
@@ -1477,11 +1477,11 @@ impl Compiler {
             InternedString::from_static("top-level"),
         );
         let variables = self.top_level_variables.clone();
-        let structs = crate::parser::expand_visitor::TopLevelStructs::set(core::mem::take(
+        let expanding = crate::parser::expand_visitor::ExpandingTopLevel::enter(core::mem::take(
             &mut self.top_level_structs,
         ));
         let expanded = self.expand_top_level_forms(expanded_statements, path);
-        self.top_level_structs = structs.take_back();
+        self.top_level_structs = expanding.finish();
         if expanded.is_err() {
             self.top_level_variables = variables;
         }
@@ -1945,7 +1945,7 @@ impl Compiler {
                     .extend(cached.builtins.iter().copied());
 
                 if let Some(m) = self.module_manager.modules_mut().get_mut(&path) {
-                    let before = core::mem::replace(&mut m.compiled_ast, cached.snapshot.clone());
+                    let before = m.replace_compiled_ast(cached.snapshot.clone());
                     if !kept.iter().any(|(p, _)| *p == path) {
                         kept.push((path, before));
                     }
@@ -1992,7 +1992,7 @@ impl Compiler {
             // The rest of this compile sees it as the program would have it.
             for (path, block) in core::mem::take(&mut self.pending_snapshots) {
                 if let Some(m) = self.module_manager.modules_mut().get_mut(&path) {
-                    let before = core::mem::replace(&mut m.compiled_ast, Some(block));
+                    let before = m.replace_compiled_ast(Some(block));
                     if !kept.iter().any(|(p, _)| *p == path) {
                         kept.push((path, before));
                     }
@@ -2004,7 +2004,7 @@ impl Compiler {
         }
         for (path, before) in kept {
             if let Some(m) = self.module_manager.modules_mut().get_mut(&path) {
-                m.compiled_ast = before;
+                m.replace_compiled_ast(before);
             }
         }
         self.pending_snapshots.clear();
@@ -2069,7 +2069,7 @@ impl Compiler {
     fn record_compiled_modules(&mut self, statements: &[ExprKind]) {
         for (path, block) in module_blocks(statements) {
             if let Some(m) = self.module_manager.modules_mut().get_mut(&path) {
-                m.compiled_ast = Some(block);
+                m.replace_compiled_ast(Some(block));
             }
         }
     }

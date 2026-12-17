@@ -1360,7 +1360,7 @@ pub(crate) fn real_to_f64(number: &SteelVal) -> Option<f64> {
     match number {
         SteelVal::IntV(i) => Some(*i as f64),
         SteelVal::Rational(f) => f.to_f64(),
-        SteelVal::BigRational(f) => Some(big_ratio_f64(f)),
+        SteelVal::BigRational(f) => Some(big_rational_to_f64(f)),
         SteelVal::NumV(n) => Some(*n),
         SteelVal::BigNum(n) => n.to_f64(),
         _ => None,
@@ -1398,7 +1398,7 @@ fn inexact(number: &SteelVal) -> Result<SteelVal> {
     match number {
         SteelVal::IntV(i) => (*i as f64).into_steelval(),
         SteelVal::Rational(f) => f.to_f64().unwrap().into_steelval(),
-        SteelVal::BigRational(f) => big_ratio_f64(f).into_steelval(),
+        SteelVal::BigRational(f) => big_rational_to_f64(f).into_steelval(),
         SteelVal::NumV(n) => n.into_steelval(),
         SteelVal::BigNum(n) => Ok(SteelVal::NumV(n.to_f64().unwrap())),
         SteelVal::Complex(x) => SteelComplex::new(inexact(&x.re)?, inexact(&x.im)?).into_steelval(),
@@ -1670,7 +1670,7 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             }
         }
         (SteelVal::IntV(l), SteelVal::BigRational(r)) => {
-            (*l as f64).powf(big_ratio_f64(r)).into_steelval()
+            (*l as f64).powf(big_rational_to_f64(r)).into_steelval()
         }
         (SteelVal::NumV(l), SteelVal::NumV(r)) => Ok(SteelVal::NumV(l.powf(*r))),
         (SteelVal::NumV(l), SteelVal::IntV(r)) => match i32::try_from(*r) {
@@ -1679,7 +1679,7 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
         },
         (SteelVal::NumV(l), SteelVal::Rational(r)) => l.powf(r.to_f64().unwrap()).into_steelval(),
         (SteelVal::NumV(l), SteelVal::BigNum(r)) => l.powf(r.to_f64().unwrap()).into_steelval(),
-        (SteelVal::NumV(l), SteelVal::BigRational(r)) => l.powf(big_ratio_f64(r)).into_steelval(),
+        (SteelVal::NumV(l), SteelVal::BigRational(r)) => l.powf(big_rational_to_f64(r)).into_steelval(),
         (SteelVal::Rational(l), SteelVal::Rational(r)) => l
             .to_f64()
             .unwrap()
@@ -1700,7 +1700,7 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             .powf(r.to_f64().unwrap())
             .into_steelval(),
         (SteelVal::Rational(l), SteelVal::BigRational(r)) => {
-            l.to_f64().unwrap().powf(big_ratio_f64(r)).into_steelval()
+            l.to_f64().unwrap().powf(big_rational_to_f64(r)).into_steelval()
         }
         (SteelVal::BigNum(l), SteelVal::BigNum(r)) => {
             let expt = l.as_ref().clone().pow(r.magnitude());
@@ -1726,12 +1726,12 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             .powf(r.to_f64().unwrap())
             .into_steelval(),
         (SteelVal::BigNum(l), SteelVal::BigRational(r)) => {
-            l.to_f64().unwrap().powf(big_ratio_f64(r)).into_steelval()
+            l.to_f64().unwrap().powf(big_rational_to_f64(r)).into_steelval()
         }
         (SteelVal::BigRational(l), SteelVal::Rational(r)) => {
-            big_ratio_f64(l).powf(r.to_f64().unwrap()).into_steelval()
+            big_rational_to_f64(l).powf(r.to_f64().unwrap()).into_steelval()
         }
-        (SteelVal::BigRational(l), SteelVal::NumV(r)) => big_ratio_f64(l).powf(*r).into_steelval(),
+        (SteelVal::BigRational(l), SteelVal::NumV(r)) => big_rational_to_f64(l).powf(*r).into_steelval(),
         (SteelVal::BigRational(l), SteelVal::IntV(r)) => match i32::try_from(*r) {
             Ok(r) => l.as_ref().pow(r).into_steelval(),
             Err(_) => {
@@ -1740,10 +1740,10 @@ fn expt(left: &SteelVal, right: &SteelVal) -> Result<SteelVal> {
             }
         },
         (SteelVal::BigRational(l), SteelVal::BigNum(r)) => {
-            big_ratio_f64(l).powf(r.to_f64().unwrap()).into_steelval()
+            big_rational_to_f64(l).powf(r.to_f64().unwrap()).into_steelval()
         }
         (SteelVal::BigRational(l), SteelVal::BigRational(r)) => {
-            big_ratio_f64(l).powf(big_ratio_f64(r)).into_steelval()
+            big_rational_to_f64(l).powf(big_rational_to_f64(r)).into_steelval()
         }
         (l, r) => {
             steelerr!(TypeMismatch => "expt expected two numbers but found {} and {}", l, r)
@@ -2061,7 +2061,7 @@ fn sqrt(number: &SteelVal) -> Result<SteelVal> {
             }
         }
         SteelVal::BigRational(n) => {
-            let sqrt = big_ratio_f64(n).sqrt();
+            let sqrt = big_rational_to_f64(n).sqrt();
             if n.as_ref().is_negative() {
                 SteelComplex::new(0.0.into_steelval()?, sqrt.into_steelval()?).into_steelval()
             } else {
@@ -2465,7 +2465,7 @@ fn log2_magnitude(n: &BigUint) -> f64 {
 }
 
 // num-rational's `to_f64` divides in full, which is slow for big rationals
-fn big_ratio_f64(r: &BigRational) -> f64 {
+fn big_rational_to_f64(r: &BigRational) -> f64 {
     bignum::ratio_to_f64(r.numer(), r.denom())
 }
 
@@ -2745,7 +2745,7 @@ fn multiply_two(x: &SteelVal, y: &SteelVal) -> Result<SteelVal> {
             (x * y.to_f64().unwrap()).into_steelval()
         }
         (SteelVal::NumV(x), SteelVal::BigRational(y))
-        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x * big_ratio_f64(y)).into_steelval(),
+        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x * big_rational_to_f64(y)).into_steelval(),
         (SteelVal::IntV(x), SteelVal::IntV(y)) => match x.checked_mul(y) {
             Some(res) => res.into_steelval(),
             None => {
@@ -2900,7 +2900,7 @@ pub fn add_two(x: &SteelVal, y: &SteelVal) -> Result<SteelVal> {
             (x + y.to_f64().unwrap()).into_steelval()
         }
         (SteelVal::NumV(x), SteelVal::BigRational(y))
-        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x + big_ratio_f64(y)).into_steelval(),
+        | (SteelVal::BigRational(y), SteelVal::NumV(x)) => (x + big_rational_to_f64(y)).into_steelval(),
         // Cases that interact with `Rational`.
         (SteelVal::Rational(x), SteelVal::Rational(y)) => match x.checked_add(y) {
             Some(val) => val.into_steelval(),

@@ -1723,7 +1723,7 @@
 
 (define (#%private-help func render)
   (let ([doc (or (#%native-fn-ptr-doc->string func)
-                 (#%function-ptr-table-get #%function-ptr-table func))])
+                 (#%function-ptr-table-get func))])
     (when doc
       ;; Prints the string as it is (the name is from when Rust rendered it)
       (%string->render-markdown (render doc)))))
@@ -1781,7 +1781,7 @@
          documentation)
        (define (name . args)
          body ...)
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     [(_ documentation
         (define (name args ...)
@@ -1793,7 +1793,7 @@
          documentation)
        (define (name args ...)
          body ...)
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     [(_ documentation
         (define (name args ... . rest)
@@ -1804,7 +1804,7 @@
          documentation)
        (define (name args ... . rest)
          body ...)
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     [(_ documentation (define name body))
 
@@ -1812,7 +1812,7 @@
        (define (#%join-identifiers name __doc__)
          documentation)
        (define name body)
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     [(_ documentation (struct name (args ...) options ...))
 
@@ -1823,7 +1823,7 @@
 
        (struct name (args ...) options ...)
 
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     [(_ documentation
         (define/contract (name args ...)
@@ -1836,7 +1836,7 @@
        (define/contract (name args ...)
          body ...)
 
-       (#%function-ptr-table-add #%function-ptr-table name (#%join-identifiers name __doc__)))]
+       (#%function-ptr-table-add name (#%join-identifiers name __doc__)))]
 
     ; [(_ documentation
     ;     (begin
@@ -1852,7 +1852,7 @@
     ;      (define (#%join-identifiers struct-name __doc__)
     ;        documentation)
     ;      exprs ...)
-    ;    (#%function-ptr-table-add #%function-ptr-table struct-name (#%join-identifiers name __doc__)))]
+    ;    (#%function-ptr-table-add struct-name (#%join-identifiers name __doc__)))]
 
     [(_ documentation expr)
 

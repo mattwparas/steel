@@ -235,11 +235,14 @@ fn lifted_globals_of_replaced_code_are_reused() {
     let mut engine = Engine::new();
     run(&mut engine, "(#%jit-drain)");
     let before = globals(&engine);
+    // A compile waiting in the background holds its function, so each round
+    // waits for them, as it would if they kept up
     for round in 0..400 {
         run(
             &mut engine,
             &format!("(define (draw items) (map (lambda (x) (+ x {round})) items))"),
         );
+        run(&mut engine, "(#%jit-drain)");
     }
     assert!(globals(&engine) < before + 250, "{} globals", globals(&engine) - before);
     assert_eq!(
@@ -258,6 +261,7 @@ fn eval_reuses_lifted_globals() {
         "(let loop ([i 0])
            (when (< i 400)
              (eval `(define (g items) (map (lambda (x) (+ x ,i)) items)))
+             (#%jit-drain)
              (loop (+ i 1))))",
     );
     assert!(globals(&engine) < before + 250, "{} globals", globals(&engine) - before);

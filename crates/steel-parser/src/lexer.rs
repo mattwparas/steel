@@ -8,7 +8,6 @@ use core::char;
 use core::iter::Iterator;
 use core::ops::Range;
 use core::{iter::Peekable, str::Chars};
-use num_bigint::BigInt;
 use smallvec::{smallvec, SmallVec};
 
 pub const INFINITY: &str = "+inf.0";
@@ -1028,12 +1027,10 @@ pub fn try_parse_number(s: &str, radix: Option<u32>) -> Result<Option<NumberLite
             return Ok(());
         };
 
-        match int {
-            IntLiteral::Small(n) if *n == 0 => Err(TokenError::ZeroDenominator),
-            IntLiteral::Big(big_int) if **big_int == BigInt::ZERO => {
-                Err(TokenError::ZeroDenominator)
-            }
-            _ => Ok(()),
+        if int.is_zero() {
+            Err(TokenError::ZeroDenominator)
+        } else {
+            Ok(())
         }
     }
 

@@ -1,10 +1,12 @@
-use crate::rvals::{Result, SteelVal};
+use alloc::sync::Arc;
+
+use crate::rvals::{FunctionSignature, Result, SteelVal};
 use crate::steel_vm::builtin::BuiltInModule;
 use crate::steel_vm::engine::Engine;
 
 /// What an engine's code can reach outside the engine. `Engine::new` has `ALL`,
 /// `Engine::new_sandboxed` has `NONE`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities(u16);
 
 impl Capabilities {
@@ -27,7 +29,8 @@ impl Capabilities {
     /// Process-wide state and functions that trust their input, like the jit, raw
     /// bytecode, builtin module tables and the memory profiler
     pub const INTERNALS: Self = Self(1 << 7);
-    pub const ALL: Self = Self((1 << 8) - 1);
+    // Every bit up to the last capability
+    pub const ALL: Self = Self(Self::INTERNALS.0 * 2 - 1);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -40,14 +43,6 @@ impl Capabilities {
     pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
-
-    pub(crate) const fn bits(self) -> u16 {
-        self.0
-    }
-
-    pub(crate) const fn from_bits(bits: u16) -> Self {
-        Self(bits & Self::ALL.0)
-    }
 }
 
 impl core::ops::BitOr for Capabilities {
@@ -58,25 +53,74 @@ impl core::ops::BitOr for Capabilities {
     }
 }
 
-type Native = fn(&[SteelVal]) -> Result<SteelVal>;
+// One value per set of capabilities, made the first time it's asked for
+pub(crate) struct PerCapabilities<T> {
+    #[cfg(feature = "sync")]
+    made: std::sync::Mutex<Vec<(Capabilities, Arc<T>)>>,
+    #[cfg(not(feature = "sync"))]
+    made: core::cell::RefCell<Vec<(Capabilities, Arc<T>)>>,
+}
+
+impl<T> PerCapabilities<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            #[cfg(feature = "sync")]
+            made: std::sync::Mutex::new(Vec::new()),
+            #[cfg(not(feature = "sync"))]
+            made: core::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn with_made<R>(&self, f: impl FnOnce(&mut Vec<(Capabilities, Arc<T>)>) -> R) -> R {
+        #[cfg(feature = "sync")]
+        return f(&mut self.made.lock().unwrap());
+        #[cfg(not(feature = "sync"))]
+        return f(&mut self.made.borrow_mut());
+    }
+
+    pub(crate) fn get_or_make(
+        &self,
+        capabilities: Capabilities,
+        make: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let find_made = |made: &Vec<(Capabilities, Arc<T>)>| {
+            made.iter()
+                .find(|(made_for, _)| *made_for == capabilities)
+                .map(|(_, value)| value.clone())
+        };
+        if let Some(value) = self.with_made(|made| find_made(made)) {
+            return value;
+        }
+        // Made outside the lock, since making one can need another
+        let value = Arc::new(make());
+        self.with_made(|made| {
+            find_made(made).unwrap_or_else(|| {
+                made.push((capabilities, value.clone()));
+                value
+            })
+        })
+    }
+}
 
 // What an engine without the capability a name needs gets instead
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     Deny,
-    Replace(Native),
+    Replace(FunctionSignature),
 }
 
-use Change::*;
+use Change::{Deny, Replace};
 
 pub(crate) type Needs = (&'static str, Capabilities, Change);
 
 pub(crate) enum Policy {
+    // Every name, except the ones listed as needing a capability
     All(&'static [Needs]),
     // Names not in either list need every capability, so new ones stay out of sandboxes
     Only(&'static [&'static str], &'static [Needs]),
+    // Every name needs the capability
     Whole(Capabilities, Change),
-    // steel/base, made of the other modules
+    // steel/base, rebuilt from the other modules' restricted copies
     Parts,
 }
 
@@ -143,6 +187,10 @@ pub(crate) fn policy(module: &str) -> Option<Policy> {
 
 impl Policy {
     pub(crate) fn change_for(&self, name: &str, capabilities: Capabilities) -> Option<(Capabilities, Change)> {
+        self.capability_needed(name).filter(|(needed, _)| !capabilities.contains(*needed))
+    }
+
+    fn capability_needed(&self, name: &str) -> Option<(Capabilities, Change)> {
         let needs = |needs: &[Needs]| {
             needs
                 .iter()
@@ -156,7 +204,7 @@ impl Policy {
             Policy::Whole(needed, change) => Some((*needed, *change)),
             Policy::Parts => None,
         };
-        needed.filter(|(needed, _)| !capabilities.contains(*needed))
+        needed
     }
 }
 
@@ -171,7 +219,7 @@ const META: &[&str] = &[
     "Engine::raise_error", "#%environment-length", "error-object-message",
     "error-with-span", "eval", "eval!", "eval-string", "#%expand", "expand!",
     "#%expand-syntax-case", "failed-future", "feature-dylib-build?", "function-arity",
-    "function-name", "#%function-ptr-table", "#%function-ptr-table-add",
+    "function-name", "#%function-ptr-table-add",
     "#%function-ptr-table-get", "function-signature", "future-forward!", "future-poll",
     "future-ready?", "futures-join-all", "#%gc-collect", "get-contract-struct", "get-test-mode",
     "global-mark", "globals-since", "%#interner-memory-usage", "%iterator?",
@@ -242,7 +290,7 @@ const META_NEEDS: &[Needs] = {
     ]
 };
 
-fn denied_function(needed: Capabilities) -> Native {
+fn denied_function(needed: Capabilities) -> FunctionSignature {
     macro_rules! denied {
         ($($capability:ident => $what:literal),* $(,)?) => {
             match needed {
@@ -306,23 +354,18 @@ fn no_terminal(_: &[SteelVal]) -> Result<SteelVal> {
 // A copy with each value the engine can't have replaced in place. Every engine keeps the
 // same names in the same order, so one boot image works for all of them.
 pub(crate) fn restricted_module(module: &BuiltInModule, capabilities: Capabilities) -> Option<BuiltInModule> {
-    let policy = policy(&module.name())?;
-    if let Policy::Parts = policy {
-        let parts = crate::steel_vm::primitives::builtin_modules();
-        let restricted: Vec<_> = parts.iter().map(|part| restricted_module(part, capabilities)).collect();
-        if restricted.iter().all(Option::is_none) {
-            return None;
-        }
-        return Some(crate::steel_vm::primitives::prelude_of(|name| {
-            let index = parts.iter().position(|part| part.name().as_ref() == name)?;
-            Some(restricted[index].clone().unwrap_or_else(|| parts[index].clone()))
-        }));
-    }
+    module_denying(module, &|needed| !capabilities.contains(needed))
+}
 
+fn module_denying(module: &BuiltInModule, denied: &dyn Fn(Capabilities) -> bool) -> Option<BuiltInModule> {
+    let policy = policy(&module.name())?;
     let changes: Vec<_> = module
         .names()
         .into_iter()
-        .filter_map(|name| policy.change_for(&name, capabilities).map(|change| (name, change)))
+        .filter_map(|name| {
+            let change = policy.capability_needed(&name).filter(|(needed, _)| denied(*needed))?;
+            Some((name, change))
+        })
         .collect();
     if changes.is_empty() {
         return None;
@@ -343,21 +386,33 @@ pub(crate) fn restrict_builtin_modules(engine: &mut Engine, capabilities: Capabi
     if capabilities == Capabilities::ALL {
         return;
     }
+    restrict_builtin_modules_denying(engine, &|needed| !capabilities.contains(needed));
+}
+
+// Only the names that need exactly this capability, so names the policy hasn't
+// reviewed stay as they are
+pub(crate) fn deny_capability(engine: &mut Engine, capability: Capabilities) {
+    restrict_builtin_modules_denying(engine, &|needed| needed == capability);
+}
+
+fn restrict_builtin_modules_denying(engine: &mut Engine, denied: &dyn Fn(Capabilities) -> bool) {
     let modules: Vec<BuiltInModule> = engine.builtin_modules().inner().values().cloned().collect();
-    for module in modules {
-        let Some(restricted) = restricted_module(&module, capabilities) else {
-            continue;
-        };
-        if restricted.name().as_ref() == "#%private/steel/primitives" {
-            let values: Vec<_> = restricted
-                .inner_map()
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect();
-            for (name, value) in values {
-                engine.update_value(&name, value);
-            }
+    let mut restricted: Vec<BuiltInModule> = modules
+        .iter()
+        .filter_map(|module| module_denying(module, denied))
+        .collect();
+    let base = crate::steel_vm::primitives::prelude_of(|name| {
+        restricted
+            .iter()
+            .chain(&modules)
+            .find(|module| module.name().as_ref() == name)
+            .cloned()
+    });
+    restricted.push(base);
+    for module in restricted {
+        for (name, value) in crate::steel_vm::primitives::values_defined_as_globals(&module) {
+            engine.replace_global(&name, value);
         }
-        engine.replace_module(restricted);
+        engine.replace_module(module);
     }
 }

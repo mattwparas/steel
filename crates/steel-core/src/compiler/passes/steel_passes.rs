@@ -277,7 +277,7 @@ impl SteelPasses {
             return Ok(engine.clone());
         }
         // Shared, so the loading compile's interrupts don't apply
-        let _uninterrupted = crate::steel_vm::vm::CompileGuard::uninterrupted();
+        let _uninterrupted = crate::steel_vm::interrupt::CompileGuard::uninterrupted();
         if self.sources.is_empty() {
             let shared = SHARED_ENGINE.with(|shared| shared.borrow().clone());
             let shared = match shared {
@@ -625,10 +625,7 @@ impl SteelPasses {
                     for (pass, rust) in group.iter().zip(rusts) {
                         match Self::run_steel(engine, pass, &pass.name, exprs) {
                             Ok(changed) => *exprs = changed,
-                            // The Rust version would only use more memory
-                            Err(err) if err.kind() == crate::rerrs::ErrorKind::MemoryLimit => {
-                                return Err(err)
-                            }
+                            Err(err) if !falls_back_to_rust(&err) => return Err(err),
                             Err(err) => {
                                 self.warn_once(pass.name.clone(), || {
                                     format!(
@@ -726,7 +723,7 @@ impl SteelPasses {
                     *exprs = changed;
                     Ok(Some(true))
                 }
-                Err(err) if err.kind() == crate::rerrs::ErrorKind::MemoryLimit => Err(err),
+                Err(err) if !falls_back_to_rust(&err) => Err(err),
                 Err(err) => {
                     self.warn_once(pass.name.clone(), || {
                         format!(
@@ -825,4 +822,10 @@ fn context(point: &str) -> SteelVal {
         SteelVal::SymbolV(point.into()),
     );
     SteelVal::HashMapV(Gc::new(context).into())
+}
+
+// Whether a Steel pass that failed with `err` gives way to its Rust version. Past the
+// memory limit the Rust version would only use more.
+fn falls_back_to_rust(err: &crate::rerrs::SteelErr) -> bool {
+    err.kind() != crate::rerrs::ErrorKind::MemoryLimit
 }

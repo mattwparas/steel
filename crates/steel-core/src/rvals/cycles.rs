@@ -972,17 +972,12 @@ pub(crate) fn drop_nested<T: 'static>(contents: T) {
     if depth < 64 {
         drop(contents);
         if depth == 0 {
-            while let Some(waiting) = WAITING
-                .try_with(|x| x.borrow_mut().pop())
-                .ok()
-                .flatten()
-            {
+            while let Some(waiting) = WAITING.try_with(|x| x.borrow_mut().pop()).ok().flatten() {
                 drop(waiting);
             }
         }
     } else {
-        let mut contents = Some(contents);
-        let _ = WAITING.try_with(|x| x.borrow_mut().push(Box::new(contents.take().unwrap())));
+        let _ = WAITING.try_with(move |x| x.borrow_mut().push(Box::new(contents)));
     }
 }
 
@@ -1372,8 +1367,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
     }
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) {
-        if let Ok(inner) = syntax_object.try_unwrap() {
-            let mut inner = inner;
+        if let Ok(mut inner) = syntax_object.try_unwrap() {
             if let Some(raw) = inner.raw.take() {
                 self.push_back(raw);
             }
@@ -1758,8 +1752,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
     }
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) {
-        if let Ok(inner) = syntax_object.try_unwrap() {
-            let mut inner = inner;
+        if let Ok(mut inner) = syntax_object.try_unwrap() {
             if let Some(raw) = inner.raw.take() {
                 self.push_back(raw);
             }

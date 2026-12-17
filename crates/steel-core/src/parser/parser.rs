@@ -290,19 +290,15 @@ fn real_literal_to_steelval(r: RealLiteral) -> Result<SteelVal, SteelErr> {
     match r {
         RealLiteral::Int(IntLiteral::Small(x)) => x.into_steelval(),
         RealLiteral::Int(IntLiteral::Big(x)) => x.into_steelval(),
+        RealLiteral::Rational(numer, denom) if denom.is_zero() => {
+            steelerr!(BadSyntax => "division by zero in {}/0", numer)
+        }
         RealLiteral::Rational(numer, denom) => match (&numer, &denom) {
             (IntLiteral::Small(n), IntLiteral::Small(d)) => {
                 match (i32::try_from(*n), i32::try_from(*d)) {
-                    (_, Ok(0)) => steelerr!(BadSyntax => "division by zero in {}/0", numer),
                     (Ok(n), Ok(d)) => Rational32::new(n, d).into_steelval(),
                     (_, _) => BigRational::new(numer.into(), denom.into()).into_steelval(),
                 }
-            }
-            (_, IntLiteral::Small(0)) => {
-                steelerr!(BadSyntax => "division by zero in {}/0", numer)
-            }
-            (_, IntLiteral::Big(d)) if d.sign() == num_bigint::Sign::NoSign => {
-                steelerr!(BadSyntax => "division by zero in {}/0", numer)
             }
             (_, _) => BigRational::new(numer.into(), denom.into()).into_steelval(),
         },

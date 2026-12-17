@@ -1202,7 +1202,11 @@ impl<'a> VisitorMutUnitRef<'a> for AnalysisPass<'a> {
                 if let Some(func_info) = self.info.get(func) {
                     // If we've managed to resolve this call site to the definition, then we should be able
                     // to identify if this refers to the correct definition
+                    //
+                    // From a lambda inside the definition it's a call to another function: the
+                    // jump would start the lambda again.
                     if call_site_kind == CallKind::TailCall
+                        && self.defining_context_depth == 1
                         && self.defining_context.is_some()
                         && func_info.refers_to == self.defining_context
                     {
@@ -2453,6 +2457,33 @@ fn collect_known_functions<'a>(
     }
 }
 
+/// What `known_functions` reads from a compiled module, kept with the module
+/// so that each compile doesn't walk every module's code again.
+#[derive(Debug, Default)]
+pub(crate) struct ModuleFunctions {
+    set_targets: FxHashSet<InternedString>,
+    // Top level defines whose value is a lambda, assigned or not
+    functions: FxHashSet<InternedString>,
+}
+
+impl ModuleFunctions {
+    pub(crate) fn of(ast: Option<&ExprKind>) -> Self {
+        let mut facts = ModuleFunctions::default();
+        if let Some(ast) = ast {
+            CollectSetTargets {
+                targets: &mut facts.set_targets,
+            }
+            .visit(ast);
+            collect_known_functions(
+                std::iter::once(ast),
+                &FxHashSet::default(),
+                &mut facts.functions,
+            );
+        }
+        facts
+    }
+}
+
 /// `collect_known_functions` over the program and every compiled module, with
 /// the modules' own `set!` targets excluded as well as the program's.
 fn known_functions(
@@ -2461,23 +2492,21 @@ fn known_functions(
     module_map: &crate::HashMap<PathBuf, CompiledModule>,
 ) -> FxHashSet<InternedString> {
     let mut assigned = assigned.clone();
-    {
-        let mut collector = CollectSetTargets {
-            targets: &mut assigned,
-        };
-        for (_, module) in module_map {
-            if let Some(ast) = module.get_compiled_ast() {
-                collector.visit(ast);
-            }
-        }
+    for module in module_map.values() {
+        assigned.extend(module.compiled_functions().set_targets.iter().copied());
     }
 
     let mut known = FxHashSet::default();
     collect_known_functions(exprs.iter(), &assigned, &mut known);
-    for (_, module) in module_map {
-        if let Some(ast) = module.get_compiled_ast() {
-            collect_known_functions(std::iter::once(ast), &assigned, &mut known);
-        }
+    for module in module_map.values() {
+        known.extend(
+            module
+                .compiled_functions()
+                .functions
+                .iter()
+                .filter(|name| !assigned.contains(*name))
+                .copied(),
+        );
     }
     known
 }
@@ -4649,7 +4678,7 @@ impl VisitorMutRefUnit for FoldKnownList<'_> {
 }
 
 // Whether `name` appears in `expr`, outside quoted data
-fn mentions(expr: &ExprKind, name: InternedString) -> bool {
+fn mentions_name(expr: &ExprKind, name: InternedString) -> bool {
     struct Mentions {
         name: InternedString,
         found: bool,
@@ -5301,7 +5330,7 @@ impl<'a> VisitorMutRefUnit for LowerRestArguments<'a> {
                         let mut body = l.body_expr.clone();
                         fold.visit(&mut body);
                         // Also drops a list nothing reads
-                        let unused = !mentions(&body, name);
+                        let unused = !mentions_name(&body, name);
                         if (fold.folds > 0 || unused) && self.movable_const_list(&name).is_some() {
                             l.body_expr = body;
                             self.changed = true;
@@ -9470,12 +9499,6 @@ impl<'a> SemanticAnalysis<'a> {
         let mut estimator = self.calculate_function_sizes();
         let threshold = size.unwrap_or(50);
 
-        for (_, module) in module_map {
-            if let Some(ast) = module.get_compiled_ast() {
-                estimator.visit(ast);
-            }
-        }
-
         let assigned = set_targets(self.exprs);
         let changed = Rc::new(Cell::new(false));
 
@@ -9512,6 +9535,12 @@ impl<'a> SemanticAnalysis<'a> {
             })
             .collect();
         if (separate && is_module) || top_level_expression_count(self.exprs) > 10 {
+            // Only the modules' own functions need sizes from their code
+            for module in module_map.values() {
+                if let Some(ast) = module.get_compiled_ast() {
+                    estimator.visit(ast);
+                }
+            }
             for (path, module) in module_map {
                 let other = separate && !here.contains(path);
                 if let Some(ast) = module.get_compiled_ast() {
@@ -12412,6 +12441,10 @@ mod analysis_pass_tests {
         "#;
 
         let mut exprs = Parser::parse(script).unwrap();
+        let mut analysis = SemanticAnalysis::new(&mut exprs);
+        analysis.populate_captures();
+        // Code is generated with the let as a let, not as a call to a lambda
+        analysis.replace_anonymous_function_calls_with_plain_lets();
         let mut analysis = SemanticAnalysis::new(&mut exprs);
         analysis.populate_captures();
 

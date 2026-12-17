@@ -190,20 +190,9 @@ fn system_time_lte(left: SystemTime, right: SystemTime) -> bool {
 #[function(name = "time/sleep-ms", args(Number))]
 fn sleep_millis(millis: usize) -> crate::rvals::Result<SteelVal> {
     // A duration past what an `Instant` holds sleeps until interrupted
-    let deadline = std::time::Instant::now().checked_add(Duration::from_millis(millis as u64));
-    let thread = std::thread::current();
-    crate::steel_vm::vm::wait_interruptibly(
-        move || thread.unpark(),
-        || {
-            let now = std::time::Instant::now();
-            match deadline {
-                Some(deadline) if now >= deadline => return Some(SteelVal::Void),
-                Some(deadline) => std::thread::park_timeout(deadline - now),
-                None => std::thread::park(),
-            }
-            None
-        },
-    )
+    let deadline = Instant::now().checked_add(Duration::from_millis(millis as u64));
+    crate::limits::park_interruptibly(deadline, || None::<()>)?;
+    Ok(SteelVal::Void)
 }
 
 /// Returns the number of milliseconds since the Unix epoch as an integer.

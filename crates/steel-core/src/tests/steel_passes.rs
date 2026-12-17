@@ -324,8 +324,10 @@ const REST_AND_LOOPS_RESULT: &str =
     "((1 2 1) (2 2 3) (3 1 3) (1 5 3) (7 10 8) 6 (2 4 6) 3 3 (1 9 2) (1 2 3) (3 2 1) (4 6 5) (#false #true 3 1 (2 3)) 1 4 2)";
 
 fn rest_and_loops_module(engine: &mut Engine) {
+    let result_form = "(list (use-kw";
+    assert_eq!(REST_AND_LOOPS.matches(result_form).count(), 1);
     let source = REST_AND_LOOPS.replacen(
-        "(list (use-kw",
+        result_form,
         "(provide result) (define result (list (use-kw",
         1,
     ) + ")";
@@ -411,7 +413,10 @@ fn apply_with_leading_arguments_is_lowered() {
             ;; Constant folding resolves (length r) first, leaving the list unread
             (define (count a . r) (+ a (length r)))
             (define (caller-4 x) (count x 7 8))
-            (define results (list (caller-1 0) (caller-2 3) (caller-3 4) (caller-4 1)))
+            ;; The list isn't a rest argument, so the apply stays
+            (define (caller-5 f r) (apply f 1 r))
+            (define results
+              (list (caller-1 0) (caller-2 3) (caller-3 4) (caller-4 1) (caller-5 list '(2))))
             "##
             .to_string(),
         );
@@ -419,12 +424,12 @@ fn apply_with_leading_arguments_is_lowered() {
             run(&mut engine, r##"(require "test/wrappers") "leftovers""##)
                 .unwrap()
                 .to_string(),
-            "((#false #false) (#false #false) (#false #false) (#false #false))",
+            "((#false #false) (#false #false) (#false #false) (#false #false) (#true #false))",
             "{mode:?}"
         );
         assert_eq!(
             run(&mut engine, "results").unwrap().to_string(),
-            "(#(0 1 2) 6 16 3)",
+            "(#(0 1 2) 6 16 3 (1 2))",
             "{mode:?}"
         );
     }

@@ -153,6 +153,40 @@ fn begin_for_syntax_bindings_at_the_top_level_from_a_module() {
     assert_eq!(result, SteelVal::BoolV(true));
 }
 
+// Code with no phase 1 code of its own doesn't load the top level's again, and
+// what a require brings in still reaches transformers written later
+#[test]
+fn the_top_level_loads_phase1_code_only_when_it_changes() {
+    let loads = || crate::parser::kernel::top_level_load_watch::LOADS.with(|x| x.get());
+    let mut engine = engine();
+
+    last(&mut engine, "(+ 1 2)");
+    let before = loads();
+    assert_eq!(last(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(last(&mut engine, "(+ 1 2)"), SteelVal::IntV(3));
+    assert_eq!(loads(), before);
+
+    // Compiled here, so the next require changes only the imports
+    engine
+        .run(r#"(require (only-in "phase1/helpers" own-name))"#)
+        .unwrap();
+    let compiled = loads();
+    engine.run(r#"(require "phase1/helpers")"#).unwrap();
+    assert!(loads() > compiled);
+
+    let result = last(
+        &mut engine,
+        r#"
+(define-syntax (quadrupled stx)
+  (syntax-case stx ()
+    [(_ v) (quadruple (syntax-e #'v))]))
+
+(quadrupled 5)
+"#,
+    );
+    assert_eq!(result, SteelVal::IntV(20));
+}
+
 const COUNTER: &str = r#"
 (provide next!)
 (define n 0)

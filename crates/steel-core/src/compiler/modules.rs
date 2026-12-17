@@ -673,9 +673,17 @@ impl Resolvers {
     fn loader(&self) -> Option<&dyn ModuleLoader> {
         match &self.loader {
             Some(loader) => Some(loader.as_ref()),
-            None if self.without_files => Some(&NoFiles),
+            None if self.files_forbidden() => Some(&NoFiles),
             None => None,
         }
+    }
+
+    fn files_forbidden(&self) -> bool {
+        self.without_files && self.loader.is_none()
+    }
+
+    fn reads_disk(&self) -> bool {
+        self.loader().is_none()
     }
 
     fn exists(&self, key: &str) -> bool {
@@ -725,7 +733,7 @@ impl Resolvers {
             let from = Self::from(name);
             return match loader.resolve(from, s) {
                 Some(id) => Ok((PathBuf::from(id), None)),
-                None if self.loader.is_none() => stop!(Generic => format!(
+                None if self.files_forbidden() => stop!(Generic => format!(
                     "Module not found: {s:?}: no builtin module by that name, and without the files capability this engine can't require files"
                 ); span),
                 None => stop!(Generic => format!(
@@ -801,18 +809,12 @@ impl Resolvers {
     }
 }
 
-// Whether a require is being worked out on this thread
-pub(crate) fn in_require_context() -> bool {
-    REQUIRE_CONTEXTS.with(|x| !x.borrow().is_empty())
-}
-
-/// Whether requires are answered by a `ModuleLoader`, so that nothing about them is looked
-/// up on the disk.
-pub(crate) fn module_loader_in_use() -> bool {
+// Whether a require is being worked out on this thread and looks for files on the disk
+pub(crate) fn require_reads_disk() -> bool {
     REQUIRE_CONTEXTS.with(|x| {
         x.borrow()
             .last()
-            .is_some_and(|context| context.resolvers.loader().is_some())
+            .is_some_and(|context| context.resolvers.reads_disk())
     })
 }
 
@@ -976,7 +978,7 @@ impl ModuleManager {
 
     // An engine without the files capability has a loader that finds nothing
     pub(crate) fn reads_disk(&self) -> bool {
-        self.module_resolvers.loader().is_none()
+        self.module_resolvers.reads_disk()
     }
 
     // Add the module directly to the compiled module cache
@@ -2153,7 +2155,11 @@ pub struct CompiledModule {
     downstream: Vec<PathBuf>,
     downstream_builtins: Vec<PathBuf>,
 
-    pub(crate) compiled_ast: Option<ExprKind>,
+    compiled_ast: Option<ExprKind>,
+    // What inlining reads from `compiled_ast`, worked out the first time it's asked for
+    #[serde(skip)]
+    compiled_functions:
+        std::sync::OnceLock<Arc<crate::compiler::passes::analysis::ModuleFunctions>>,
     // The syntax-rules macros it defines. The rest of its macro map comes from the prelude
     #[serde(default)]
     own_macros: FxHashSet<InternedString>,
@@ -3041,6 +3047,7 @@ impl CompiledModule {
             downstream,
             downstream_builtins,
             compiled_ast: None,
+            compiled_functions: Default::default(),
             own_macros: FxHashSet::default(),
             reexports: Vec::new(),
         }
@@ -3104,6 +3111,19 @@ impl CompiledModule {
 
     pub fn get_compiled_ast(&self) -> &Option<ExprKind> {
         &self.compiled_ast
+    }
+
+    pub(crate) fn replace_compiled_ast(&mut self, ast: Option<ExprKind>) -> Option<ExprKind> {
+        self.compiled_functions = Default::default();
+        core::mem::replace(&mut self.compiled_ast, ast)
+    }
+
+    pub(crate) fn compiled_functions(&self) -> &crate::compiler::passes::analysis::ModuleFunctions {
+        self.compiled_functions.get_or_init(|| {
+            Arc::new(crate::compiler::passes::analysis::ModuleFunctions::of(
+                self.compiled_ast.as_ref(),
+            ))
+        })
     }
 
     pub fn get_macros(&self) -> Arc<FxHashMap<InternedString, SteelMacro>> {
