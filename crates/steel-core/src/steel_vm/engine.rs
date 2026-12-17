@@ -2856,6 +2856,33 @@ fn test_raw_engine() {
 }
 
 #[test]
+fn test_set_on_global_is_seen_by_closures_compiled_earlier() {
+    // Each `run` is its own compilation unit. Constant evaluation used to inline a
+    // top-level `(define n 0)` into every closure compiled alongside it, so a later
+    // `set!` changed the global but not what those closures returned.
+    let mut engine = Engine::new();
+    engine.run("(define n 0) (define (get-n) n)").unwrap();
+    engine.run("(set! n 5)").unwrap();
+
+    assert_eq!(engine.run("n").unwrap()[0], SteelVal::IntV(5));
+    assert_eq!(engine.run("(get-n)").unwrap()[0], SteelVal::IntV(5));
+
+    // The same holds for functions: callers compiled alongside a top-level define must
+    // not have its body inlined, or a later `set!` of it is invisible to them.
+    engine
+        .run("(define (f x) (+ x 1)) (define (g) (f 1))")
+        .unwrap();
+    engine.run("(set! f (lambda (x) (* x 10)))").unwrap();
+    assert_eq!(engine.run("(g)").unwrap()[0], SteelVal::IntV(10));
+
+    // Local bindings are still folded: every mutation of a local is in scope.
+    let local = engine
+        .run("(define (local-constant) (let ([k 3]) (+ k 1))) (local-constant)")
+        .unwrap();
+    assert_eq!(local.last(), Some(&SteelVal::IntV(4)));
+}
+
+#[test]
 fn test_required_macro_expands_inside_let_body() {
     let mut engine = Engine::new();
     engine.register_steel_module(
@@ -2985,6 +3012,33 @@ mod resolver_tests {
         fn names(&self) -> Vec<String> {
             self.0.keys().cloned().collect()
         }
+    }
+
+    fn run_after_set(define: &'static str, set: &'static str, call: &'static str) -> String {
+        let mut engine = Engine::new();
+        engine.compile_and_run_raw_program(define).unwrap();
+        engine.compile_and_run_raw_program(set).unwrap();
+        engine.compile_and_run_raw_program(call).unwrap()[0].to_string()
+    }
+
+    #[test]
+    fn later_set_reaches_definitions_in_begin() {
+        let result = run_after_set(
+            "(begin (define x 5) (define (f) 'orig) (begin (define (g) (list (f) x))))",
+            "(set! x 6) (set! f (lambda () 'new))",
+            "(g)",
+        );
+        assert_eq!(result, "(new 6)");
+    }
+
+    #[test]
+    fn later_set_reaches_self_tail_calls() {
+        let result = run_after_set(
+            "(define calls 0) (define (f n) (if (= n 0) calls (f (- n 1))))",
+            "(define old-f f) (set! f (lambda (n) (set! calls (+ calls 1)) (old-f n)))",
+            "(f 3)",
+        );
+        assert_eq!(result, "4");
     }
 
     impl Default for ModuleContainer {
