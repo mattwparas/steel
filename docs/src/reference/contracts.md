@@ -84,3 +84,43 @@ Perhaps a more nuanced case:
 
 ((accept) "test") ;; contract violation 10.2 satisfies number? but _not_ int?
 ```
+## Dependent contracts
+
+With `->i`, the contract on an argument or on the result can depend on the other
+arguments. Each argument has a name, and a contract that uses other arguments
+lists them first:
+
+```scheme
+(define/contract (vector-at v i)
+    (->i ([v vector?]
+          [i (v) (and/c int? (</c (vector-length v)))])
+         [result any/c])
+    (vector-ref v i))
+
+(vector-at (vector 1 2 3) 2) ;; => 3
+(vector-at (vector 1 2 3) 3) ;; contract violation, 3 is not less than 3
+```
+
+Arguments are checked in an order that lets each contract see the arguments it
+names, so a contract can depend on an argument that comes later. A contract
+that names no arguments is made once, and one that does is made again for each
+call.
+
+The result is written the same way, or as `any` to leave it unchecked.
+`#:pre` and `#:post` are conditions on the call as a whole, and `#:post` can
+also name the result. `#:rest` is a contract on the list of extra arguments:
+
+```scheme
+(define/contract (clamp low high x)
+    (->i ([low number?] [high number?] [x number?])
+         #:pre (low high) (<= low high)
+         [result (low high) (and/c (>=/c low) (<=/c high))])
+    (min high (max low x)))
+
+(define/contract (sum-of-at-least n . xs)
+    (->i ([n int?])
+         #:rest [xs (n) (lambda (given) (>= (length given) n))]
+         [result number?]
+         #:post (xs result) (>= result (length xs)))
+    (apply + xs))
+```

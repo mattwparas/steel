@@ -149,3 +149,39 @@ fn violations_point_at_the_call() {
         );
     }
 }
+
+const DEPENDENT_MODULE: &str = r#"
+(provide (contract/out vector-at (->i ([v vector?] [i (v) (</c (vector-length v))]) [result any/c]))
+         through-define)
+
+(define (vector-at v i) (vector-ref v i))
+
+(define/contract (through-define low high)
+  (->i ([low int?] [high (low) (>=/c low)]) [result (low high) (>=/c (- high low))])
+  (- high low 1))
+"#;
+
+#[test]
+fn dependent_contracts_check_at_module_boundaries() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("checked".to_owned(), DEPENDENT_MODULE.to_owned());
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"(require "checked")
+               (vector-at (vector 'a 'b) 1)"#
+        )
+        .to_string(),
+        "b"
+    );
+
+    let domain = error_message(&mut engine, "(vector-at (vector 'a 'b) 2)");
+    assert!(
+        domain.contains("domain position: 1") && domain.contains("blaming  vector-at"),
+        "{domain}"
+    );
+    let argument = error_message(&mut engine, "(through-define 3 2)");
+    assert!(argument.contains("domain position: 1"), "{argument}");
+    let range = error_message(&mut engine, "(through-define 1 2)");
+    assert!(range.contains("range position"), "{range}");
+}

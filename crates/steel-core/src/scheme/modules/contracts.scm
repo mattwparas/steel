@@ -19,6 +19,9 @@
          #%contract-attach
          (for-syntax ->/c)
          (for-syntax ->*/c)
+         (for-syntax ->i)
+         make-dependent-function/c
+         DependentContract?
          (for-syntax define/contract))
 
 (require-builtin steel/base)
@@ -38,10 +41,19 @@
 (struct FunctionContract (pre-conditions post-condition contract-attachment-location parents rest)
   #:printer (lambda (obj printer-function) (printer-function (contract->string obj))))
 
-(struct DependentPair (argument-name arguments thunk thunk-name))
+;; A named piece of an `->i` contract, with `text` being the contract as
+;; written. When `dependencies` is #f, `contract` is the contract. Otherwise
+;; it is a function from the values named in `dependencies` to the contract,
+;; and `positions` says where those values are among the checked ones.
+(struct DependentPart (name dependencies contract text positions))
 
-(struct DependentContract
-        (arg-positions pre-conditions post-condition contract-attachment-location parent))
+;; A function contract made with `->i`. `domain` is the list of parts for the
+;; arguments, `rest` the part for the list of extra arguments, and `range` the
+;; part for the result. `pre` and `post` are parts whose function says whether
+;; the call is allowed. Any of the last four can be #f. `order` lists the
+;; positions of the arguments in the order to check them.
+(struct DependentContract (domain rest pre range post order contract-attachment-location)
+  #:printer (lambda (obj printer-function) (printer-function (contract->string obj))))
 
 ;; TODO: Raise error with contract violation directly attached, if possible
 ;;
@@ -74,7 +86,35 @@
                                   (into-list)))
                 (contract->string (FunctionContract-post-condition contract))
                 ")")]
+    [(DependentContract? contract) (to-string (dependent-contract->datum contract))]
     [else (error! "Unexpected value found in contract:" contract)]))
+
+(define (dependent-part->datum part)
+  (if (DependentPart-dependencies part)
+      (list (DependentPart-name part) (DependentPart-dependencies part) (DependentPart-text part))
+      (list (DependentPart-name part) (DependentPart-text part))))
+
+(define (dependent-condition->datum keyword part)
+  (if part
+      (list keyword (DependentPart-dependencies part) (DependentPart-text part))
+      '()))
+
+;; The contract as it was written
+(define (dependent-contract->datum contract)
+  (append (list '->i (map dependent-part->datum (DependentContract-domain contract)))
+          (if (DependentContract-rest contract)
+              (list '#:rest (dependent-part->datum (DependentContract-rest contract)))
+              '())
+          (dependent-condition->datum '#:pre (DependentContract-pre contract))
+          (list (if (DependentContract-range contract)
+                    (dependent-part->datum (DependentContract-range contract))
+                    'any))
+          (dependent-condition->datum '#:post (DependentContract-post contract))))
+
+(define (contract-attachment-location contract)
+  (if (DependentContract? contract)
+      (DependentContract-contract-attachment-location contract)
+      (FunctionContract-contract-attachment-location contract)))
 
 ;; Given a list, splits off the last argument, returns as a pair
 (define (split-last lst)
@@ -181,9 +221,10 @@
                             (ContractViolation-error-message result)
                             ", blaming "
                             (ContractAttachmentLocation-name
-                             (FunctionContract-contract-attachment-location self-contract))
+                             (contract-attachment-location self-contract))
                             "(callsite)")
            arg))]
+    [(DependentContract? contract) (bind/c contract arg name span)]
     [(FunctionContract? contract)
      (if (ContractedFunction? arg)
          (let ([pre-parent (ContractedFunction-contract arg)])
@@ -242,19 +283,23 @@
             0)))
 
 (define (check-output output contract name span)
+  (check-result output (FunctionContract-post-condition contract) contract name span))
 
-  (let ([self-contract contract]
-        [self-contract-attachment-location (FunctionContract-contract-attachment-location contract)]
-        [contract (FunctionContract-post-condition contract)])
+;; Checks `output`, the result of a function under `self-contract`, against `contract`.
+(define (check-result output contract self-contract name span)
+
+  (let ([self-contract-attachment-location (contract-attachment-location self-contract)])
 
     (cond
+      [(DependentContract? contract) (bind/c contract output name span)]
       [(FlatContract? contract)
 
        (let ([result (apply-flat-contract contract output)])
          (if (ContractViolation? result)
              (let ([blame-location (if (void? self-contract-attachment-location)
                                        name
-                                       self-contract-attachment-location)])
+                                       (ContractAttachmentLocation-name
+                                        self-contract-attachment-location))])
 
                (cond
                  [(void? blame-location)
@@ -424,6 +469,11 @@
   (attach-contract-struct! function (get-contract-struct contracted)))
 
 (define (bind/c contract function name . span)
+  (if (DependentContract? contract)
+      (dependent-checked-function contract function name span)
+      (apply bind-function-contract contract function name span)))
+
+(define (bind-function-contract contract function name . span)
   (define post-condition (FunctionContract-post-condition contract))
   (define arity (length (FunctionContract-pre-conditions contract)))
 
@@ -433,6 +483,7 @@
           (mapping (lambda (c)
                      (cond
                        [(FlatContract? c) c]
+                       [(DependentContract? c) c]
                        [(FunctionContract? c)
                         (FunctionContract (FunctionContract-pre-conditions c)
                                           (FunctionContract-post-condition c)
@@ -445,6 +496,7 @@
         [updated-postcondition
          (cond
            [(FlatContract? post-condition) post-condition]
+           [(DependentContract? post-condition) post-condition]
            [(FunctionContract? post-condition)
 
             (FunctionContract (FunctionContract-pre-conditions post-condition)
@@ -540,6 +592,7 @@
   (cond
     [(FlatContract? contract) contract]
     [(FunctionContract? contract) contract]
+    [(DependentContract? contract) contract]
     [else (FlatContract contract name)]))
 
 (define-syntax ->/c
@@ -562,6 +615,243 @@
   (syntax-rules ()
     [(->*/c (pre ...) #:rest rest post)
      (make-rest-function/c (list (make/c pre 'pre) ...) (make/c rest 'rest) (make/c post 'post))]))
+
+;; The position of `name` in `names`, counting from `position`
+(define (position-of-name name names position)
+  (cond
+    [(null? names) #f]
+    [(equal? name (car names)) position]
+    [else (position-of-name name (cdr names) (+ position 1))]))
+
+;; `part` with the positions of its dependencies in `names` filled in
+(define (dependent-part-with-positions part names)
+  (if (and part (DependentPart-dependencies part))
+      (DependentPart
+       (DependentPart-name part)
+       (DependentPart-dependencies part)
+       (DependentPart-contract part)
+       (DependentPart-text part)
+       (map (lambda (dependency)
+              (or (position-of-name dependency names 0)
+                  (error! "->i:" (DependentPart-name part) "depends on" dependency "which it cannot")))
+            (DependentPart-dependencies part)))
+      part))
+
+(define (all-members? items lst)
+  (or (null? items) (and (member (car items) lst) (all-members? (cdr items) lst))))
+
+;; Orders the positions of `parts` so that each comes after the ones it
+;; depends on. `waiting` pairs a position with its part.
+(define (dependent-checking-order waiting checked)
+  (if (null? waiting)
+      (reverse checked)
+      (let ([ready (filter (lambda (entry)
+                             (all-members? (or (DependentPart-positions (cdr entry)) '()) checked))
+                           waiting)])
+        (when (null? ready)
+          (error! "->i: these arguments depend on each other:"
+                  (map (lambda (entry) (DependentPart-name (cdr entry))) waiting)))
+        (dependent-checking-order
+         (filter (lambda (entry) (not (member (car entry) (map car ready)))) waiting)
+         (append (reverse (map car ready)) checked)))))
+
+;;@doc
+;; Creates the contract `->i` stands for, from its parts.
+(define (make-dependent-function/c domain rest pre result post)
+  (define argument-names
+    (append (map DependentPart-name domain)
+            (if rest
+                (list (DependentPart-name rest))
+                '())))
+  ;; The result is kept after the arguments and the list of extra ones
+  (define result-names
+    (append (map DependentPart-name domain)
+            (list (and rest (DependentPart-name rest)) (and result (DependentPart-name result)))))
+  (define arguments
+    (map (lambda (part) (dependent-part-with-positions part argument-names))
+         (if rest
+             (append domain (list rest))
+             domain)))
+  (define fixed (length domain))
+  (DependentContract (take arguments fixed)
+                     (and rest (list-ref arguments fixed))
+                     (dependent-part-with-positions pre argument-names)
+                     (dependent-part-with-positions result argument-names)
+                     (dependent-part-with-positions post result-names)
+                     (dependent-checking-order (map cons (range 0 (length arguments)) arguments) '())
+                     void))
+
+;; The contract or condition of `part`, given the values checked so far
+(define (dependent-part-value part checked)
+  (if (DependentPart-positions part)
+      (apply (DependentPart-contract part)
+             (map (lambda (position) (vector-ref checked position)) (DependentPart-positions part)))
+      (DependentPart-contract part)))
+
+(define (checked-arguments checked position arguments)
+  (if (< position 0)
+      arguments
+      (checked-arguments checked (- position 1) (cons (vector-ref checked position) arguments))))
+
+(define (apply-dependent-contract contract name function arguments span)
+  (define domain (DependentContract-domain contract))
+  (define rest (DependentContract-rest contract))
+  (define pre (DependentContract-pre contract))
+  (define range (DependentContract-range contract))
+  (define post (DependentContract-post contract))
+  (define fixed (length domain))
+
+  (unless (if rest
+              (>= (length arguments) fixed)
+              (equal? (length arguments) fixed))
+    (error-with-span span
+                     "Arity mismatch, function expected "
+                     (if rest
+                         (to-string "at least" fixed)
+                         fixed)
+                     "Found: "
+                     (length arguments)))
+
+  ;; The arguments, then the list of extra ones, then the result
+  (define checked (make-vector (+ fixed 2) '()))
+  (define (fill-arguments! position arguments)
+    (if (= position fixed)
+        (vector-set! checked fixed arguments)
+        (begin
+          (vector-set! checked position (car arguments))
+          (fill-arguments! (+ position 1) (cdr arguments)))))
+  (fill-arguments! 0 arguments)
+
+  (for-each (lambda (position)
+              (vector-set! checked
+                           position
+                           (test-arg (dependent-part-value (if (= position fixed)
+                                                               rest
+                                                               (list-ref domain position))
+                                                           checked)
+                                     (vector-ref checked position)
+                                     span
+                                     name
+                                     contract
+                                     position)))
+            (DependentContract-order contract))
+
+  (when (and pre (not (dependent-part-value pre checked)))
+    (error-with-span span
+                     "This function call broke the #:pre condition of the contract: "
+                     (contract->string contract)
+                     ", blaming "
+                     name
+                     "(callsite)"))
+
+  (let ([output (apply function (checked-arguments checked (- fixed 1) (vector-ref checked fixed)))])
+    (let ([result (if range
+                      (check-result output (dependent-part-value range checked) contract name span)
+                      output)])
+      (vector-set! checked (+ fixed 1) result)
+      (when (and post (not (dependent-part-value post checked)))
+        (error-with-span span
+                         "This function call broke the #:post condition of the contract: "
+                         (contract->string contract)
+                         "blaming: "
+                         name))
+      result)))
+
+(define (dependent-checked-function contract function name span)
+  (let ([attached (DependentContract (DependentContract-domain contract)
+                                     (DependentContract-rest contract)
+                                     (DependentContract-pre contract)
+                                     (DependentContract-range contract)
+                                     (DependentContract-post contract)
+                                     (DependentContract-order contract)
+                                     (ContractAttachmentLocation 'TOPLEVEL name))])
+    (let ([checked-function
+           (lambda args (apply-dependent-contract attached name function args (call-span span)))])
+      (attach-contract-struct! checked-function attached)
+      checked-function)))
+
+(define-syntax dependent-part
+  (syntax-rules ()
+    [(_ [name (dependency ...) contract])
+     (DependentPart 'name
+                    '(dependency ...)
+                    (lambda (dependency ...) (make/c contract 'contract))
+                    'contract
+                    #f)]
+    [(_ [name contract]) (DependentPart 'name #f (make/c contract 'contract) 'contract #f)]))
+
+(define-syntax dependent-range
+  (syntax-rules (any)
+    [(_ any) #f]
+    [(_ range) (dependent-part range)]))
+
+(define-syntax dependent-condition
+  (syntax-rules ()
+    [(_ name (dependency ...) condition)
+     (DependentPart 'name '(dependency ...) (lambda (dependency ...) condition) 'condition #f)]))
+
+(define-syntax dependent-contract-after-arguments
+  (syntax-rules ()
+    [(_ domain rest #:pre pre-dependencies pre range #:post post-dependencies post)
+     (make-dependent-function/c domain
+                                rest
+                                (dependent-condition pre pre-dependencies pre)
+                                (dependent-range range)
+                                (dependent-condition post post-dependencies post))]
+    [(_ domain rest #:pre pre-dependencies pre range)
+     (make-dependent-function/c domain
+                                rest
+                                (dependent-condition pre pre-dependencies pre)
+                                (dependent-range range)
+                                #f)]
+    [(_ domain rest range #:post post-dependencies post)
+     (make-dependent-function/c domain
+                                rest
+                                #f
+                                (dependent-range range)
+                                (dependent-condition post post-dependencies post))]
+    [(_ domain rest range) (make-dependent-function/c domain rest #f (dependent-range range) #f)]))
+
+;;@doc
+;; Syntax:
+;; A contract for a function where the contract on an argument or on the
+;; result can depend on the other arguments. Each argument is `[name contract]`,
+;; or `[name (other ...) contract]` when the contract uses the arguments named
+;; `other ...`. The result is written the same way, or as `any` to leave it
+;; unchecked.
+;;
+;; `#:rest` is a contract on the list of extra arguments. `#:pre` and `#:post`
+;; are conditions on the call as a whole, and `#:post` can name the result.
+;;
+;; ```scheme
+;; (->i ([name contract] ...)
+;;      #:rest [name contract]
+;;      #:pre (name ...) condition
+;;      [name contract]
+;;      #:post (name ...) condition)
+;; ```
+;;
+;; # Examples
+;;
+;; ```scheme
+;; (define/contract (vector-at v i)
+;;   (->i ([v vector?] [i (v) (and/c int? (</c (vector-length v)))]) [result any/c])
+;;   (vector-ref v i))
+;;
+;; (define/contract (clamp low high x)
+;;   (->i ([low number?] [high number?] [x number?])
+;;        #:pre (low high) (<= low high)
+;;        [result (low high) (and/c (>=/c low) (<=/c high))])
+;;   (min high (max low x)))
+;; ```
+(define-syntax ->i
+  (syntax-rules ()
+    [(_ (domain ...) #:rest rest after ...)
+     (dependent-contract-after-arguments (list (dependent-part domain) ...)
+                                         (dependent-part rest)
+                                         after ...)]
+    [(_ (domain ...) after ...)
+     (dependent-contract-after-arguments (list (dependent-part domain) ...) #f after ...)]))
 
 ;;@doc
 ;; Syntax:
@@ -730,6 +1020,7 @@
   (cond
     [(FlatContract? predicate-or-contract) #t]
     [(FunctionContract? predicate-or-contract) #t]
+    [(DependentContract? predicate-or-contract) #t]
     [(function? predicate-or-contract)
      (or (equal? (arity? predicate-or-contract) 1)
          (hashset-contains? combinators predicate-or-contract))]
