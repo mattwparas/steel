@@ -1656,6 +1656,7 @@ fn ord_internal(
 /// ```
 #[steel_derive::native(
     name = ">",
+    constant = true,
     arity = AtLeast(1),
     returns = Bool,
     args(Number, rest = Any)
@@ -1682,6 +1683,7 @@ pub fn greater_than(args: &[SteelVal]) -> Result<SteelVal> {
 /// ```
 #[steel_derive::native(
     name = ">=",
+    constant = true,
     arity = AtLeast(1),
     returns = Bool,
     args(Number, rest = Any)
@@ -1710,6 +1712,7 @@ pub fn greater_than_equal(args: &[SteelVal]) -> Result<SteelVal> {
 /// ```
 #[steel_derive::native(
     name = "<",
+    constant = true,
     arity = AtLeast(1),
     returns = Bool,
     args(Number, rest = Any)
@@ -1736,6 +1739,7 @@ pub fn less_than(args: &[SteelVal]) -> Result<SteelVal> {
 /// ```
 #[steel_derive::native(
     name = "<=",
+    constant = true,
     arity = AtLeast(1),
     returns = Bool,
     args(Number, rest = Any)

@@ -1687,6 +1687,15 @@ impl Engine {
     //         .cache_modules();
     // }
 
+    /// Makes a call that is known to break a contract an error when it is
+    /// compiled, not when it runs. This finds calls of functions a module
+    /// provides with `contract/out`, made from another module with arguments
+    /// the compiler can work the contract out for.
+    pub fn check_contracts_when_compiling(&mut self) -> &mut Self {
+        self.virtual_machine.compiler.write().check_contracts = true;
+        self
+    }
+
     /// Turn contracts on in the VM
     pub fn with_contracts(&mut self, contracts: bool) -> &mut Self {
         self.virtual_machine.with_contracts(contracts);

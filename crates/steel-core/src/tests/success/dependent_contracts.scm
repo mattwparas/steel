@@ -23,7 +23,7 @@
 (assert-violation! "domain position: 1" (lambda () (vector-at (vector 'a 'b 'c) 3)))
 (assert-violation! "blaming  vector-at" (lambda () (vector-at (vector 'a 'b 'c) 3)))
 (assert-violation! "domain position: 0" (lambda () (vector-at '(a b c) 0)))
-(assert-violation! "Arity mismatch" (lambda () (vector-at (vector 'a))))
+(assert-violation! "expected 2 arguments" (lambda () (vector-at (vector 'a))))
 
 ;; And the ones after it
 (define/contract (below limit-first? x limit)
@@ -135,6 +135,104 @@
 (assert-equal! 'b ((make-ref (vector 'a 'b)) 1))
 (assert-violation! "domain position: 0" (lambda () ((make-ref (vector 'a 'b)) 2)))
 
+;; A function with no arguments, and a contract on an argument that turns out
+;; to be a function contract
+(define/contract (always-one)
+  (->i () [result int?])
+  1)
+
+(assert-equal! 1 (always-one))
+
+(define/contract (call-below n f)
+  (->i ([n int?] [f (n) (->/c (</c n) any/c)]) #:pre (n) (> n 0) any)
+  (list (f (- n 1)) (with-handler (lambda (e) 'refused) (f n))))
+
+(assert-equal! '(4 refused) (call-below 5 (lambda (x) x)))
+(assert-violation! "#:pre condition" (lambda () (call-below 0 (lambda (x) x))))
+
+;; Optional arguments. One that is left out is not checked, the function
+;; uses its own default, and contracts that depend on it can tell.
+(define/contract (pad s [width 5] [fill #\space])
+  (->i ([s string?])
+       ([width (s) (>=/c (string-length s))]
+        [fill (width)
+              (if (unsupplied-arg? width)
+                  (lambda (_) #f)
+                  char?)])
+       [result (s width) list?])
+  (list s width fill))
+
+(assert-equal! '("ab" 5 #\space) (pad "ab"))
+(assert-equal! '("ab" 7 #\space) (pad "ab" 7))
+(assert-equal! '("ab" 7 #\x) (pad "ab" 7 #\x))
+(assert-violation! "domain position: 1" (lambda () (pad "ab" 1)))
+(assert-violation! "domain position: 2" (lambda () (pad "ab" 7 "x")))
+(assert-violation! "Arity mismatch" (lambda () (pad "ab" 7 #\x 9)))
+(assert-violation! "Arity mismatch" (lambda () (pad)))
+
+;; Arguments given by keyword, required and optional
+(define/contract (clamp-to x #:low low #:high [high 100])
+  (->i ([x number?] #:low [low number?]) (#:high [high (low) (>=/c low)]) [result (low) (>=/c low)])
+  (min high (max low x)))
+
+(assert-equal! 10 (clamp-to 5 #:low 10))
+(assert-equal! 100 (clamp-to 500 #:low 10))
+(assert-equal! 20 (clamp-to 500 #:high 20 #:low 10))
+(assert-equal! 20 (clamp-to #:low 10 500 #:high 20))
+(assert-violation! "domain position: #:high" (lambda () (clamp-to 500 #:high 2 #:low 10)))
+(assert-violation! "domain position: #:low" (lambda () (clamp-to 500 #:low "ten")))
+(assert-violation! "missing the argument #:low" (lambda () (clamp-to 500)))
+(assert-violation! "does not expect an argument with given keyword: #:other"
+                   (lambda () (clamp-to 500 #:low 1 #:other 3)))
+(assert-violation! "Arity mismatch" (lambda () (clamp-to 500 600 #:low 1)))
+
+(define/contract (tagged #:tag tag . items)
+  (->i (#:tag [tag symbol?]) #:rest [items (tag) (listof int?)] [result (items) (lambda (l) (= (length l) (+ 1 (length items))))])
+  (cons tag items))
+
+(assert-equal! '(t 1 2) (tagged 1 #:tag 't 2))
+(assert-violation! "domain position: 0" (lambda () (tagged 1 "two" #:tag 't)))
+
+;; Who is blamed. The caller for an argument, the function for its result.
+(assert-violation! "blaming  clamp-to (callsite)" (lambda () (clamp-to "x" #:low 1)))
+(assert-violation! "blaming:  wrong-clamp" (lambda () (wrong-clamp 0 10 5)))
+
+;; The contract, when it is the one that calls an argument wrongly
+(define/contract (misusing-contract f x)
+  (->i ([f (->/c int? int?)]
+        [x (f)
+           (begin
+             (f "not an int")
+             int?)])
+       any)
+  (f x))
+
+(assert-violation! "blaming  the contract on misusing-contract"
+                   (lambda () (misusing-contract (lambda (x) x) 1)))
+
+;; The caller, when the function it passed returns the wrong thing
+(define/contract (trusting f x)
+  (->i ([f (->/c int? int?)] [x int?]) any)
+  (f x))
+
+(assert-violation! "blaming:  trusting (callsite)" (lambda () (trusting (lambda (x) "one") 1)))
+
+;; And the function, when it calls an argument wrongly
+(define/contract (misusing-function f x)
+  (->i ([f (->/c int? int?)] [x int?]) any)
+  (f "not an int"))
+
+(define misuse (violation (lambda () (misusing-function (lambda (x) x) 1))))
+(assert-equal! #t (string-contains? misuse "blaming  misusing-function"))
+(assert-equal! #f (string-contains? misuse "(callsite)"))
+
+;; The same holds for functions under `->/c`
+(define/contract (plain-trusting f)
+  (->/c (->/c int? int?) any/c)
+  (f 1))
+
+(assert-violation! "blaming:  plain-trusting (callsite)" (lambda () (plain-trusting (lambda (x) "one"))))
+
 ;; Contracts that cannot be checked in any order, or that name something
 ;; that is not an argument, are refused when they are made
 (assert-violation! "depend on each other" (lambda () (->i ([a (b) int?] [b (a) int?]) any)))
@@ -150,3 +248,6 @@
  (contract->string (get-contract-struct clamp)))
 (assert-equal! "(->i ((n int?)) #:rest (xs () list?) any #:post (n) (> n 0))"
                (contract->string (->i ([n int?]) #:rest [xs () list?] any #:post (n) (> n 0))))
+(assert-equal!
+ "(->i ((x number?) #:low (low number?)) (#:high (high (low) (>=/c low))) (result (low) (>=/c low)))"
+ (contract->string (get-contract-struct clamp-to)))

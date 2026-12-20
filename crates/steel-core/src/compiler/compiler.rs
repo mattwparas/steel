@@ -444,6 +444,8 @@ pub struct Compiler {
     // Whether the jit compiles this engine's functions. Off for the engines
     // macros run in (`Engine::new_kernel`, `Kernel`).
     pub(crate) jit: bool,
+    // Whether a call known to break a contract is an error when it's compiled
+    pub(crate) check_contracts: bool,
     // Whether code is compiled for a debugger (`Engine::set_debugging`):
     // without the optimisations that hide variables, values and frames
     pub(crate) debug: bool,
@@ -787,6 +789,7 @@ impl Compiler {
             module_keeps: _,
             learned_constants: _,
             jit: _,
+            check_contracts: _,
             debug: _,
             debug_info: _,
             shadowed_variable_renamer,
@@ -1045,6 +1048,7 @@ impl Compiler {
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
             jit: true,
+            check_contracts: crate::config::config().check_contracts,
             debug: false,
             debug_info: FxHashMap::default(),
         }
@@ -1090,6 +1094,7 @@ impl Compiler {
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
             jit: true,
+            check_contracts: crate::config::config().check_contracts,
             debug: false,
             debug_info: FxHashMap::default(),
         }
@@ -2506,6 +2511,13 @@ impl Compiler {
 
         self.analysis = semantic.into_analysis();
         self.analysis.shrink_capacity();
+
+        if self.check_contracts {
+            let violations = super::passes::contracts::proven_violations(&expanded_statements);
+            if let Some(violation) = violations.into_iter().next() {
+                stop!(ContractViolation => violation.message; violation.span)
+            }
+        }
 
         let expanded_statements =
             self.steel_pass_point("before-code-generation", expanded_statements)?;

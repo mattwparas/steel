@@ -335,6 +335,9 @@ steel_config! {
 
     /// Inline across module boundaries.
     module_inline: bool = true, "STEEL_MODULE_INLINE";
+    /// Make a call that is known to break a contract an error when it is
+    /// compiled. `Engine::check_contracts_when_compiling` turns it on for one engine.
+    check_contracts: bool = false, "STEEL_CHECK_CONTRACTS";
     /// Lift closures into top level functions.
     closure_lifting: bool = true, "STEEL_CLOSURE_LIFTING";
     /// Run the passes after expansion once per newly compiled module, then once

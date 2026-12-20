@@ -124,3 +124,60 @@ also name the result. `#:rest` is a contract on the list of extra arguments:
          #:post (xs result) (>= result (length xs)))
     (apply + xs))
 ```
+
+### Optional and keyword arguments
+
+An argument given by keyword has the keyword before it. Optional arguments go
+in a second list:
+
+```scheme
+(define/contract (clamp-to x #:low low #:high [high 100])
+    (->i ([x number?] #:low [low number?])
+         (#:high [high (low) (>=/c low)])
+         [result (low) (>=/c low)])
+    (min high (max low x)))
+
+(clamp-to 500 #:low 10)            ;; => 100
+(clamp-to 500 #:low 10 #:high 2)   ;; contract violation, 2 is less than 10
+```
+
+An optional argument that a call leaves out is not checked, and the function
+uses its own default. To a contract that depends on it, it is
+`the-unsupplied-arg`, which `unsupplied-arg?` recognizes.
+
+### Who is blamed
+
+A violation names who broke the contract:
+
+- the caller, written `name (callsite)`, for a bad argument or a broken `#:pre`
+- the function, for a bad result or a broken `#:post`
+- the contract, written `the contract on name`, when one of its own
+  expressions calls a function argument with something that argument's
+  contract does not allow
+
+When a function is passed as an argument, the two sides trade places: the
+function it was passed to is blamed for calling it wrongly, and the caller who
+passed it is blamed when it returns the wrong thing.
+
+## Checking contracts when compiling
+
+A function provided with `contract/out` has its checks inlined into the calls
+other modules make, when the contract is made of builtin predicates,
+comparisons like `(</c n)`, `and/c` and `or/c`, or is an `->i` of those
+without `#:rest`. A check on arguments the compiler knows is then decided
+when the call is compiled.
+
+By default a call that is known to break its contract still compiles, and
+raises when it runs. Setting `STEEL_CHECK_CONTRACTS=1`, or calling
+`Engine::check_contracts_when_compiling` from Rust, makes it an error when
+the module is compiled:
+
+```scheme
+;; lib.scm
+(provide (contract/out half (->/c (>/c 0) fixnum?)))
+(define (half x) (quotient x 2))
+
+;; main.scm
+(require "lib.scm")
+(define (unused) (half -4)) ;; error: this call always breaks the contract of half
+```
