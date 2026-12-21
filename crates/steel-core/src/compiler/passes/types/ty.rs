@@ -7,7 +7,14 @@ pub struct Ty {
     pub elements: TypeSet,
     /// The keys of a hash map in `kinds`, or `TOP` when unknown.
     pub keys: TypeSet,
+    /// Whether the numbers in `kinds` that are not fixnums are known to be
+    /// whole: a bignum, or a float with no fractional part. These are the
+    /// numbers `int?` accepts.
+    pub whole: bool,
 }
+
+/// The kinds of number `whole` describes.
+const NOT_FIXNUMS: TypeSet = TypeSet::FLOAT.with(TypeSet::OTHER_NUMBER);
 
 /// The kinds `elements` describe.
 const CONTAINERS: TypeSet = TypeSet::LIST
@@ -24,6 +31,11 @@ impl Ty {
     pub const FLOAT: Ty = Ty::kinds(TypeSet::FLOAT);
     pub const OTHER_NUMBER: Ty = Ty::kinds(TypeSet::OTHER_NUMBER);
     pub const NUMBER: Ty = Ty::kinds(TypeSet::NUMBER);
+    /// The numbers `int?` accepts.
+    pub const WHOLE: Ty = Ty {
+        whole: true,
+        ..Ty::kinds(TypeSet::NUMBER)
+    };
     pub const CHAR: Ty = Ty::kinds(TypeSet::CHAR);
     pub const STRING: Ty = Ty::kinds(TypeSet::STRING);
     pub const SYMBOL: Ty = Ty::kinds(TypeSet::SYMBOL);
@@ -45,6 +57,7 @@ impl Ty {
             kinds,
             elements: TypeSet::TOP,
             keys: TypeSet::TOP,
+            whole: false,
         }
     }
 
@@ -54,6 +67,7 @@ impl Ty {
             kinds,
             elements,
             keys,
+            whole: false,
         }
     }
 
@@ -85,12 +99,18 @@ impl Ty {
         })
     }
 
-    /// `elements` and `keys` only describe container kinds that are there.
+    /// Whether every number in this type is one `int?` accepts.
+    fn only_whole_numbers(self) -> bool {
+        self.whole || self.kinds.intersect(NOT_FIXNUMS).is_bottom()
+    }
+
+    /// `elements`, `keys` and `whole` only describe kinds that are there.
     /// Two types that differ only in what an absent container would hold are
     /// the same.
     fn normal(self) -> Ty {
         Ty {
             kinds: self.kinds,
+            whole: self.whole && !self.kinds.intersect(NOT_FIXNUMS).is_bottom(),
             elements: if self.kinds.intersect(CONTAINERS).is_bottom() {
                 TypeSet::BOTTOM
             } else {
@@ -110,6 +130,7 @@ impl Ty {
             kinds: a.kinds.union(b.kinds),
             elements: a.elements.union(b.elements),
             keys: a.keys.union(b.keys),
+            whole: a.only_whole_numbers() && b.only_whole_numbers(),
         }
         .normal()
     }
@@ -120,6 +141,7 @@ impl Ty {
             kinds: self.kinds.intersect(other.kinds),
             elements: self.elements.intersect(other.elements),
             keys: self.keys.intersect(other.keys),
+            whole: self.whole || other.whole,
         }
         .normal()
     }
@@ -144,7 +166,10 @@ impl Ty {
     /// Whether every value of `other` is a value of this type.
     pub fn contains(self, other: Ty) -> bool {
         let (a, b) = (self.normal(), other.normal());
-        a.kinds.contains(b.kinds) && a.elements.contains(b.elements) && a.keys.contains(b.keys)
+        a.kinds.contains(b.kinds)
+            && a.elements.contains(b.elements)
+            && a.keys.contains(b.keys)
+            && (!a.whole || b.only_whole_numbers())
     }
 
     /// Like [`TypeSet::show`], with what a container holds when that is known
@@ -152,6 +177,14 @@ impl Ty {
     /// `(hash string int)`.
     pub fn show(self, structs: &[String]) -> String {
         let ty = self.normal();
+        if ty.whole {
+            let rest = ty.kinds.without(TypeSet::NUMBER);
+            return if rest.is_bottom() {
+                "integer".to_string()
+            } else {
+                format!("integer | {}", rest.show(structs))
+            };
+        }
         let containers = ty.kinds.intersect(CONTAINERS);
         let precise = !ty.elements.is_top() && !ty.elements.is_bottom();
         let single = [

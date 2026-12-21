@@ -1687,13 +1687,24 @@ impl Engine {
     //         .cache_modules();
     // }
 
-    /// Makes a call that is known to break a contract an error when it is
-    /// compiled, not when it runs. This finds calls of functions a module
-    /// provides with `contract/out`, made from another module with arguments
-    /// the compiler can work the contract out for.
-    pub fn check_contracts_when_compiling(&mut self) -> &mut Self {
-        self.virtual_machine.compiler.write().check_contracts = true;
+    /// Sets what compiling does about a call that is known to break a
+    /// contract: nothing, a warning, or an error. This finds calls of
+    /// functions that modules define with a contract, made with arguments the
+    /// compiler can work the contract out for.
+    pub fn check_contracts_when_compiling(
+        &mut self,
+        checking: crate::config::ContractChecking,
+    ) -> &mut Self {
+        self.virtual_machine.compiler.write().check_contracts = checking;
         self
+    }
+
+    /// The calls known to break a contract that compiling has warned about
+    /// since this was last called.
+    pub fn take_contract_warnings(
+        &mut self,
+    ) -> Vec<crate::compiler::passes::contracts::ProvenViolation> {
+        core::mem::take(&mut self.virtual_machine.compiler.write().contract_warnings)
     }
 
     /// Turn contracts on in the VM

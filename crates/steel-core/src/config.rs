@@ -24,6 +24,27 @@ macro_rules! numeric_config_value {
 
 numeric_config_value!(usize, u64);
 
+/// What the compiler does about a call that is known to break a contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractChecking {
+    /// Nothing: the call fails when it runs
+    Off,
+    /// Prints a warning, and keeps it for `Engine::take_contract_warnings`
+    Warn,
+    /// Fails to compile
+    Error,
+}
+
+impl ConfigValue for ContractChecking {
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw.trim().to_ascii_lowercase().as_str() {
+            "warn" => ContractChecking::Warn,
+            "0" | "false" | "off" | "no" => ContractChecking::Off,
+            _ => ContractChecking::Error,
+        })
+    }
+}
+
 impl ConfigValue for String {
     fn parse(raw: &str) -> Option<Self> {
         Some(raw.to_string())
@@ -335,9 +356,21 @@ steel_config! {
 
     /// Inline across module boundaries.
     module_inline: bool = true, "STEEL_MODULE_INLINE";
-    /// Make a call that is known to break a contract an error when it is
-    /// compiled. `Engine::check_contracts_when_compiling` turns it on for one engine.
-    check_contracts: bool = false, "STEEL_CHECK_CONTRACTS";
+    /// What to do about a call that is known to break a contract when it is
+    /// compiled: `warn` prints it, and `error` or `1` stops the compile.
+    /// `Engine::check_contracts_when_compiling` sets it for one engine.
+    check_contracts: ContractChecking = ContractChecking::Warn, "STEEL_CHECK_CONTRACTS";
+    /// Use the types of the arguments to decide the checks of contracts that
+    /// are inlined into their callers.
+    decide_contract_checks: bool = true, "STEEL_DECIDE_CONTRACT_CHECKS";
+    /// Leave in the checks of contracts the compiler proved, and raise an
+    /// error that says so when one fails. For finding mistakes in the proofs.
+    verify_contract_proofs: bool = false, "STEEL_VERIFY_CONTRACT_PROOFS";
+    /// Take what a contract says of a value as known when deciding a check:
+    /// the result of a contracted call, its arguments once it has returned,
+    /// and the parameters of a contracted function. Off, this only finds
+    /// calls that break a contract.
+    trust_contract_facts: bool = false, "STEEL_TRUST_CONTRACT_FACTS";
     /// Lift closures into top level functions.
     closure_lifting: bool = true, "STEEL_CLOSURE_LIFTING";
     /// Run the passes after expansion once per newly compiled module, then once

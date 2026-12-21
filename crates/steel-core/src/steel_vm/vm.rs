@@ -6006,7 +6006,7 @@ impl<'a> VmCore<'a> {
                     // copy. They share the body, which the install patches and
                     // instances resolve the entry by.
                     if let Some(job) = background_job {
-                        jit::submit_background_job(job, &Gc::new(lambda.clone()));
+                        jit::submit_background_job_for_prototype(job, &lambda);
                     }
                     lambda
                 } else {

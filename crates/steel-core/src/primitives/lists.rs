@@ -457,7 +457,7 @@ pub fn new_const(args: &mut [SteelVal]) -> Result<SteelVal> {
 /// > (empty? (list 1 2 3 4 5)) ;; => #false
 /// > (empty? '()) ;; => #true
 /// ```
-#[steel_derive::function(name = "empty?", args(Any), raises = Never)]
+#[steel_derive::function(name = "empty?", constant = true, args(Any), raises = Never)]
 pub fn is_empty(list: &SteelVal) -> bool {
     list.list().map(|x| x.is_empty()).unwrap_or_default()
 }
@@ -473,7 +473,7 @@ pub fn is_empty(list: &SteelVal) -> bool {
 /// > (pair? '(10)) ;; => #true
 /// > (pair? '()) ;; => #false
 /// ```
-#[steel_derive::function(name = "pair?", args(Any), raises = Never)]
+#[steel_derive::function(name = "pair?", constant = true, args(Any), raises = Never)]
 pub fn pair(list: &SteelVal) -> bool {
     match list {
         SteelVal::ListV(l) => !l.is_empty(),

@@ -142,7 +142,7 @@ fn handle_new_start_closure(ctx: *mut VmCore, ip: usize, offset: usize) -> Steel
                     jit::jit_compile_lambda_deferred(ctx, constructed_lambda, None, None);
                 // Interned by value, as in `VmCore::handle_new_start_closure`.
                 if let Some(job) = background_job {
-                    jit::submit_background_job(job, &Gc::new(lambda.clone()));
+                    jit::submit_background_job_for_prototype(job, &lambda);
                 }
                 lambda
             } else {

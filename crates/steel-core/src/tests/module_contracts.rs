@@ -1,3 +1,5 @@
+use crate::compiler::passes::contracts::{ContractFacts, ProvenCalls};
+use crate::config::ContractChecking;
 use crate::steel_vm::engine::Engine;
 use crate::SteelVal;
 
@@ -51,12 +53,12 @@ fn contracts_at_module_boundaries_still_check() {
 
     let domain = error_message(&mut engine, r#"(add 1 "x")"#);
     assert!(
-        domain.contains("domain position: 1") && domain.contains("blaming  add"),
+        domain.contains("argument 2 is") && domain.contains("blaming the caller of add"),
         "{domain}"
     );
     let range = error_message(&mut engine, "(bad-result 1)");
     assert!(
-        range.contains("range position") && range.contains("string?"),
+        range.contains("the result is") && range.contains("string?"),
         "{range}"
     );
     let list = error_message(&mut engine, "(pair-up 'a 5)");
@@ -76,7 +78,7 @@ fn each_contracted_function_keeps_its_own_contract() {
                     (list add bad-result pair-up positive))"#
         )
         .to_string(),
-        r#"("(-> fixnum? fixnum? fixnum? )" "(-> fixnum? string? )" "(-> any/c list? any/c )" "(-> (>/c 0) fixnum? )")"#
+        r#"("(-> fixnum? fixnum? fixnum?)" "(-> fixnum? string?)" "(-> any/c list? any/c)" "(-> (>/c 0) fixnum?)")"#
     );
 }
 
@@ -115,11 +117,15 @@ fn type_contracts_are_inlined_into_callers() {
     assert!(use_body.contains("#%prim.fixnum?"), "{use_body}");
     let refined_body = definition(&program, "use-refined");
     assert!(refined_body.contains("#%prim.>"), "{refined_body}");
+    // `listof` is a call of the function that tests a list
     let total_body = definition(&program, "use-total");
-    assert!(!total_body.contains("#%prim."), "{total_body}");
+    assert!(
+        total_body.contains("#%prim.list?") || total_body.contains("total##contract-at"),
+        "{total_body}"
+    );
     assert!(program.contains("add##contracted"), "{program}");
     assert!(program.contains("positive##contracted"), "{program}");
-    assert!(!program.contains("total##contracted"), "{program}");
+    assert!(program.contains("total##contract-slow"), "{program}");
 
     // The argument check is gone, and the call is left or is known to fail
     let literal = definition(&program, "literal");
@@ -145,8 +151,9 @@ const BLAMED: &str = r#"
 (define (applied x) (list 1 (apply add (list x "y"))))
 "#;
 
-// A contract violation points at the call that broke it, whether the checks
-// were inlined into the caller or not.
+// A violation points at the call that broke the contract when the compiler
+// wrote the checks for that call. One it didn't, like a call through
+// `apply`, points at the contract.
 #[test]
 fn violations_point_at_the_call() {
     let mut engine = engine();
@@ -157,17 +164,84 @@ fn violations_point_at_the_call() {
             ("(inlined 1)", "add"),
             ("(refined -1)", "positive"),
             ("(result 1)", "bad-result"),
-            ("(applied 1)", "apply"),
+            ("(applied 1)", "->/c fixnum? fixnum? fixnum?"),
         ],
     );
 }
 
-// Each call raises, with the error pointing at the name given
+// A call the compiler wrote the checks for blames the module it is in
+#[test]
+fn violations_name_the_module_of_the_call() {
+    let mut engine = engine();
+    engine.register_steel_module("blamed".to_owned(), BLAMED.to_owned());
+    engine.run(r#"(require "blamed")"#.to_owned()).unwrap();
+    let known = error_message_of(&mut engine, "(inlined 1)");
+    assert!(known.contains("blaming the caller of add in blamed"), "{known}");
+    // A function used as a value blames the module that used it
+    let applied = error_message_of(&mut engine, "(applied 1)");
+    assert!(applied.ends_with("blaming the caller of add in blamed"), "{applied}");
+    // Code that is in no module has no name to give
+    engine.run(r#"(require "checked")"#.to_owned()).unwrap();
+    let unnamed = error_message_of(&mut engine, r#"(apply add (list 1 "y"))"#);
+    assert!(unnamed.ends_with("blaming the caller of add"), "{unnamed}");
+}
+
+const NON_EMPTY: &str = r#"
+(provide (contract/out total (->/c (non-empty-listof fixnum?) fixnum?)))
+(define (total xs) (apply + xs))
+"#;
+
+const NOT_WRITTEN_OUT: &str = r#"
+(require "non-empty")
+(require "checked")
+(provide listed extra early late)
+(define (listed x) (list 1 (total x)))
+(define (extra x) (list 1 (summed 1 x)))
+(define (early x) (list 1 (local-total x)))
+(define/contract (local-total xs)
+  (->/c (non-empty-listof fixnum?) fixnum?)
+  (apply + xs))
+(define (late x) (list 1 (local-total x)))
+"#;
+
+// A contract the compiler can't write out is checked by the function
+// `bind/c` made. A call of it by name goes to a copy that reports where the
+// call is. The copy is made before the code around the call runs, so a call
+// written before the function has its contract points at the contract.
+#[test]
+fn calls_of_contracts_not_written_out_point_at_the_call() {
+    let mut engine = dependent_engine();
+    engine.register_steel_module("non-empty".to_owned(), NON_EMPTY.to_owned());
+    engine.register_steel_module("blamed".to_owned(), NOT_WRITTEN_OUT.to_owned());
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"(require "blamed")
+               (list (listed '(1 2)) (extra 2) (early '(3)) (late '(4)))"#
+        )
+        .to_string(),
+        "((1 3) (1 3) (1 3) (1 4))"
+    );
+    assert_calls_blamed(
+        &mut engine,
+        &[
+            ("(listed 1)", "total"),
+            ("(extra 'x)", "summed"),
+            ("(late 1)", "local-total"),
+            ("(early 1)", "->/c (non-empty-listof fixnum?) fixnum?"),
+        ],
+    );
+    let known = error_message_of(&mut engine, "(listed 1)");
+    assert!(known.ends_with("blaming the caller of total in blamed"), "{known}");
+}
+
+// Each call raises, with the error pointing at the text given
 fn assert_calls_blamed(engine: &mut Engine, calls: &[(&str, &str)]) {
     for (call, blamed) in calls {
         let error = engine
             .run(format!("(require \"blamed\") {call}"))
             .expect_err(call);
+        assert_eq!(error.kind(), crate::rerrs::ErrorKind::ContractViolation, "{call}");
         let span = error
             .span()
             .unwrap_or_else(|| panic!("{call} raised without a span"));
@@ -198,6 +272,8 @@ const DEPENDENT_MODULE: &str = r#"
                                    any))
          (contract/out in-order (->i ([low number?] [high number?]) #:pre (low high) (<= low high) any))
          (contract/out limited-to-positive (->/c (>/c 0) any/c))
+         (contract/out sized (->i ([s string?]) [result (s) (>/c (string-length s))]))
+         (contract/out wide (->i ([a number?] [b number?] [c number?] #:d [d number?]) any))
          limits-made
          through-define)
 
@@ -211,6 +287,8 @@ const DEPENDENT_MODULE: &str = r#"
 (define (summed n . xs) (apply + n xs))
 (define (limited-to-positive x) (quotient x 2))
 (define (limits-made) made)
+(define (sized s) (string-length s))
+(define (wide a b c #:d d) (list a b c d))
 
 (define (vector-at v i) (vector-ref v i))
 (define (below x limit) (- limit x))
@@ -260,20 +338,20 @@ fn dependent_contracts_check_at_module_boundaries() {
         .is_err());
 
     for (call, expected) in [
-        ("(vector-at (vector 'a 'b) 2)", "domain position: 1"),
-        ("(vector-at (vector 'a 'b) 2)", "blaming  vector-at (callsite)"),
-        ("(vector-at '(a b) 0)", "domain position: 0"),
-        ("(below 3 3)", "domain position: 0"),
-        ("(below 3 'three)", "domain position: 1"),
+        ("(vector-at (vector 'a 'b) 2)", "argument 2 is"),
+        ("(vector-at (vector 'a 'b) 2)", "blaming the caller of vector-at"),
+        ("(vector-at '(a b) 0)", "argument 1 is"),
+        ("(below 3 3)", "argument 1 is"),
+        ("(below 3 'three)", "argument 2 is"),
         ("(ordered 5 2)", "#:pre condition"),
-        ("(ordered 0 2)", "range position"),
-        ("(ordered 0 2)", "blaming:  ordered"),
+        ("(ordered 0 2)", "the result is"),
+        ("(ordered 0 2)", "blaming ordered"),
         ("(ordered 1 2)", "#:post condition"),
-        ("(keyed 1 #:low 'four)", "domain position: #:low"),
-        ("(padded \"ab\" 1)", "domain position: 1"),
-        ("(padded \"ab\" #:fill 5)", "domain position: #:fill"),
-        ("(through-define 3 2)", "domain position: 1"),
-        ("(through-define 1 2)", "range position"),
+        ("(keyed 1 #:low 'four)", "argument #:low is"),
+        ("(padded \"ab\" 1)", "argument 2 is"),
+        ("(padded \"ab\" #:fill 5)", "argument #:fill is"),
+        ("(through-define 3 2)", "argument 2 is"),
+        ("(through-define 1 2)", "the result is"),
     ] {
         let message = error_message(&mut engine, call);
         assert!(message.contains(expected), "{call}: {message}");
@@ -339,7 +417,7 @@ fn dependent_contracts_are_inlined_into_callers() {
     assert!(!summed.contains("#%prim."), "{summed}");
     assert!(program.contains("vector-at##contracted"), "{program}");
     assert!(program.contains("padded##contracted"), "{program}");
-    assert!(!program.contains("summed##contracted"), "{program}");
+    assert!(!program.contains("summed##contract-slow"), "{program}");
 }
 
 const DEPENDENT_BLAMED: &str = r#"
@@ -368,7 +446,7 @@ fn dependent_violations_point_at_the_call() {
 // calls that are known to break a contract made errors
 fn checked_compile_error(module: &str) -> Option<String> {
     let mut engine = dependent_engine();
-    engine.check_contracts_when_compiling();
+    engine.check_contracts_when_compiling(ContractChecking::Error);
     engine.register_steel_module("caller".to_owned(), module.to_owned());
     let error = engine.run(r#"(require "caller")"#.to_owned()).err()?;
     let span = error.span().expect("the error has a span");
@@ -394,7 +472,8 @@ fn calls_known_to_break_a_contract_can_be_compile_errors() {
         let error = checked_compile_error(&format!("(require \"checked\") (provide f) {module}"))
             .unwrap_or_else(|| panic!("{module} compiled"));
         assert!(
-            error.contains(&format!("always breaks the contract of {function} at {function}")),
+            error.contains(&format!("always breaks the contract of {function}"))
+                && error.ends_with(&format!(" at {function}")),
             "{module}: {error}"
         );
     }
@@ -423,4 +502,879 @@ fn calls_known_to_break_a_contract_compile_by_default() {
     );
     engine.run(r#"(require "caller")"#.to_owned()).unwrap();
     assert!(engine.run("(f)".to_owned()).is_err());
+}
+
+const DEFINED: &str = r#"
+(provide half count-down sum-down reassigned literal wrong-literal guarded mistyped fresh unknown)
+
+(define/contract (half x)
+  (->/c (>/c 0) fixnum?)
+  (quotient x 2))
+
+(define/contract (add a b)
+  (->/c fixnum? fixnum? any/c)
+  (+ a b))
+
+(define/contract (at v i)
+  (->i ([v vector?] [i (v) (</c (vector-length v))]) any)
+  (vector-ref v i))
+
+;; The contract is checked when something else calls the function, and not
+;; when it calls itself
+(define/contract (count-down n)
+  (->/c (>=/c 0) any/c)
+  (if (<= n 0)
+      (list 'done n)
+      (count-down (- n 2))))
+
+(define/contract (sum-down n)
+  (->/c (>=/c 0) any/c)
+  (if (<= n 0)
+      n
+      (+ 1 (sum-down (- n 2)))))
+
+(define/contract (reassigned x)
+  (->/c fixnum? any/c)
+  x)
+(set! reassigned (lambda (x) (list 'replaced x)))
+
+(define (literal) (half 10))
+(define (wrong-literal) (half -10))
+(define (guarded x) (if (fixnum? x) (add x 2) 0))
+(define (mistyped s) (if (string? s) (add s 1) 0))
+(define (fresh) (at (vector 1 2 3) 1))
+(define (unknown x) (add x 2))
+"#;
+
+fn defined_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.register_steel_module("defined".to_owned(), DEFINED.to_owned());
+    engine
+}
+
+// A function defined with `define/contract` is checked by a function the
+// rest of its module can inline, like one provided with `contract/out`.
+#[test]
+fn defined_contracts_are_inlined_into_callers() {
+    let mut engine = defined_engine();
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "defined")"#, None)
+        .unwrap();
+
+    let literal = definition(&program, "literal");
+    assert!(
+        !literal.contains("#%prim.") && !literal.contains("contract-slow"),
+        "{literal}"
+    );
+    let wrong = definition(&program, "wrong-literal");
+    assert!(
+        !wrong.contains("#%prim.") && wrong.contains("half##contract-slow"),
+        "{wrong}"
+    );
+    assert!(program.contains("half##contract-raw"), "{program}");
+    assert!(!program.contains("reassigned##contract-raw"), "{program}");
+}
+
+// A check the types of the arguments settle is decided when it is compiled
+#[test]
+fn checks_the_types_settle_are_decided() {
+    let mut engine = defined_engine();
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "defined")"#, None)
+        .unwrap();
+
+    // The test the caller made is the only one left
+    let guarded = definition(&program, "guarded");
+    assert_eq!(guarded.matches("#%prim.fixnum?").count(), 1, "{guarded}");
+    assert!(!guarded.contains("contract-slow"), "{guarded}");
+
+    // A string is never a fixnum, so only the report is left
+    let mistyped = definition(&program, "mistyped");
+    assert!(
+        !mistyped.contains("#%prim.fixnum?") && mistyped.contains("add##contract-slow"),
+        "{mistyped}"
+    );
+
+    let fresh = definition(&program, "fresh");
+    assert!(
+        !fresh.contains("#%prim.vector?") && fresh.contains("#%prim.vector-length"),
+        "{fresh}"
+    );
+
+    // Nothing is known about this argument, so its check stays
+    let unknown = definition(&program, "unknown");
+    assert!(unknown.contains("#%prim.fixnum?"), "{unknown}");
+}
+
+#[test]
+fn defined_contracts_still_check() {
+    let mut engine = defined_engine();
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"(require "defined")
+               (list (half 10) (literal) (guarded 3) (guarded "x") (fresh) (unknown 1)
+                     (count-down 3) (sum-down 3) (reassigned "anything")
+                     (contract->string (get-contract-struct half)))"#
+        )
+        .to_string(),
+        r#"(5 5 5 0 2 3 (done -1) 1 (replaced "anything") "(-> (>/c 0) fixnum?)")"#
+    );
+
+    for (call, expected) in [
+        ("(half -10)", "argument 1 is"),
+        ("(half -10)", "blaming the caller of half"),
+        ("(wrong-literal)", "argument 1 is"),
+        ("(mistyped \"s\")", "argument 1 is"),
+        ("(unknown 'x)", "argument 1 is"),
+        ("(count-down -3)", "argument 1 is"),
+        ("(sum-down -3)", "argument 1 is"),
+    ] {
+        let program = format!(
+            r#"(require "defined")
+               (with-handler (lambda (e) (error-object-message e)) {call})"#
+        );
+        let message = run(&mut engine, &program).to_string();
+        assert!(message.contains(expected), "{call}: {message}");
+    }
+}
+
+// The types settle some violations that literal arguments alone don't
+#[test]
+fn violations_the_types_settle_can_be_compile_errors() {
+    let mut engine = Engine::new();
+    engine.check_contracts_when_compiling(ContractChecking::Error);
+    engine.register_steel_module("defined".to_owned(), DEFINED.to_owned());
+    let error = engine
+        .run(r#"(require "defined")"#.to_owned())
+        .expect_err("the module has calls that always break a contract");
+    assert!(
+        error.to_string().contains("always breaks the contract of"),
+        "{error}"
+    );
+}
+
+// The same goes for one defined outside a module, for the builtin predicates.
+// The contract module's own functions, like `>/c`, are only known by name
+// there, and a name can have been defined again since.
+#[test]
+fn contracts_defined_at_the_top_level_are_checked_directly() {
+    let mut engine = Engine::new();
+    let program = engine
+        .emit_fully_expanded_ast_to_string(
+            "(define/contract (top x) (->/c fixnum? fixnum?) (quotient x 2))",
+            None,
+        )
+        .unwrap();
+    assert!(program.contains("top##contract-raw"), "{program}");
+
+    let mut engine = Engine::new();
+    let result = engine
+        .run(
+            r#"(define/contract (top x) (->/c fixnum? fixnum?) (quotient x 2))
+               (list (top 10) (with-handler (lambda (e) (error-object-message e)) (top "ten")))"#
+                .to_owned(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .to_string();
+    assert!(
+        result.starts_with("(5 ") && result.contains("argument 1 is"),
+        "{result}"
+    );
+}
+
+// A module that calls the functions of DEPENDENT_MODULE and provides `f`,
+// compiled with `checking`, and what the engine was left with
+fn dependent_caller(module: &str, checking: ContractChecking) -> (Engine, crate::rvals::Result<()>) {
+    let mut engine = dependent_engine();
+    engine.check_contracts_when_compiling(checking);
+    engine.register_steel_module(
+        "caller".to_owned(),
+        format!("(require \"checked\") (provide f) {module}"),
+    );
+    let compiled = engine.run(r#"(require "caller")"#.to_owned()).map(|_| ());
+    (engine, compiled)
+}
+
+// These calls are checked where they are written: no inlining gets the checks
+// of a keyword argument, an optional one, or a contract this long into `f`
+#[test]
+fn calls_are_checked_against_the_contract_where_they_are() {
+    for (module, reason) in [
+        (
+            "(define (f) (ordered 5 2))",
+            "contract of ordered: its #:pre condition (<= low high) is false",
+        ),
+        (
+            r#"(define (f) (keyed "x" #:low 1))"#,
+            r#"contract of keyed: argument 1 is "x", which number? refuses"#,
+        ),
+        (
+            "(define (f) (keyed 1 #:low 'a))",
+            "contract of keyed: argument #:low is a, which number? refuses",
+        ),
+        (
+            r#"(define (f) (padded "abc" 1))"#,
+            "contract of padded: argument 2 is 1, which (>=/c (string-length s)) refuses",
+        ),
+        (
+            "(define (f x) (keyed (symbol->string x) #:low 1))",
+            "contract of keyed: argument 1 is of type string, which number? refuses",
+        ),
+    ] {
+        let (_, compiled) = dependent_caller(module, ContractChecking::Error);
+        let error = compiled.expect_err(module).to_string();
+        assert!(error.contains(reason), "{module}: {error}");
+    }
+
+    // Calls that pass, or that only run time can decide, compile
+    for module in [
+        "(define (f) (ordered 2 5))",
+        "(define (f x) (keyed x #:low 1))",
+        r#"(define (f) (padded "abc" 3 #:fill #\x))"#,
+        r#"(define (f) (padded "abc"))"#,
+        "(define (f x) (keyed (string->number x) #:low 1))",
+    ] {
+        let (_, compiled) = dependent_caller(module, ContractChecking::Error);
+        assert!(compiled.is_ok(), "{module}: {compiled:?}");
+    }
+}
+
+#[test]
+fn every_call_that_breaks_a_contract_is_reported() {
+    let module = r#"(define (f x) (if x (keyed "x" #:low 1) (keyed 3 #:low 1)))
+                    (define (unused) (ordered 5 2))"#;
+
+    let (_, compiled) = dependent_caller(module, ContractChecking::Error);
+    let error = compiled.expect_err("two calls break a contract").to_string();
+    assert!(
+        error.contains("contract of keyed")
+            && error.contains("(and 1 other call breaks a contract)"),
+        "{error}"
+    );
+
+    // A warning leaves the module compiled, and the calls to fail when they run
+    let (mut engine, compiled) = dependent_caller(module, ContractChecking::Warn);
+    compiled.unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("contract of keyed"), "{warnings:?}");
+    assert!(warnings[1].contains("contract of ordered"), "{warnings:?}");
+    assert!(engine.take_contract_warnings().is_empty());
+    assert!(engine.run("(f #t)".to_owned()).is_err());
+    assert_eq!(run(&mut engine, "(f #f)").to_string(), "3");
+}
+
+const PROVEN: &str = r#"
+(require "checked")
+(provide all-given result-checked typed)
+(define (all-given) (padded "abc" 3 #:fill #\x))
+(define (result-checked) (keyed 2 #:low 1))
+(define (typed x) (padded (symbol->string x)))
+"#;
+
+fn proven_engine(proven: ProvenCalls) -> Engine {
+    let mut engine = dependent_engine();
+    engine.virtual_machine.compiler.write().proven_calls = proven;
+    engine.register_steel_module("proven".to_owned(), PROVEN.to_owned());
+    engine
+}
+
+fn proven_program(proven: ProvenCalls) -> String {
+    proven_engine(proven)
+        .emit_fully_expanded_ast_to_string(r#"(require "proven")"#, None)
+        .unwrap()
+}
+
+fn proven_results(proven: ProvenCalls) -> String {
+    run(
+        &mut proven_engine(proven),
+        r#"(require "proven") (list (all-given) (result-checked) (typed 'ab))"#,
+    )
+    .to_string()
+}
+
+const PROVEN_RESULTS: &str = r#"(("abc" 3 #\x) 2 ("ab" 5 #\space))"#;
+
+// A call whose arguments are known to pass calls the function without the
+// checks of its arguments. The result is still checked.
+#[test]
+fn calls_known_to_pass_skip_the_checks_of_their_arguments() {
+    let program = proven_program(ProvenCalls::Unchecked);
+    for name in ["all-given", "result-checked", "typed"] {
+        let body = definition(&program, name);
+        assert!(
+            !body.contains("##contracted")
+                && !body.contains("##contract-at")
+                && !body.contains("unsupplied"),
+            "{name}: {body}"
+        );
+    }
+    let all_given = definition(&program, "all-given");
+    assert!(!all_given.contains("contract-slow"), "{all_given}");
+    let checked = definition(&program, "result-checked");
+    assert!(checked.contains("#%dependent-result-violation"), "{checked}");
+
+    assert_eq!(proven_results(ProvenCalls::Unchecked), PROVEN_RESULTS);
+}
+
+// With the checks left in, a call the types settled checks its argument.
+// When the proofs are being verified, the check failing is reported as the
+// compiler's mistake. Folding still takes out the checks of constants: it
+// runs them.
+#[test]
+fn proofs_can_be_left_in_to_verify_them() {
+    let checked = definition(&proven_program(ProvenCalls::Checked), "typed");
+    assert!(
+        checked.contains("##contract-at") && !checked.contains("#%contract-proof-failed"),
+        "{checked}"
+    );
+    assert_eq!(proven_results(ProvenCalls::Checked), PROVEN_RESULTS);
+
+    let verified = definition(&proven_program(ProvenCalls::Verified), "typed");
+    assert!(
+        verified.contains("#%prim.string?") && verified.contains("#%contract-proof-failed"),
+        "{verified}"
+    );
+    assert_eq!(proven_results(ProvenCalls::Verified), PROVEN_RESULTS);
+}
+
+// The result of a call is checked when the call is known to pass its
+// argument checks
+#[test]
+fn results_are_checked_for_calls_known_to_pass() {
+    const CALLER: &str =
+        r#"(require "checked") (provide f) (define (f x) (sized (symbol->string x)))"#;
+    let mut engine = dependent_engine();
+    engine.register_steel_module("caller".to_owned(), CALLER.to_owned());
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+        .unwrap();
+    let body = definition(&program, "f");
+    assert!(!body.contains("#%prim.string?"), "{body}");
+
+    let mut engine = dependent_engine();
+    engine.register_steel_module("caller".to_owned(), CALLER.to_owned());
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    let error = error_message(&mut engine, "(f 'ab)");
+    assert!(error.contains("sized"), "{error}");
+}
+
+const SIZED_MODULE: &str = r#"
+(provide (contract/out at (->i ([v vector?] [i (v) (</c (vector-length v))]) any))
+         (contract/out nth (->i ([l list?] [i (l) (</c (length l))]) any))
+         (contract/out pop-at (->i ([v vector?] [i (v) (</c (vector-length v))]) any)))
+
+(define (at v i) (vector-ref v i))
+(define (nth l i) (list-ref l i))
+(define (pop-at v i)
+  (let ([found (vector-ref v i)])
+    (mutable-vector-pop! v)
+    found))
+"#;
+
+fn sized_engine(module: &str) -> Engine {
+    let mut engine = Engine::new();
+    engine.register_steel_module("sized".to_owned(), SIZED_MODULE.to_owned());
+    engine.register_steel_module(
+        "caller".to_owned(),
+        format!("(require \"sized\") (provide f) {module}"),
+    );
+    engine
+}
+
+fn sized_compile_error(module: &str) -> Option<String> {
+    let mut engine = sized_engine(module);
+    engine.check_contracts_when_compiling(ContractChecking::Error);
+    let error = engine.run(r#"(require "caller")"#.to_owned()).err()?;
+    Some(error.to_string())
+}
+
+// A call that makes a vector or a list fixes how long it is, and a contract
+// that compares with the length is decided from that
+#[test]
+fn lengths_from_the_calls_that_make_values_decide_checks() {
+    for (module, reason) in [
+        (
+            "(define (f) (at (vector 1 2 3) 7))",
+            "argument 2 is 7, which (</c (vector-length v)) refuses, and argument 1 is a vector of length 3",
+        ),
+        (
+            "(define (f) (let ([v (make-vector 4 0)]) (vector-set! v 0 1) (at v 9)))",
+            "and argument 1 is a vector of length 4",
+        ),
+        (
+            "(define (f) (let ([l (list 1 2)]) (nth l 2)))",
+            "and argument 1 is a list of length 2",
+        ),
+        (
+            "(define table (list 1 2 3)) (define (f) (nth table 3))",
+            "and argument 1 is a list of length 3",
+        ),
+        (
+            "(define (f) (at (immutable-vector 1 2) 2))",
+            "and argument 1 is a vector of length 2",
+        ),
+    ] {
+        let error = sized_compile_error(module).unwrap_or_else(|| panic!("{module} compiled"));
+        assert!(
+            error.contains("always breaks the contract of") && error.contains(reason),
+            "{module}: {error}"
+        );
+    }
+
+    for module in [
+        "(define (f) (at (vector 1 2 3) 2))",
+        "(define (f) (let ([l (list 1 2)]) (nth l 1)))",
+        "(define (f n) (at (make-vector n 0) 2))",
+    ] {
+        assert_eq!(sized_compile_error(module), None, "{module}");
+    }
+}
+
+// A vector can be made longer or shorter, so its length is only taken as
+// known where nothing can have done that yet
+#[test]
+fn a_vector_that_can_have_been_resized_has_no_known_length() {
+    // Longer by the time of the call
+    let grown = "(define (f) (let ([v (vector 1 2 3)]) (vector-push! v 4) (at v 3)))";
+    assert_eq!(sized_compile_error(grown), None);
+    let mut engine = sized_engine(grown);
+    assert_eq!(run(&mut engine, r#"(require "caller") (f)"#).to_string(), "4");
+
+    // The same call run twice: the second finds the vector shorter
+    let twice = r#"(define (f)
+                     (let ([v (vector 1 2 3)])
+                       (define (last) (pop-at v 2))
+                       (last)
+                       (last)))"#;
+    assert_eq!(sized_compile_error(twice), None);
+    let mut engine = sized_engine(twice);
+    engine.virtual_machine.compiler.write().proven_calls = ProvenCalls::Verified;
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    let error = error_message_of(&mut engine, "(f)");
+    assert!(error.contains("pop-at") && !error.contains("the compiler"), "{error}");
+}
+
+fn error_message_of(engine: &mut Engine, call: &str) -> String {
+    let program = format!("(with-handler (lambda (e) (error-object-message e)) {call})");
+    match run(engine, &program) {
+        SteelVal::StringV(s) => s.as_str().to_owned(),
+        other => panic!("{call} returned {other} without raising"),
+    }
+}
+
+// A check a length settled is still made, until these proofs are relied
+// on. Verifying them leaves it in and reports it failing as a mistake.
+#[test]
+fn checks_settled_by_a_length_are_left_in() {
+    let module = "(define (f) (at (vector 1 2 3) 2))";
+    for (proven, verified) in [(ProvenCalls::Unchecked, false), (ProvenCalls::Verified, true)] {
+        let mut engine = sized_engine(module);
+        engine.virtual_machine.compiler.write().proven_calls = proven;
+        let program = engine
+            .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+            .unwrap();
+        let body = definition(&program, "f");
+        assert!(body.contains("#%prim.vector-length"), "{body}");
+        assert_eq!(body.contains("#%contract-proof-failed"), verified, "{body}");
+
+        let mut engine = sized_engine(module);
+        engine.virtual_machine.compiler.write().proven_calls = proven;
+        assert_eq!(run(&mut engine, r#"(require "caller") (f)"#).to_string(), "3");
+    }
+}
+
+const WRITTEN_OUT: &str = r#"
+(require "checked")
+(provide partial proven-result three-left four-left)
+(define (partial x) (list 1 (keyed x #:low 1)))
+(define (proven-result x) (list 1 (sized (symbol->string x))))
+(define (three-left a b d) (list 0 (wide a b 1 #:d d)))
+(define (four-left a b c d) (wide a b c #:d d))
+"#;
+
+// A call with some checks decided makes the others where it is, and then
+// calls the function without its contract
+#[test]
+fn a_call_makes_only_the_checks_left_undecided() {
+    let mut engine = dependent_engine();
+    engine.register_steel_module("blamed".to_owned(), WRITTEN_OUT.to_owned());
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "blamed")"#, None)
+        .unwrap();
+
+    let partial = definition(&program, "partial");
+    assert!(
+        !partial.contains("##contracted") && !partial.contains("##contract-at"),
+        "{partial}"
+    );
+    assert_eq!(partial.matches("#%prim.number?").count(), 1, "{partial}");
+    assert!(partial.contains("keyed##contract-slow"), "{partial}");
+
+    // Only so many are written out at a call
+    let three_left = definition(&program, "three-left");
+    assert!(
+        !three_left.contains("##contracted") && !three_left.contains("##contract-at"),
+        "{three_left}"
+    );
+    let four_left = definition(&program, "four-left");
+    assert!(four_left.contains("wide##contract-at"), "{four_left}");
+
+    let mut engine = dependent_engine();
+    engine.register_steel_module("blamed".to_owned(), WRITTEN_OUT.to_owned());
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"(require "blamed") (list (partial 3) (three-left 1 2 4) (four-left 1 2 3 4))"#
+        )
+        .to_string(),
+        "((1 3) (0 (1 2 1 4)) (1 2 3 4))"
+    );
+
+    // A check that fails there is reported as it was, at the call
+    let refused = error_message_of(&mut engine, r#"(partial "a")"#);
+    assert!(
+        refused.contains("number?") && refused.contains("blaming"),
+        "{refused}"
+    );
+    assert_calls_blamed(
+        &mut engine,
+        &[
+            (r#"(partial "a")"#, "keyed"),
+            ("(proven-result 'ab)", "sized"),
+            (r#"(three-left 1 "b" 4)"#, "wide"),
+        ],
+    );
+}
+
+const TAIL_CALLS: &str = r#"
+(require "checked")
+(provide argument refined result listed)
+(define (argument x) (add x "y"))
+(define (refined x) (positive x))
+(define (result x) (bad-result x))
+(define (listed x) (total x))
+"#;
+
+const DEPENDENT_TAIL_CALLS: &str = r#"
+(require "checked")
+(provide argument condition result keyword)
+(define (argument v) (vector-at v 9))
+(define (condition x) (ordered x 0))
+(define (result x) (ordered 0 x))
+(define (keyword x) (keyed x #:low 1))
+"#;
+
+// A call in tail position leaves nothing behind to say where it was made.
+// The checks the compiler writes for a call are given where it is, so the
+// report does not have to find it. A contract that isn't written out, like
+// one with `listof`, is given it the same way.
+#[test]
+fn violations_point_at_calls_in_tail_position() {
+    let mut engine = engine();
+    engine.register_steel_module("blamed".to_owned(), TAIL_CALLS.to_owned());
+    assert_calls_blamed(
+        &mut engine,
+        &[
+            ("(argument 1)", "add"),
+            ("(refined -1)", "positive"),
+            ("(result 1)", "bad-result"),
+            ("(listed 1)", "total"),
+        ],
+    );
+
+    let mut engine = dependent_engine();
+    engine.register_steel_module("blamed".to_owned(), DEPENDENT_TAIL_CALLS.to_owned());
+    assert_calls_blamed(
+        &mut engine,
+        &[
+            ("(argument (vector 1))", "vector-at"),
+            ("(condition 5)", "ordered"),
+            ("(result 5)", "ordered"),
+            (r#"(keyword "a")"#, "keyed"),
+        ],
+    );
+}
+
+const REASSIGNED: &str = r#"
+(provide old-count count-all)
+(define (count-down n)
+  (if (= n 0) 'done (count-down (- n 1))))
+(define old-count count-down)
+(set! count-down (lambda (n) (list 'replaced n)))
+
+(define/contract (count-all xs)
+  (->/c (non-empty-listof fixnum?) any/c)
+  (count-all (if (null? (cdr xs)) "end" (cdr xs))))
+"#;
+
+// A function that calls itself in tail position calls whatever its name
+// holds by then, like any other call of it. That includes the function a
+// `define/contract` puts in its place for a contract the compiler does not
+// write out, so the call is checked.
+#[test]
+fn a_tail_call_of_itself_finds_the_function_assigned_since() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("reassigned".to_owned(), REASSIGNED.to_owned());
+    engine.run(r#"(require "reassigned")"#.to_owned()).unwrap();
+    assert_eq!(run(&mut engine, "(old-count 3)").to_string(), "(replaced 2)");
+    let checked = error_message_of(&mut engine, "(count-all (list 1 2))");
+    assert!(checked.contains(r#"argument 1 is "end""#), "{checked}");
+
+    // Outside a module too
+    let program = r#"
+        (define (loop n) (if (= n 0) 'done (loop (- n 1))))
+        (define old loop)
+        (set! loop (lambda (n) (list 'replaced n)))
+        (old 3)"#;
+    assert_eq!(run(&mut Engine::new(), program).to_string(), "(replaced 2)");
+}
+
+const FACTS: &str = r#"
+(provide (contract/out count-of (->/c list? fixnum?))
+         (contract/out name-of (->/c fixnum? string?))
+         (contract/out shout (->/c string? string?))
+         (contract/out total-of (->/c list? int?))
+         (contract/out half-of (->/c int? int?)))
+(define (total-of xs) (apply + xs))
+(define (half-of n) (quotient n 2))
+(define (count-of xs) (length xs))
+(define (name-of n) (number->string n))
+(define (shout s) (string-append s "!"))
+"#;
+
+const FACTS_CALLER: &str = r#"
+(require "facts")
+(provide chained halved wrong-result wrong-after described walked)
+(define (chained xs) (shout (name-of (count-of xs))))
+(define (halved xs) (half-of (total-of xs)))
+(define (wrong-result xs) (shout (count-of xs)))
+(define (wrong-after n) (name-of n) (count-of n))
+
+(define/contract (described xs)
+  (->/c list? fixnum?)
+  (count-of xs))
+
+(define/contract (walked xs)
+  (->/c list? fixnum?)
+  (if (null? xs)
+      (count-of xs)
+      (walked (car xs))))
+"#;
+
+fn facts_engine(facts: ContractFacts, proven: ProvenCalls) -> Engine {
+    let mut engine = Engine::new();
+    {
+        let mut compiler = engine.virtual_machine.compiler.write();
+        compiler.contract_facts = facts;
+        compiler.proven_calls = proven;
+    }
+    engine.register_steel_module("facts".to_owned(), FACTS.to_owned());
+    engine.register_steel_module("caller".to_owned(), FACTS_CALLER.to_owned());
+    engine
+}
+
+// A call that returned had arguments its contract accepts, and gave back a
+// result it accepts. That finds a later call that can only fail.
+#[test]
+fn what_a_contract_says_of_a_call_finds_violations_after_it() {
+    let mut engine = facts_engine(ContractFacts::FindViolations, ProvenCalls::Unchecked);
+    engine.check_contracts_when_compiling(ContractChecking::Warn);
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("contract of shout"), "{warnings:?}");
+    assert!(warnings[1].contains("contract of count-of"), "{warnings:?}");
+    assert_eq!(run(&mut engine, "(chained (list 1 2))").to_string(), r#""2!""#);
+    assert!(engine.run("(wrong-result (list 1))".to_owned()).is_err());
+}
+
+// How many checks of an argument `body` still makes, as tests of its own or
+// as calls of the functions that make them
+fn checks_left(body: &str) -> usize {
+    [
+        "#%prim.list?",
+        "#%prim.fixnum?",
+        "#%prim.string?",
+        "#%prim.int?",
+        "##contract-at",
+    ]
+        .iter()
+        .map(|x| body.matches(x).count())
+        .sum()
+}
+
+// What contracts say decides checks only when it is set to. Then a check of
+// what an earlier contract already checked is not made again, and neither
+// is one inside a contracted function of what its own contract checked. A
+// function that calls itself does so without its contract, so nothing is
+// taken as known inside it.
+#[test]
+fn what_contracts_say_decides_checks_when_set_to() {
+    let program = |facts| {
+        facts_engine(facts, ProvenCalls::Unchecked)
+            .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+            .unwrap()
+    };
+    let found = program(ContractFacts::FindViolations);
+    let decided = program(ContractFacts::DecideChecks);
+    // `int?` takes more than fixnums, and what it accepts is known as that
+    for name in ["chained", "halved", "described##contract-raw"] {
+        let (found, decided) = (definition(&found, name), definition(&decided, name));
+        assert!(
+            checks_left(&decided) < checks_left(&found),
+            "{name}: {decided} against {found}"
+        );
+    }
+    let walked = "walked##contract-raw";
+    assert_eq!(
+        checks_left(&definition(&decided, walked)),
+        checks_left(&definition(&found, walked)),
+        "{decided}"
+    );
+
+    for facts in [ContractFacts::FindViolations, ContractFacts::DecideChecks] {
+        for proven in [ProvenCalls::Unchecked, ProvenCalls::Verified] {
+            let mut engine = facts_engine(facts, proven);
+            let results = run(
+                &mut engine,
+                r#"(require "caller")
+                   (list (chained (list 1 2)) (described (list 1)) (walked (list (list)))
+                         (halved (list 4.0 6)))"#,
+            );
+            assert_eq!(results.to_string(), r#"("2!" 1 0 5.0)"#, "{facts:?} {proven:?}");
+            assert!(engine.run("(wrong-result (list 1))".to_owned()).is_err());
+        }
+    }
+}
+
+// A handler can tell a broken contract from any other error
+#[test]
+fn a_handler_can_tell_a_contract_violation() {
+    let mut engine = engine();
+    let kinds = run(
+        &mut engine,
+        r#"(require "checked")
+           (define (caught thunk)
+             (with-handler (lambda (e) (list (contract-violation? e) (error-object-kind e)))
+                           (thunk)))
+           (list (caught (lambda () (add 1 "x")))
+                 (caught (lambda () (bad-result 1)))
+                 (caught (lambda () (car 5)))
+                 (caught (lambda () (error "plain")))
+                 (contract-violation? "not an error"))"#,
+    );
+    assert_eq!(
+        kinds.to_string(),
+        "((#true contract-violation) (#true contract-violation) (#false type-mismatch) \
+         (#false generic) #false)"
+    );
+}
+
+const PREDICATES: &str = r#"
+(provide (contract/out pairs (->/c even-length? any/c))
+         (contract/out summed (->/c (listof fixnum?) fixnum?))
+         (contract/out names (->/c (listof short-name?) any/c))
+         (contract/out counted (->/c counting? any/c))
+         (contract/out far (->/c walks-far? any/c))
+         calls)
+(define (even-length? xs) (and (list? xs) (even? (length xs))))
+(define (short-name? s) (and (string? s) (< (string-length s) 4)))
+(define (walks-far? n) (if (= n 0) #t (walks-far? (- n 1))))
+(define count 0)
+(define (counting? x)
+  (set! count (+ count 1))
+  #t)
+(define (calls) count)
+(define (pairs xs) xs)
+(define (summed xs) (apply + xs))
+(define (names xs) xs)
+(define (counted x) x)
+(define (far n) n)
+"#;
+
+const PREDICATE_CALLER: &str = r#"
+(require "predicates")
+(provide fine near odd-pairs mixed long-name unknown)
+(define (near) (far 3))
+(define (fine) (list (pairs '(1 2)) (summed (list 1 2 3)) (names '("ab")) (counted 1) (far 100000)))
+(define (odd-pairs) (pairs '(1 2 3)))
+(define (mixed) (summed (list 1 2 "x")))
+(define (long-name) (names '("ab" "toolong")))
+(define (unknown xs) (summed xs))
+"#;
+
+fn predicate_engine(proven: ProvenCalls) -> Engine {
+    let mut engine = Engine::new();
+    engine.virtual_machine.compiler.write().proven_calls = proven;
+    engine.register_steel_module("predicates".to_owned(), PREDICATES.to_owned());
+    engine.register_steel_module("caller".to_owned(), PREDICATE_CALLER.to_owned());
+    engine
+}
+
+// A contract can be a pure function of its module, or `listof` one. Its
+// check is a call of that function, which the compiler runs when the
+// argument is a constant. A function that changes something is not pure, so
+// its contract is left as it was and it is called once for each check. A
+// function that would run for too long is left for the program to run.
+#[test]
+fn a_pure_function_of_the_module_is_run_to_check_a_constant() {
+    let mut engine = predicate_engine(ProvenCalls::Unchecked);
+    engine.check_contracts_when_compiling(ContractChecking::Warn);
+    engine.run(r#"(require "caller") (require "predicates")"#.to_owned()).unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(warnings[0].contains("(1 2 3), which even-length? refuses"), "{warnings:?}");
+    assert!(warnings[1].contains("which (listof fixnum?) refuses"), "{warnings:?}");
+    assert!(warnings[2].contains("which (listof short-name?) refuses"), "{warnings:?}");
+
+    assert_eq!(
+        run(&mut engine, "(list (fine) (calls) (unknown (list 4 5)))").to_string(),
+        r#"(((1 2) 6 ("ab") 1 100000) 1 9)"#
+    );
+    for call in ["(odd-pairs)", "(mixed)", "(long-name)", "(unknown (list 1 'x))"] {
+        let error = engine.run(call.to_owned()).expect_err(call);
+        assert_eq!(error.kind(), crate::rerrs::ErrorKind::ContractViolation, "{call}");
+    }
+}
+
+// What running a function of the program proves is not relied on yet: the
+// check stays, and verifying the proofs confirms it. `walks-far?` calls
+// itself, so inlining and folding do not settle it on their own.
+#[test]
+fn checks_settled_by_running_a_function_are_left_in() {
+    for (proven, verified) in [(ProvenCalls::Unchecked, false), (ProvenCalls::Verified, true)] {
+        let program = predicate_engine(proven)
+            .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+            .unwrap();
+        assert!(program.contains("pairs##contract-slow"), "{program}");
+        assert!(!program.contains("counted##contract-slow"), "{program}");
+        let near = definition(&program, "near");
+        assert!(
+            near.contains("walks-far?") || near.contains("far##contract-at"),
+            "{near}"
+        );
+        assert_eq!(near.contains("#%contract-proof-failed"), verified, "{near}");
+
+        let mut engine = predicate_engine(proven);
+        assert_eq!(
+            run(&mut engine, r#"(require "caller") (list (near) (fine))"#).to_string(),
+            r#"(3 ((1 2) 6 ("ab") 1 100000))"#
+        );
+    }
 }

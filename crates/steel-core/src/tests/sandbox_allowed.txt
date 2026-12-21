@@ -455,9 +455,9 @@ steel/time system-time<?
 steel/time system-time>=
 steel/time system-time>?
 steel/time time/sleep-ms
+steel/transducers #%error-of-kind
 steel/transducers #%reducer->int
 steel/transducers #%reducer-parts
-steel/transducers #%transduce-error
 steel/transducers #%transduce-plan
 steel/transducers #%transducer-stages
 steel/transducers #%transducers->funcs

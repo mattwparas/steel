@@ -169,6 +169,59 @@ fn struct_descriptor() -> Ty {
     ))
 }
 
+/// What a call of the builtin predicate `name` returns for every value of
+/// type `ty`, when they all get the same answer.
+pub fn decided_predicate(name: &str, ty: Ty) -> Option<bool> {
+    if !name.starts_with("#%prim.") || ty.is_bottom() {
+        return None;
+    }
+    let (holds, always) = predicate(name)?;
+    if ty.intersect(holds).is_bottom() {
+        Some(false)
+    } else if always.contains(ty) || (holds == Ty::WHOLE && holds.contains(ty)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The type of every value the builtin predicate `name` accepts.
+pub fn accepted_by_predicate(name: &str) -> Option<Ty> {
+    predicate(name).map(|(holds, _)| holds)
+}
+
+/// What the contract of a function says of one call of it that returned.
+#[derive(Debug, Clone)]
+pub struct ContractedCall {
+    /// How many arguments come before the function's own, like the site of
+    /// the call
+    pub leading: usize,
+    /// What each argument was, when they are all given by position
+    pub arguments: Vec<Ty>,
+    pub result: Ty,
+}
+
+/// What contracts say of the values in a program, for `infer_types_with_contracts`.
+#[derive(Debug, Default)]
+pub struct ContractTypes {
+    /// The functions that check a contract, by name
+    pub checked: FxHashMap<InternedString, ContractedCall>,
+    /// What a report of a violation returns when the contract turns out to
+    /// hold after all, by the name of the function the report is given
+    pub reported: FxHashMap<InternedString, Ty>,
+    /// The functions that take their arguments, by name, of the ones that
+    /// are only called with arguments their contract accepts
+    pub entered: FxHashMap<InternedString, Vec<Ty>>,
+    /// The functions that report a violation
+    pub reports: FxHashSet<InternedString>,
+}
+
+impl ContractTypes {
+    pub fn is_empty(&self) -> bool {
+        self.checked.is_empty() && self.entered.is_empty()
+    }
+}
+
 /// What a type predicate tells each branch of an `if`. The then-branch can
 /// intersect the tested value's type with `holds`, and the else-branch can
 /// remove `excludes` (only the kinds for which the predicate is always true).
@@ -196,8 +249,9 @@ fn predicate(name: &str) -> Option<(Ty, Ty)> {
         "empty?" => (T::LIST, T::BOTTOM),
         "number?" | "complex?" => (T::NUMBER, T::NUMBER),
         "real?" => (T::NUMBER, T::INT.union(T::FLOAT)),
-        // Integral floats count; a fixnum always does.
-        "int?" | "integer?" | "rational?" => (T::NUMBER, T::INT),
+        // Integral floats and bignums count; a fixnum always does.
+        "int?" | "integer?" => (T::WHOLE, T::INT),
+        "rational?" => (T::NUMBER, T::INT),
         "exact-integer?" => (T::INT.union(T::OTHER_NUMBER), T::INT),
         "float?" => (T::FLOAT, T::FLOAT),
         "fixnum?" => (T::INT, T::INT),
@@ -307,6 +361,18 @@ pub fn infer_types(
     infer_types_with_exports(exprs, analysis, primitives, None)
 }
 
+/// [`infer_types`], taking what `contracts` says as known: the result and
+/// the arguments of a call of a contracted function that returned, and the
+/// parameters of a function only called once its contract was checked.
+pub fn infer_types_with_contracts(
+    exprs: &[ExprKind],
+    analysis: &Analysis,
+    primitives: &PrimitiveSignatures,
+    contracts: &ContractTypes,
+) -> TypeInfo {
+    infer_types_given(exprs, analysis, primitives, None, Some(contracts))
+}
+
 /// [`infer_types`] for a program that other modules can only see through
 /// `exports` (see [`exported_names`]). Without that, any of its globals might
 /// be used from elsewhere, and struct field types are never known.
@@ -316,7 +382,18 @@ pub fn infer_types_with_exports(
     primitives: &PrimitiveSignatures,
     exports: Option<&FxHashSet<String>>,
 ) -> TypeInfo {
+    infer_types_given(exprs, analysis, primitives, exports, None)
+}
+
+fn infer_types_given(
+    exprs: &[ExprKind],
+    analysis: &Analysis,
+    primitives: &PrimitiveSignatures,
+    exports: Option<&FxHashSet<String>>,
+    contracts: Option<&ContractTypes>,
+) -> TypeInfo {
     let facts = Facts::collect(exprs, analysis, primitives, exports);
+    let entered = contracts.map(|x| entered_lambdas(exprs, x)).unwrap_or_default();
     let mut previous = TypeInfo::default();
     let mut previous_params: FxHashMap<u32, Vec<Ty>> = FxHashMap::default();
     // Every step can only grow a set, and a set can only grow 64 times, so
@@ -328,6 +405,8 @@ pub fn infer_types_with_exports(
             facts: &facts,
             previous: &previous,
             previous_params: &previous_params,
+            contracts,
+            entered: &entered,
             current: TypeInfo::default(),
             params: FxHashMap::default(),
         };
@@ -367,6 +446,41 @@ pub fn infer_types_with_exports(
         *ty = Ty::TOP;
     }
     result
+}
+
+/// The lambdas `contracts` gives the parameter types of, by id: the ones a
+/// top-level `define`, of the program or of a module in it, binds to a name
+/// in `entered`.
+fn entered_lambdas<'a>(
+    exprs: &[ExprKind],
+    contracts: &'a ContractTypes,
+) -> FxHashMap<u32, &'a [Ty]> {
+    let mut entered = FxHashMap::default();
+    if contracts.entered.is_empty() {
+        return entered;
+    }
+    for expr in exprs {
+        let block = match expr {
+            ExprKind::Begin(b) => b.exprs.as_slice(),
+            other => core::slice::from_ref(other),
+        };
+        for expr in block {
+            let ExprKind::Define(define) = expr else {
+                continue;
+            };
+            let (Some(name), ExprKind::LambdaFunction(lambda)) =
+                (define.name.atom_identifier(), &define.body)
+            else {
+                continue;
+            };
+            let parameters = contracts.entered.get(name);
+            let parameters = parameters.filter(|x| !lambda.rest && x.len() == lambda.args.len());
+            if let Some(parameters) = parameters {
+                entered.insert(lambda.syntax_object_id, parameters.as_slice());
+            }
+        }
+    }
+    entered
 }
 
 /// What a variable is known to hold, when it is never mutated.
@@ -1368,6 +1482,9 @@ struct Inference<'a> {
     /// (or recursively) return.
     previous: &'a TypeInfo,
     previous_params: &'a FxHashMap<u32, Vec<Ty>>,
+    contracts: Option<&'a ContractTypes>,
+    /// Lambdas whose parameters a contract gives the types of
+    entered: &'a FxHashMap<u32, &'a [Ty]>,
     current: TypeInfo,
     /// Parameter types of closed lambdas, from this iteration's call sites.
     params: FxHashMap<u32, Vec<Ty>>,
@@ -1570,6 +1687,8 @@ impl<'a> Inference<'a> {
                     .and_then(|params| params.get(i))
                     .copied()
                     .unwrap_or(Ty::BOTTOM)
+            } else if let Some(parameters) = self.entered.get(&id) {
+                parameters[i]
             } else {
                 Ty::TOP
             };
@@ -1604,6 +1723,38 @@ impl<'a> Inference<'a> {
             return Ty::LIST;
         };
 
+        let returned = self.call_by_callee(list, operator, args, env);
+        let Some((contracts, name)) = self.contracts.zip(operator.atom_identifier()) else {
+            return returned;
+        };
+        // A report that returns gives back what the function would have
+        if contracts.reports.contains(name) {
+            let reported = args.first().and_then(|x| x.atom_identifier());
+            return match reported.and_then(|x| contracts.reported.get(x)) {
+                Some(result) => returned.intersect(*result),
+                None => returned,
+            };
+        }
+        let Some(contracted) = contracts.checked.get(name) else {
+            return returned;
+        };
+        // The call returned, so each argument was what the contract accepts
+        let given = &args[contracted.leading.min(args.len())..];
+        if given.len() == contracted.arguments.len() {
+            for (argument, accepted) in given.iter().zip(&contracted.arguments) {
+                self.narrow(argument, env, |current| current.intersect(*accepted));
+            }
+        }
+        returned.intersect(contracted.result)
+    }
+
+    fn call_by_callee(
+        &mut self,
+        list: &List,
+        operator: &ExprKind,
+        args: &[ExprKind],
+        env: &mut Env,
+    ) -> Ty {
         let callee = self.callee(operator);
         self.infer(operator, env);
         let arg_types: Vec<Ty> = args.iter().map(|arg| self.infer(arg, env)).collect();
@@ -4020,6 +4171,7 @@ mod tests {
                 bits(ty.kinds),
                 bits(ty.elements),
                 bits(ty.keys),
+                ExprKind::bool_lit(ty.whole),
                 ExprKind::integer_literal(site as isize, Default::default()),
                 expr,
             ]))
@@ -4240,6 +4392,14 @@ mod tests {
         if !matches_with_structs(ty.kinds, value) {
             return false;
         }
+        let whole = match value {
+            SteelVal::NumV(n) => n.fract() == 0.0,
+            SteelVal::Rational(_) | SteelVal::BigRational(_) | SteelVal::Complex(_) => false,
+            _ => true,
+        };
+        if ty.whole && !whole {
+            return false;
+        }
         // Only the first elements of a large container, so programs that keep
         // building longer lists stay linear.
         fn all(set: TypeSet, values: impl Iterator<Item = SteelVal>) -> bool {
@@ -4333,6 +4493,7 @@ mod tests {
         kinds: isize,
         elements: isize,
         keys: isize,
+        whole: bool,
         site: isize,
         value: SteelVal,
     ) -> SteelVal {
@@ -4341,6 +4502,7 @@ mod tests {
             kinds: TypeSet::from_bits(kinds as u64),
             elements: TypeSet::from_bits(elements as u64),
             keys: TypeSet::from_bits(keys as u64),
+            whole,
         };
         if !matches_ty(ty, &value) {
             VIOLATIONS

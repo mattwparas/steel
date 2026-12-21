@@ -1201,6 +1201,7 @@ pub fn ends_with(value: &SteelString, suffix: &SteelString) -> bool {
 /// ```
 #[function(
     name = "string-length",
+    constant = true,
     returns = Int,
     args(String),
     raises = BadArgs

@@ -7,6 +7,7 @@ pub mod manager;
 pub mod mangle;
 pub mod opt;
 pub(crate) mod pass_queries;
+pub(crate) mod purity;
 pub mod scopes_check;
 pub mod shadow;
 pub(crate) mod steel_passes;

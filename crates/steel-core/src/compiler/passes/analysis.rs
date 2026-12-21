@@ -329,6 +329,10 @@ pub struct Analysis {
     pub(crate) call_info: FxHashMap<u32, CallSiteInformation>,
     pub(crate) let_info: FxHashMap<u32, LetInformation>,
     pub(crate) scope: ScopeMap<InternedString, ScopeInfo, FxBuildHasher>,
+    // The calls marked as self tail calls, each with the name of the function
+    self_tail_calls: Vec<(u32, InternedString)>,
+    // Every name a `set!` assigns
+    assigned: FxHashSet<InternedString>,
 }
 
 impl Analysis {
@@ -339,6 +343,8 @@ impl Analysis {
             call_info: HashMap::with_capacity_and_hasher(128, FxBuildHasher::default()),
             let_info: HashMap::with_capacity_and_hasher(128, FxBuildHasher::default()),
             scope: ScopeMap::default(),
+            self_tail_calls: Vec::new(),
+            assigned: FxHashSet::default(),
         }
     }
 
@@ -354,6 +360,8 @@ impl Analysis {
         self.info.clear();
         self.function_info.clear();
         self.call_info.clear();
+        self.self_tail_calls.clear();
+        self.assigned.clear();
         self.let_info.clear();
         self.scope.clear_all();
     }
@@ -397,6 +405,8 @@ impl Analysis {
             call_info: HashMap::with_capacity_and_hasher(128, FxBuildHasher::default()),
             let_info: HashMap::with_capacity_and_hasher(128, FxBuildHasher::default()),
             scope: ScopeMap::default(),
+            self_tail_calls: Vec::new(),
+            assigned: FxHashSet::default(),
         };
 
         analysis.run(exprs);
@@ -576,6 +586,17 @@ impl Analysis {
                 }
                 _ => {
                     pass.visit(expr);
+                }
+            }
+        }
+
+        // A function that is assigned can be another function by the time
+        // it calls itself, so the call has to look the function up. The
+        // `set!` can come after the call, so this waits for the whole program.
+        for (call, function) in &self.self_tail_calls {
+            if self.assigned.contains(function) {
+                if let Some(call) = self.call_info.get_mut(call) {
+                    call.kind = CallKind::TailCall;
                 }
             }
         }
@@ -1211,6 +1232,9 @@ impl<'a> VisitorMutUnitRef<'a> for AnalysisPass<'a> {
                         && func_info.refers_to == self.defining_context
                     {
                         call_site_kind = CallKind::SelfTailCall(self.defining_context_depth);
+                        if let Some(name) = l.first_ident() {
+                            self.info.self_tail_calls.push((l.syntax_object_id, *name));
+                        }
                     }
 
                     self.info.call_info.insert(
@@ -1795,6 +1819,7 @@ impl<'a> VisitorMutUnitRef<'a> for AnalysisPass<'a> {
         self.visit_with_tail_call_eligibility(&s.expr, false);
 
         if let Some(name) = name {
+            self.info.assigned.insert(*name);
             // Mark that we've used this
             self.vars_used.push(*name);
             // let mut found: Option<SyntaxObjectId> = None;

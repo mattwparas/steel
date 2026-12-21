@@ -119,7 +119,13 @@ pub fn bytes(args: &[SteelVal]) -> Result<SteelVal> {
 /// (bytes? (bytes 0 1 2)) ;; => #t
 /// (bytes? (list 10 20 30)) ;; => #f
 /// ```
-#[steel_derive::function(name = "bytes?", alias = "bytevector?", args(Any), raises = Never)]
+#[steel_derive::function(
+    name = "bytes?",
+    alias = "bytevector?",
+    constant = true,
+    args(Any),
+    raises = Never
+)]
 pub fn is_bytes(arg: &SteelVal) -> bool {
     matches!(arg, SteelVal::ByteVector(_))
 }

@@ -43,6 +43,7 @@ use steel_parser::{ast::PROVIDE, span::Span};
 
 use crate::rvals::{Result, SteelVal};
 
+use super::passes::contracts::{ContractFacts, ProvenCalls};
 use crate::parser::ast::ExprKind;
 use crate::parser::expander::SteelMacro;
 use crate::parser::parser::SyntaxObject;
@@ -51,6 +52,7 @@ use crate::parser::tokens::Datum;
 
 // use crate::core::instructions::{densify, DenseInstruction};
 
+use crate::config::ContractChecking;
 use crate::stop;
 
 use crate::steel_vm::const_evaluation::ConstantEvaluatorManager;
@@ -445,7 +447,13 @@ pub struct Compiler {
     // macros run in (`Engine::new_kernel`, `Kernel`).
     pub(crate) jit: bool,
     // Whether a call known to break a contract is an error when it's compiled
-    pub(crate) check_contracts: bool,
+    pub(crate) check_contracts: crate::config::ContractChecking,
+    // The calls known to break a contract that `check_contracts` had warned about
+    pub(crate) contract_warnings: Vec<super::passes::contracts::ProvenViolation>,
+    // What to do with the checks of contracts that are known to pass
+    pub(crate) proven_calls: ProvenCalls,
+    // The use made of what contracts say of values
+    pub(crate) contract_facts: ContractFacts,
     // Whether code is compiled for a debugger (`Engine::set_debugging`):
     // without the optimisations that hide variables, values and frames
     pub(crate) debug: bool,
@@ -790,6 +798,9 @@ impl Compiler {
             learned_constants: _,
             jit: _,
             check_contracts: _,
+            contract_warnings: _,
+            proven_calls: _,
+            contract_facts: _,
             debug: _,
             debug_info: _,
             shadowed_variable_renamer,
@@ -1049,6 +1060,9 @@ impl Compiler {
             learned_constants: Vec::new(),
             jit: true,
             check_contracts: crate::config::config().check_contracts,
+            contract_warnings: Vec::new(),
+            proven_calls: ProvenCalls::from_config(),
+            contract_facts: ContractFacts::from_config(),
             debug: false,
             debug_info: FxHashMap::default(),
         }
@@ -1095,6 +1109,9 @@ impl Compiler {
             learned_constants: Vec::new(),
             jit: true,
             check_contracts: crate::config::config().check_contracts,
+            contract_warnings: Vec::new(),
+            proven_calls: ProvenCalls::from_config(),
+            contract_facts: ContractFacts::from_config(),
             debug: false,
             debug_info: FxHashMap::default(),
         }
@@ -2070,6 +2087,42 @@ impl Compiler {
         }
     }
 
+    // Reports the calls known to break a contract as `check_contracts` says
+    fn report_contract_violations(
+        &mut self,
+        violations: Vec<super::passes::contracts::ProvenViolation>,
+    ) -> Result<()> {
+        if self.check_contracts == ContractChecking::Error {
+            if let Some((first, rest)) = violations.split_first() {
+                let others = match rest.len() {
+                    0 => String::new(),
+                    1 => " (and 1 other call breaks a contract)".to_string(),
+                    n => format!(" (and {n} other calls break a contract)"),
+                };
+                let message = format!("{}{others}", first.message);
+                stop!(ContractViolation => message; first.span)
+            }
+        }
+        for violation in &violations {
+            let source = violation.span.source_id().and_then(|id| {
+                let sources = &self.sources.sources;
+                Some((sources.get_path(&id), sources.get(id)?))
+            });
+            if let Some((path, source)) = source {
+                let path = path.unwrap_or_default();
+                crate::rerrs::report_warning(
+                    "ContractViolation",
+                    &path.to_string_lossy(),
+                    source,
+                    violation.message.clone(),
+                    violation.span,
+                );
+            }
+        }
+        self.contract_warnings.extend(violations);
+        Ok(())
+    }
+
     // What other modules inline from: each module block's code as it is now
     fn record_compiled_modules(&mut self, statements: &[ExprKind]) {
         for (path, block) in module_blocks(statements) {
@@ -2236,8 +2289,15 @@ impl Compiler {
         analysis.populate_captures(&expanded_statements);
         let mut semantic = SemanticAnalysis::from_analysis(&mut expanded_statements, analysis);
 
-        if super::passes::contracts::specialize_flat_contracts(semantic.exprs, self.modules()) {
+        if super::passes::contracts::specialize_flat_contracts(
+            semantic.exprs,
+            &semantic.analysis,
+            self.modules(),
+        ) {
             semantic.refresh_variables();
+            // The inliner reads a module's functions from its recorded code,
+            // where a `define/contract` function is still the one without checks
+            self.record_compiled_modules(semantic.exprs);
         }
 
         // Inline across module boundaries
@@ -2249,6 +2309,47 @@ impl Compiler {
         if !debug {
             semantic.resolve_function_aliases(self.modules());
             semantic.refresh_variables_if_changed();
+        }
+
+        // Calls of contracted functions are by the functions' own names now.
+        // Each is checked where it is, before inlining moves anything.
+        let proven_calls = if debug {
+            ProvenCalls::Checked
+        } else {
+            self.proven_calls
+        };
+        let mut contract_violations = Vec::new();
+        {
+            let analysis = &semantic.analysis;
+            let builtins = &self.builtin_modules;
+            let checked = super::passes::contracts::check_contracted_calls(
+                semantic.exprs,
+                self.module_manager.modules(),
+                &self.sources,
+                proven_calls,
+                self.contract_facts.when(proven_calls),
+                |exprs, contracts| {
+                    let signatures =
+                        super::passes::types::PrimitiveSignatures::from_modules(builtins);
+                    match contracts {
+                        Some(contracts) => super::passes::types::infer_types_with_contracts(
+                            exprs,
+                            analysis,
+                            &signatures,
+                            contracts,
+                        ),
+                        None => super::passes::types::infer_types(exprs, analysis, &signatures),
+                    }
+                },
+            );
+            contract_violations = checked.violations;
+            if checked.changed {
+                semantic.refresh_variables();
+                self.record_compiled_modules(semantic.exprs);
+            }
+        }
+
+        if !debug {
 
             // Do this, and then inline everything. Do it again
             // TODO: Configure the amount that we inline?
@@ -2363,6 +2464,46 @@ impl Compiler {
         }
 
         let mut analysis = semantic.into_analysis();
+
+        // The checks of contracts are inlined into their callers by now. The
+        // ones the types of the arguments settle are decided here, and the
+        // constant folding below takes them away.
+        if !debug
+            && crate::config::config().decide_contract_checks
+            && super::passes::contracts::has_contract_checks(&expanded_statements)
+        {
+            analysis.fresh_from_exprs(&expanded_statements);
+            analysis.populate_captures(&expanded_statements);
+            let signatures =
+                super::passes::types::PrimitiveSignatures::from_modules(&self.builtin_modules);
+            let decided_by_contracts =
+                self.contract_facts.when(proven_calls) == ContractFacts::DecideChecks;
+            let contracts = decided_by_contracts
+                .then(|| {
+                    super::passes::contracts::contract_types(
+                        &expanded_statements,
+                        self.module_manager.modules(),
+                    )
+                })
+                .flatten();
+            let types = match &contracts {
+                Some(contracts) => super::passes::types::infer_types_with_contracts(
+                    &expanded_statements,
+                    &analysis,
+                    &signatures,
+                    contracts,
+                ),
+                None => {
+                    super::passes::types::infer_types(&expanded_statements, &analysis, &signatures)
+                }
+            };
+            super::passes::contracts::decide_checks_by_type(
+                &mut expanded_statements,
+                &types,
+                self.module_manager.modules(),
+                proven_calls,
+            );
+        }
 
         let expanded_statements = self.steel_pass_point("after-inlining", expanded_statements)?;
 
@@ -2512,11 +2653,14 @@ impl Compiler {
         self.analysis = semantic.into_analysis();
         self.analysis.shrink_capacity();
 
-        if self.check_contracts {
-            let violations = super::passes::contracts::proven_violations(&expanded_statements);
-            if let Some(violation) = violations.into_iter().next() {
-                stop!(ContractViolation => violation.message; violation.span)
+        if self.check_contracts != ContractChecking::Off {
+            // Inlining and constant folding decide checks the pass above could not
+            for violation in super::passes::contracts::proven_violations(&expanded_statements) {
+                if !contract_violations.iter().any(|x| x.span == violation.span) {
+                    contract_violations.push(violation);
+                }
             }
+            self.report_contract_violations(contract_violations)?;
         }
 
         let expanded_statements =

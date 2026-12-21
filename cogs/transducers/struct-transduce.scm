@@ -55,7 +55,7 @@
       value))
 
 (define (transduce-error kind message . value)
-  (apply #%transduce-error kind message value))
+  (apply #%error-of-kind kind message value))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;; Collections ;;;;;;;;;;;;;;;;;;;;;;;;;;
 

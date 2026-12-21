@@ -287,9 +287,20 @@ pub(crate) struct BackgroundJob {
     self_slot: bool,
 }
 
+/// What a queued compile waits on to be worth doing.
+enum InUse {
+    /// Something other than the queue holding the function
+    WhileHeld,
+    /// The function's engine. The queue holds the only handle to a
+    /// closure's prototype: the engine keeps its own by value, and each
+    /// closure made from it is another function with the same body.
+    WithItsEngine,
+}
+
 struct QueuedJob {
     job: BackgroundJob,
     lambda: Gc<ByteCodeLambda>,
+    in_use: InUse,
     // Where the job goes once compiled, so the thread that queued it drops it.
     // Its `Gc`s (the lambda, the closures in `globals`, the constant map) were
     // cloned on that thread. Under biased reference counting, a decrement from
@@ -584,6 +595,16 @@ fn background_queue() -> &'static crossbeam_channel::Sender<QueuedJob> {
 /// program will call, since the compile bakes self calls against it and
 /// installs into it.
 pub(crate) fn submit_background_job(job: BackgroundJob, lambda: &Gc<ByteCodeLambda>) {
+    queue_background_job(job, Gc::clone(lambda), InUse::WhileHeld)
+}
+
+/// Queues the compile of `prototype`, which closures are made from. The
+/// compiled code is installed by its body, which they share.
+pub(crate) fn submit_background_job_for_prototype(job: BackgroundJob, prototype: &ByteCodeLambda) {
+    queue_background_job(job, Gc::new(prototype.clone()), InUse::WithItsEngine)
+}
+
+fn queue_background_job(job: BackgroundJob, lambda: Gc<ByteCodeLambda>, in_use: InUse) {
     drop_returned_background_jobs();
     let Ok(returns) = BACKGROUND_RETURNS.try_with(|(sender, _)| sender.clone()) else {
         return;
@@ -591,7 +612,8 @@ pub(crate) fn submit_background_job(job: BackgroundJob, lambda: &Gc<ByteCodeLamb
     BACKGROUND_OUTSTANDING.with(|n| n.set(n.get() + 1));
     let queued = QueuedJob {
         job,
-        lambda: Gc::clone(lambda),
+        lambda,
+        in_use,
         returns,
         leaks: Vec::new(),
     };
@@ -614,11 +636,17 @@ steel_parser::process_state! {
 }
 
 fn run_background_job(queued: &mut QueuedJob) {
-    let QueuedJob { job, lambda, .. } = queued;
+    let QueuedJob {
+        job,
+        lambda,
+        in_use,
+        ..
+    } = queued;
 
     // Nothing else can call it, like the functions of an engine dropped
     // while its compiles were queued. A count read here can be high, never low.
-    if Gc::strong_count(lambda) == 1 || job.environment.strong_count() == 0 {
+    let unheld = matches!(in_use, InUse::WhileHeld) && Gc::strong_count(lambda) == 1;
+    if unheld || job.environment.strong_count() == 0 {
         #[cfg(test)]
         SKIPPED_BACKGROUND_JOBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;

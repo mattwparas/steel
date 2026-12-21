@@ -305,22 +305,19 @@ pub fn transduce_plan(args: &[SteelVal]) -> Result<SteelVal> {
     ))))
 }
 
-/// Raises the error `transduce` would: an error of `kind` (`type-mismatch`,
-/// `arity-mismatch`, `contract-violation` or `generic`) whose message is
-/// `message`, then `value` and `suffix` if given, with `value` shown as the
-/// rest of `transduce`'s messages show values.
-#[steel_derive::native(name = "#%transduce-error", arity = Range(2, 4))]
+/// Raises an error of `kind`, a symbol `error-object-kind` gives, like
+/// `type-mismatch` or `contract-violation`. Its message is `message`, then
+/// `value` and `suffix` if given, with `value` shown as it is written.
+#[steel_derive::native(name = "#%error-of-kind", arity = Range(2, 4))]
 pub fn transduce_error(args: &[SteelVal]) -> Result<SteelVal> {
     use crate::rerrs::ErrorKind;
 
     let kind = match &args[0] {
-        SteelVal::SymbolV(s) if s.as_str() == "type-mismatch" => ErrorKind::TypeMismatch,
-        SteelVal::SymbolV(s) if s.as_str() == "arity-mismatch" => ErrorKind::ArityMismatch,
-        SteelVal::SymbolV(s) if s.as_str() == "contract-violation" => ErrorKind::ContractViolation,
+        SteelVal::SymbolV(s) => ErrorKind::from_name(s.as_str()).unwrap_or(ErrorKind::Generic),
         _ => ErrorKind::Generic,
     };
     let SteelVal::StringV(message) = &args[1] else {
-        stop!(TypeMismatch => "#%transduce-error expects a message")
+        stop!(TypeMismatch => "#%error-of-kind expects a message")
     };
     let mut message = message.to_string();
     if let Some(value) = args.get(2) {

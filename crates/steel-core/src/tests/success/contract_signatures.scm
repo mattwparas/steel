@@ -69,3 +69,17 @@
 (assert! (contract? any/c))
 (assert! (any/c 5))
 (assert! (equal? (signature-of (->/c any/c any/c)) '((args Any) (returns Any) (raises Maybe))))
+
+;; An `->i` contract that only says types has a signature too
+(assert! (equal? (signature-of (->i ([s string?] [n fixnum?]) [result list?]))
+                 '((args String Int) (returns List) (raises Maybe))))
+(assert! (equal? (signature-of (->i ([s string?]) any)) '((args String) (returns Any) (raises Maybe))))
+(assert! (equal? (signature-of (->i ([s string?]) #:rest [more (listof fixnum?)] [joined string?]))
+                 '((args String (rest Int)) (returns String) (raises Maybe))))
+
+;; One that says more does not: an argument that depends on another, is given
+;; by keyword or can be left out, or a condition
+(assert! (not (signature-of (->i ([s string?] [n (s) (</c (string-length s))]) any))))
+(assert! (not (signature-of (->i ([x number?] #:by [by number?]) [scaled number?]))))
+(assert! (not (signature-of (->i ([x number?]) ([y number?]) [sum number?]))))
+(assert! (not (signature-of (->i ([a number?] [b number?]) #:pre (a b) (< a b) [between number?]))))

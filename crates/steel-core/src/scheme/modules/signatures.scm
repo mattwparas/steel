@@ -118,24 +118,42 @@
       (cdr type)
       (list type)))
 
+;; The contracts of a function contract: a list of the ones for its
+;; arguments, the one for the list of extra arguments or #false, and the one
+;; for the result, or #false for a result that is not checked. #false for a
+;; contract with no such parts.
+(define (contract-parts contract)
+  (cond
+    [(FunctionContract? contract)
+     (list (FunctionContract-pre-conditions contract)
+           (FunctionContract-rest contract)
+           (FunctionContract-post-condition contract))]
+    [(DependentContract? contract) (#%independent-parts contract)]
+    [else #f]))
+
 ;;@doc
 ;; The signature, in the form `function-signature` returns, of a function
 ;; contract that only says what type each argument and the result has. A
 ;; contract that says more, like `(>/c 0)` or a function argument with its own
-;; contract, has no signature, so the result is #false.
+;; contract, has no signature, so the result is #false. That goes for an
+;; `->i` contract with an argument that depends on another, is given by
+;; keyword or can be left out, or with a `#:pre` or `#:post` condition.
 ;;
 ;; # Examples
 ;;
 ;; ```scheme
 ;; (contract->signature (->/c string? fixnum?))
 ;; ;; => ((args String) (returns Int) (raises Maybe))
+;; (contract->signature (->i ([s string?]) [length fixnum?]))
+;; ;; => ((args String) (returns Int) (raises Maybe))
 ;; ```
 (define (contract->signature contract)
+  (define parts (contract-parts contract))
   (cond
-    [(not (FunctionContract? contract)) #f]
+    [(not parts) #f]
     [else
-     (define fixed (map contract->type (FunctionContract-pre-conditions contract)))
-     (define rest-contract (FunctionContract-rest contract))
+     (define fixed (map contract->type (car parts)))
+     (define rest-contract (cadr parts))
      (define rest
        (and rest-contract
             (let ([type (contract->type rest-contract)])
@@ -143,7 +161,10 @@
                 [(equal? type 'List) 'Any]
                 [(and (pair? type) (equal? (car type) 'listof)) (cadr type)]
                 [else #f]))))
-     (define returns (contract->type (FunctionContract-post-condition contract)))
+     (define returns
+       (if (caddr parts)
+           (contract->type (caddr parts))
+           'Any))
      (cond
        [(member #f fixed) #f]
        [(and rest-contract (not rest)) #f]

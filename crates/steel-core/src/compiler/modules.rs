@@ -2160,6 +2160,10 @@ pub struct CompiledModule {
     #[serde(skip)]
     compiled_functions:
         std::sync::OnceLock<Arc<crate::compiler::passes::analysis::ModuleFunctions>>,
+    // The contracts of its functions, read from `compiled_ast` the same way
+    #[serde(skip)]
+    contract_summaries:
+        std::sync::OnceLock<Arc<crate::compiler::passes::contracts::ContractSummaries>>,
     // The syntax-rules macros it defines. The rest of its macro map comes from the prelude
     #[serde(default)]
     own_macros: FxHashSet<InternedString>,
@@ -3048,6 +3052,7 @@ impl CompiledModule {
             downstream_builtins,
             compiled_ast: None,
             compiled_functions: Default::default(),
+            contract_summaries: Default::default(),
             own_macros: FxHashSet::default(),
             reexports: Vec::new(),
         }
@@ -3115,6 +3120,7 @@ impl CompiledModule {
 
     pub(crate) fn replace_compiled_ast(&mut self, ast: Option<ExprKind>) -> Option<ExprKind> {
         self.compiled_functions = Default::default();
+        self.contract_summaries = Default::default();
         core::mem::replace(&mut self.compiled_ast, ast)
     }
 
@@ -3122,6 +3128,18 @@ impl CompiledModule {
         self.compiled_functions.get_or_init(|| {
             Arc::new(crate::compiler::passes::analysis::ModuleFunctions::of(
                 self.compiled_ast.as_ref(),
+            ))
+        })
+    }
+
+    pub(crate) fn contract_summaries(
+        &self,
+        modules: &crate::HashMap<PathBuf, CompiledModule>,
+    ) -> &crate::compiler::passes::contracts::ContractSummaries {
+        self.contract_summaries.get_or_init(|| {
+            Arc::new(crate::compiler::passes::contracts::ContractSummaries::of(
+                self.compiled_ast.as_ref(),
+                modules,
             ))
         })
     }

@@ -59,6 +59,44 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    const ALL: [ErrorKind; 12] = [
+        ErrorKind::ArityMismatch,
+        ErrorKind::FreeIdentifier,
+        ErrorKind::TypeMismatch,
+        ErrorKind::UnexpectedToken,
+        ErrorKind::ContractViolation,
+        ErrorKind::BadSyntax,
+        ErrorKind::ConversionError,
+        ErrorKind::Io,
+        ErrorKind::Parse,
+        ErrorKind::Infallible,
+        ErrorKind::Generic,
+        ErrorKind::MemoryLimit,
+    ];
+
+    /// The symbol a program knows this kind of error by
+    pub fn name(&self) -> &'static str {
+        use ErrorKind::*;
+        match self {
+            ArityMismatch => "arity-mismatch",
+            FreeIdentifier => "free-identifier",
+            TypeMismatch => "type-mismatch",
+            UnexpectedToken => "unexpected-token",
+            ContractViolation => "contract-violation",
+            BadSyntax => "bad-syntax",
+            ConversionError => "conversion-error",
+            Io => "io",
+            Parse => "parse",
+            Infallible => "infallible",
+            Generic => "generic",
+            MemoryLimit => "memory-limit",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ErrorKind> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
     pub fn to_error_code(&self) -> &str {
         use ErrorKind::*;
         match self {

@@ -958,7 +958,12 @@ pub fn stringp(value: &SteelVal) -> bool {
 /// > (mutable-vector? #(1 2))
 /// #false
 /// ```
-#[steel_derive::function(name = "mutable-vector?", args(Any), raises = Never)]
+#[steel_derive::function(
+    name = "mutable-vector?",
+    constant = true,
+    args(Any),
+    raises = Never
+)]
 pub fn mutable_vectorp(value: &SteelVal) -> bool {
     matches!(value, SteelVal::MutableVector(_))
 }
@@ -975,7 +980,12 @@ pub fn mutable_vectorp(value: &SteelVal) -> bool {
 /// > (immutable-vector? (vector 1 2))
 /// #false
 /// ```
-#[steel_derive::function(name = "immutable-vector?", args(Any), raises = Never)]
+#[steel_derive::function(
+    name = "immutable-vector?",
+    constant = true,
+    args(Any),
+    raises = Never
+)]
 pub fn immutable_vectorp(value: &SteelVal) -> bool {
     matches!(value, SteelVal::VectorV(_))
 }
@@ -992,7 +1002,7 @@ pub fn immutable_vectorp(value: &SteelVal) -> bool {
 /// > (char? "a")
 /// #false
 /// ```
-#[steel_derive::function(name = "char?", args(Any), raises = Never)]
+#[steel_derive::function(name = "char?", constant = true, args(Any), raises = Never)]
 pub fn charp(value: &SteelVal) -> bool {
     matches!(value, SteelVal::CharV(_))
 }
@@ -1892,6 +1902,25 @@ fn error_object_message(val: &SteelVal) -> Result<SteelVal> {
     };
 
     Ok(error.message().to_string().into())
+}
+
+/// Returns the kind of an error object as a symbol, like `type-mismatch`,
+/// `arity-mismatch`, `contract-violation` or `generic`.
+///
+/// (error-object-kind error?) -> symbol?
+#[steel_derive::function(name = "error-object-kind", returns = Symbol)]
+fn error_object_kind(val: &SteelVal) -> Result<SteelVal> {
+    let SteelVal::Custom(custom) = val else {
+        stop!(TypeMismatch => "error-object-kind: expected an error object");
+    };
+
+    let value = custom.read();
+
+    let Some(error) = as_underlying_type::<SteelErr>(value.as_ref()) else {
+        stop!(TypeMismatch => "error-object-kind: expected an error object");
+    };
+
+    Ok(SteelVal::SymbolV(error.kind().name().into()))
 }
 
 pub fn lookup_function_name(value: SteelVal) -> Option<SteelVal> {
@@ -3413,6 +3442,7 @@ fn meta_module() -> BuiltInModule {
         .register_native_fn_definition(FEATURE_DYLIB_BUILD_DEFINITION)
         .register_native_fn_definition(COMMAND_LINE_DEFINITION)
         .register_native_fn_definition(ERROR_OBJECT_MESSAGE_DEFINITION)
+        .register_native_fn_definition(ERROR_OBJECT_KIND_DEFINITION)
         .register_native_fn_definition(STEEL_HOME_LOCATION_DEFINITION)
         .register_fn("%#interner-memory-usage", interned_current_memory_usage)
         .register_native_fn_definition(PUSH_MODULE_CONTEXT_DEFINITION)
