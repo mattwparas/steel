@@ -8,7 +8,7 @@
 //! pass that rewrites the program and wants fresh facts returns its result;
 //! the next pass gets a new analysis.
 
-use crate::compiler::session::FACTS;
+use crate::compiler::session::{CONTRACT_CHECKS, FACTS};
 use alloc::format;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -22,7 +22,16 @@ use crate::compiler::passes::analysis::{
     bound_names, struct_predicate_names, Analysis, IdentifierStatus, SemanticInformation,
     BOOLEAN_PRIMITIVES, REORDERABLE_PRIMITIVES,
 };
-use crate::compiler::passes::syntax_bridge::SyntaxBridge;
+use crate::compiler::modules::CompiledModule;
+use crate::compiler::passes::contracts::{ContractFacts, ProvenCalls, ProvenViolation};
+use crate::compiler::passes::syntax_bridge::{identifier_names, quoted_value, SyntaxBridge};
+use crate::compiler::passes::types::{
+    accepted_by_predicate, decided_predicate, infer_types, infer_types_with_contracts,
+    ContractTypes, ContractedCall, PrimitiveSignatures, Ty, TypeInfo,
+};
+use crate::parser::parser::{SourceId, Sources};
+use std::path::PathBuf;
+use crate::steel_vm::engine::ModuleContainer;
 use crate::gc::Gc;
 use crate::rerrs::{ErrorKind, SteelErr};
 use crate::rvals::{Result, SteelVal};
@@ -45,8 +54,122 @@ pub(crate) struct Facts {
     program: Program,
     bridge: *mut SyntaxBridge,
     analysis: Option<Analysis>,
+    types: Option<TypeInfo>,
+    // The types with what a pass declared contracts say taken as known
+    types_given_contracts: Option<TypeInfo>,
+    // The types handed to a pass, which names one by its place here
+    handed_types: Vec<Ty>,
     struct_predicates: Option<FxHashSet<InternedString>>,
     bound: Option<FxHashSet<InternedString>>,
+}
+
+// What a compile tells the passes that look at the checks of contracts, and
+// what they report back.
+pub(crate) struct ContractChecks {
+    builtins: ModuleContainer,
+    // What the names of the contract module's own globals start with
+    library: Option<String>,
+    // Valid while the guard `enter_contract_checks` returned lives: the
+    // compile holds both, and changes neither while a pass runs
+    sources: *const Sources,
+    modules: *const crate::HashMap<PathBuf, CompiledModule>,
+    // What contracts say of the types of values, when that is taken as known
+    contracts: Option<ContractTypes>,
+    // The same, as the pass that checks calls declared it
+    declared: Option<ContractTypes>,
+    // Whether checks the types settle are decided
+    decided: bool,
+    proven: ProvenCalls,
+    facts: ContractFacts,
+    // Whether a call that always breaks a contract is reported
+    reported: bool,
+    // Whether a pass said it changed the program for a contract
+    rewritten: bool,
+    violations: Vec<ProvenViolation>,
+}
+
+impl ContractChecks {
+    pub(crate) fn new(
+        builtins: ModuleContainer,
+        library: Option<String>,
+        sources: &Sources,
+        modules: &crate::HashMap<PathBuf, CompiledModule>,
+    ) -> Self {
+        ContractChecks {
+            builtins,
+            library,
+            sources,
+            modules,
+            contracts: None,
+            declared: None,
+            decided: false,
+            proven: ProvenCalls::Checked,
+            facts: ContractFacts::FindViolations,
+            reported: false,
+            rewritten: false,
+            violations: Vec::new(),
+        }
+    }
+
+    pub(crate) fn handling_proven_calls(mut self, proven: ProvenCalls, facts: ContractFacts) -> Self {
+        self.proven = proven;
+        self.facts = facts;
+        self
+    }
+
+    pub(crate) fn deciding_checks(mut self) -> Self {
+        self.decided = true;
+        self
+    }
+
+    pub(crate) fn reporting_violations(mut self) -> Self {
+        self.reported = true;
+        self
+    }
+}
+
+// Makes `checks` what passes are told until `finish` is called on what this
+// returns, or it is dropped.
+pub(crate) fn enter_contract_checks(checks: ContractChecks) -> ContractChecksGuard {
+    CONTRACT_CHECKS.with(|current| *current.borrow_mut() = Some(checks));
+    ContractChecksGuard
+}
+
+// Whether a pass has said it changed the program for a contract since this
+// was last asked.
+pub(crate) fn contracts_rewritten() -> bool {
+    CONTRACT_CHECKS.with(|current| {
+        (current.borrow_mut().as_mut())
+            .is_some_and(|checks| core::mem::take(&mut checks.rewritten))
+    })
+}
+
+// Has the types the passes ask about take what the pass that checks calls
+// declared as known from here on.
+pub(crate) fn know_declared_contract_types() {
+    CONTRACT_CHECKS.with(|current| {
+        if let Some(checks) = current.borrow_mut().as_mut() {
+            checks.contracts = checks.declared.take();
+        }
+    });
+}
+
+pub(crate) struct ContractChecksGuard;
+
+impl ContractChecksGuard {
+    // The calls passes reported as always breaking a contract
+    pub(crate) fn finish(self) -> Vec<ProvenViolation> {
+        CONTRACT_CHECKS
+            .with(|current| current.borrow_mut().take())
+            .map(|checks| checks.violations)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for ContractChecksGuard {
+    fn drop(&mut self) {
+        CONTRACT_CHECKS.with(|current| *current.borrow_mut() = None);
+    }
 }
 
 impl Facts {
@@ -85,6 +208,45 @@ impl Facts {
         self.analysis.as_ref().unwrap()
     }
 
+    // The types of the program, when a compile says how to work them out
+    // The types of the program, with what `known` picks of the compile's
+    // contract types taken as known
+    fn infer_types_knowing(
+        &mut self,
+        known: fn(&ContractChecks) -> Option<&ContractTypes>,
+    ) -> Option<TypeInfo> {
+        self.analysis();
+        // Safety: see `program`. The analysis is not touched while this borrows it.
+        let exprs = unsafe { &*(self.exprs() as *const [ExprKind]) };
+        let analysis = self.analysis.as_ref()?;
+        CONTRACT_CHECKS.with(|checks| {
+            let checks = checks.borrow();
+            let checks = checks.as_ref()?;
+            let signatures = PrimitiveSignatures::from_modules(&checks.builtins);
+            Some(match known(checks) {
+                Some(contracts) => {
+                    infer_types_with_contracts(exprs, analysis, &signatures, contracts)
+                }
+                None => infer_types(exprs, analysis, &signatures),
+            })
+        })
+    }
+
+    fn types(&mut self) -> Option<&TypeInfo> {
+        if self.types.is_none() {
+            self.types = self.infer_types_knowing(|checks| checks.contracts.as_ref());
+        }
+        self.types.as_ref()
+    }
+
+    fn types_given_contracts(&mut self) -> Option<&TypeInfo> {
+        if self.types_given_contracts.is_none() {
+            self.types_given_contracts =
+                self.infer_types_knowing(|checks| checks.declared.as_ref());
+        }
+        self.types_given_contracts.as_ref()
+    }
+
     fn bound(&mut self) -> &FxHashSet<InternedString> {
         if self.bound.is_none() {
             self.bound = Some(bound_names(self.exprs()));
@@ -111,6 +273,9 @@ fn install<'a>(program: Program, bridge: &'a mut SyntaxBridge) -> FactsGuard<'a>
         program,
         bridge: bridge as *mut SyntaxBridge,
         analysis: None,
+        types: None,
+        types_given_contracts: None,
+        handed_types: Vec::new(),
         struct_predicates: None,
         bound: None,
     };
@@ -401,7 +566,384 @@ fn boolean_primitive(name: SteelVal) -> bool {
     }
 }
 
+/// `(contract-checks-setting name)`: what the compile says of the checks
+/// of contracts, by name: `decide` for whether the ones the types settle
+/// are decided, `verify` for whether a decided one is left in to be
+/// confirmed, and `report` for whether a call that always breaks a contract
+/// is reported. #f for any other name, or when no compile says.
+fn contract_checks_setting(name: SteelVal) -> bool {
+    let SteelVal::SymbolV(name) = name else {
+        return false;
+    };
+    CONTRACT_CHECKS.with(|checks| {
+        checks.borrow().as_ref().is_some_and(|checks| match name.as_str() {
+            "decide" => checks.decided,
+            "verify" => checks.proven == ProvenCalls::Verified,
+            "keep-proven-checks" => checks.proven == ProvenCalls::Checked,
+            "trust-contract-facts" => checks.facts == ContractFacts::DecideChecks,
+            "report" => checks.reported,
+            _ => false,
+        })
+    })
+}
+
+/// `(predicate-decided name reference)`: what the builtin predicate `name`
+/// (a `#%prim.` name) answers for every value the variable can hold where
+/// `reference` reads it: #t or #f, or void when it is not known.
+fn predicate_decided(name: SteelVal, reference: SteelVal) -> Result<SteelVal> {
+    let SteelVal::SymbolV(name) = name else {
+        return Ok(SteelVal::Void);
+    };
+    with_facts(|facts| {
+        let Some(id) = id_of(facts, &reference) else {
+            return SteelVal::Void;
+        };
+        let ty = facts
+            .types()
+            .and_then(|types| types.references.get(&SyntaxObjectId(id)).copied());
+        match ty.and_then(|ty| decided_predicate(name.as_str(), ty)) {
+            Some(decided) => SteelVal::BoolV(decided),
+            None => SteelVal::Void,
+        }
+    })
+}
+
+/// `(report-contract-violation! span message)`: tells the compile that the
+/// call at `span` always breaks a contract. The compile warns or stops, as
+/// it is set to.
+fn report_contract_violation(span: SteelVal, message: SteelVal) -> Result<SteelVal> {
+    use crate::rvals::FromSteelVal;
+    let span = crate::parser::span::Span::from_steelval(&span)?;
+    let SteelVal::StringV(message) = message else {
+        return Err(SteelErr::new(
+            ErrorKind::TypeMismatch,
+            format!("report-contract-violation!: expects a message, found {message}"),
+        ));
+    };
+    CONTRACT_CHECKS.with(|checks| {
+        if let Some(checks) = checks.borrow_mut().as_mut() {
+            checks.violations.push(ProvenViolation {
+                span,
+                message: message.to_string(),
+            });
+        }
+    });
+    Ok(SteelVal::Void)
+}
+
+// The type of `form` in `types`: what a variable holds where `form` reads
+// it, or what `form`, a call, returns
+fn type_in(types: &TypeInfo, form: &SteelVal, id: u32) -> Option<Ty> {
+    let called = matches!(form, SteelVal::SyntaxObject(s) if matches!(s.syntax, SteelVal::ListV(_)));
+    if called {
+        types.calls.get(&id).copied()
+    } else {
+        types.references.get(&SyntaxObjectId(id)).copied()
+    }
+}
+
+fn handed_type(facts: &mut Facts, ty: Option<Ty>) -> SteelVal {
+    match ty {
+        Some(ty) => {
+            facts.handed_types.push(ty);
+            SteelVal::IntV(facts.handed_types.len() as isize - 1)
+        }
+        None => SteelVal::BoolV(false),
+    }
+}
+
+fn type_handed(facts: &Facts, handle: &SteelVal) -> Option<Ty> {
+    match handle {
+        SteelVal::IntV(place) => facts.handed_types.get(usize::try_from(*place).ok()?).copied(),
+        _ => None,
+    }
+}
+
+/// `(form-type form)`: the type of what a variable holds where `form` reads
+/// it, or of what `form`, a call, returns. #f when nothing is known. A type
+/// is only something to hand back to `type-decides` and `type-shown`.
+fn form_type(form: SteelVal) -> Result<SteelVal> {
+    with_facts(|facts| {
+        let ty = id_of(facts, &form)
+            .and_then(|id| type_in(facts.types()?, &form, id));
+        handed_type(facts, ty)
+    })
+}
+
+/// `(form-type-given-contracts form)`: `form-type`, with what
+/// `declare-contract-types!` was told taken as known.
+fn form_type_given_contracts(form: SteelVal) -> Result<SteelVal> {
+    with_facts(|facts| {
+        let ty = id_of(facts, &form)
+            .and_then(|id| type_in(facts.types_given_contracts()?, &form, id));
+        handed_type(facts, ty)
+    })
+}
+
+/// `(type-decides name type)`: what the builtin predicate `name` (a
+/// `#%prim.` name) answers for every value of `type`: #t or #f, or void
+/// when it is not known.
+fn type_decides(name: SteelVal, ty: SteelVal) -> Result<SteelVal> {
+    let SteelVal::SymbolV(name) = name else {
+        return Ok(SteelVal::Void);
+    };
+    with_facts(|facts| {
+        match type_handed(facts, &ty).and_then(|ty| decided_predicate(name.as_str(), ty)) {
+            Some(decided) => SteelVal::BoolV(decided),
+            None => SteelVal::Void,
+        }
+    })
+}
+
+/// `(type-shown type)`: `type` as text for a message
+fn type_shown(ty: SteelVal) -> Result<SteelVal> {
+    with_facts(|facts| {
+        let shown = type_handed(facts, &ty)
+            .and_then(|ty| Some(facts.types()?.show(ty)))
+            .unwrap_or_default();
+        SteelVal::StringV(shown.into())
+    })
+}
+
+// The type `accepted` describes: `top`, `(predicate name)` for the values a
+// builtin predicate accepts, and `(both a b)` and `(either a b)` of those
+fn accepted_type(accepted: &SteelVal) -> Ty {
+    let SteelVal::ListV(parts) = accepted else {
+        return Ty::TOP;
+    };
+    let parts: Vec<&SteelVal> = parts.iter().collect();
+    match parts.as_slice() {
+        [SteelVal::SymbolV(kind), SteelVal::SymbolV(name)] if kind.as_str() == "predicate" => {
+            accepted_by_predicate(name.as_str()).unwrap_or(Ty::TOP)
+        }
+        [SteelVal::SymbolV(kind), a, b] if kind.as_str() == "both" => {
+            accepted_type(a).intersect(accepted_type(b))
+        }
+        [SteelVal::SymbolV(kind), a, b] if kind.as_str() == "either" => {
+            accepted_type(a).union(accepted_type(b))
+        }
+        _ => Ty::TOP,
+    }
+}
+
+fn accepted_types(accepted: &SteelVal) -> Vec<Ty> {
+    match accepted {
+        SteelVal::ListV(each) => each.iter().map(accepted_type).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `(declare-contract-types! said)`: what contracts say of the types of
+/// the program's values, for `form-type-given-contracts` and, when the
+/// compile trusts it, for the passes after. Each of `said` is one of
+/// `(checked name leading arguments result)`, for a function that checks a
+/// contract and takes `leading` arguments before the function's own;
+/// `(reported name result)`, for what a report given `name` returns when
+/// the contract holds after all; `(entered name arguments)`, for a function
+/// only called with arguments its contract accepts; and `(reports name)`,
+/// for a function that reports a violation. Types are as `accepted_type`
+/// reads them.
+fn declare_contract_types(said: SteelVal) -> Result<SteelVal> {
+    let SteelVal::ListV(said) = &said else {
+        return Err(SteelErr::new(
+            ErrorKind::TypeMismatch,
+            format!("declare-contract-types!: expects a list, found {said}"),
+        ));
+    };
+    let mut types = ContractTypes::default();
+    for entry in said.iter() {
+        let SteelVal::ListV(entry) = entry else {
+            continue;
+        };
+        let entry: Vec<&SteelVal> = entry.iter().collect();
+        let [SteelVal::SymbolV(kind), SteelVal::SymbolV(name), rest @ ..] = entry.as_slice() else {
+            continue;
+        };
+        let name = InternedString::from(name.as_str());
+        match (kind.as_str(), rest) {
+            ("checked", [SteelVal::IntV(leading), arguments, result]) => {
+                types.checked.insert(
+                    name,
+                    ContractedCall {
+                        leading: *leading as usize,
+                        arguments: accepted_types(arguments),
+                        result: accepted_type(result),
+                    },
+                );
+            }
+            ("reported", [result]) => {
+                types.reported.insert(name, accepted_type(result));
+            }
+            ("entered", [arguments]) => {
+                types.entered.insert(name, accepted_types(arguments));
+            }
+            ("reports", []) => {
+                types.reports.insert(name);
+            }
+            _ => {}
+        }
+    }
+    with_facts(|facts| facts.types_given_contracts = None)?;
+    CONTRACT_CHECKS.with(|checks| {
+        if let Some(checks) = checks.borrow_mut().as_mut() {
+            checks.declared = (!types.is_empty()).then_some(types);
+        }
+    });
+    Ok(SteelVal::Void)
+}
+
+/// `(contracts-rewritten!)`: tells the compile that the pass changed the
+/// program for a contract, so that what it knows of the program is made
+/// again.
+fn contracts_rewritten_by_pass() {
+    CONTRACT_CHECKS.with(|checks| {
+        if let Some(checks) = checks.borrow_mut().as_mut() {
+            checks.rewritten = true;
+        }
+    });
+}
+
+/// `(source-path source)`: the path of the file a span is in, by the
+/// number the span has for it, or #f when it has none.
+fn source_path(source: SteelVal) -> SteelVal {
+    let SteelVal::IntV(source) = source else {
+        return SteelVal::BoolV(false);
+    };
+    CONTRACT_CHECKS.with(|checks| {
+        let checks = checks.borrow();
+        let path = checks.as_ref().and_then(|checks| {
+            // Safety: see `sources`
+            let sources = unsafe { &*checks.sources };
+            sources.get_path(&SourceId(u32::try_from(source).ok()?))
+        });
+        match path {
+            Some(path) => SteelVal::StringV(path.to_string_lossy().into_owned().into()),
+            None => SteelVal::BoolV(false),
+        }
+    })
+}
+
+/// `(contract-records)`: the records the pass that writes contracts out
+/// left in the modules compiled so far, as data: those of each module that
+/// has one for a name the program uses.
+fn contract_records() -> Result<SteelVal> {
+    with_facts(|facts| {
+        let names = identifier_names(facts.exprs());
+        CONTRACT_CHECKS.with(|checks| {
+            let checks = checks.borrow();
+            let Some(checks) = checks.as_ref() else {
+                return Ok(SteelVal::ListV(Default::default()));
+            };
+            // Safety: see `sources`
+            let modules = unsafe { &*checks.modules };
+            let mut records = Vec::new();
+            for module in modules.values() {
+                let found = module.contract_records();
+                if found.iter().any(|(name, _)| names.contains(name)) {
+                    for (_, record) in found {
+                        records.push(quoted_value(record)?);
+                    }
+                }
+            }
+            Ok(SteelVal::ListV(records.into()))
+        })
+    })?
+}
+
+/// `(contract-library-prefix)`: what the names of the contract module's own
+/// globals start with in the program, or #f when the module isn't loaded.
+fn contract_library_prefix() -> SteelVal {
+    CONTRACT_CHECKS.with(|checks| {
+        (checks.borrow().as_ref())
+            .and_then(|checks| checks.library.clone())
+            .map_or(SteelVal::BoolV(false), |prefix| SteelVal::StringV(prefix.into()))
+    })
+}
+
+/// `(keyword-function-definition name leading parameters body)`: the
+/// definition of `name` as a function that takes `leading`, a list of names,
+/// and then `parameters`, each a list of the keyword it is given by or #f,
+/// its name, and what it is when left out or #f for one that has to be
+/// given. Arguments by keyword and ones that can be left out are read the
+/// way the rest of the program reads them by now.
+fn keyword_function_definition(
+    name: SteelVal,
+    leading: SteelVal,
+    parameters: SteelVal,
+    body: SteelVal,
+) -> Result<SteelVal> {
+    use steel_parser::ast::{Define, LambdaFunction, List};
+    use steel_parser::parser::SyntaxObject;
+    use steel_parser::tokens::Datum;
+
+    let malformed = |what: &str| SteelErr::new(ErrorKind::TypeMismatch, format!("keyword-function-definition: {what}"));
+    let name_of = |value: &SteelVal| match value {
+        SteelVal::SymbolV(name) => Ok(ExprKind::atom(name.as_str())),
+        other => Err(malformed(&format!("expects a name, found {other}"))),
+    };
+    let (SteelVal::ListV(leading), SteelVal::ListV(parameters)) = (&leading, &parameters) else {
+        return Err(malformed("expects lists of names and of parameters"));
+    };
+    with_facts(|facts| {
+        // Safety: see `bridge`
+        let bridge = unsafe { &mut *facts.bridge };
+        let mut decode = |value: &SteelVal| -> Result<ExprKind> {
+            let forms = crate::list![value.clone()];
+            let mut decoded = bridge.decode_detached(&forms)?;
+            decoded.pop().ok_or_else(|| malformed("nothing to decode"))
+        };
+        let mut arguments = thin_vec::ThinVec::new();
+        for name in leading.iter() {
+            arguments.push(name_of(name)?);
+        }
+        for parameter in parameters.iter() {
+            let SteelVal::ListV(parameter) = parameter else {
+                return Err(malformed("a parameter is a list"));
+            };
+            let [keyword, name, left_out] = parameter.iter().collect::<Vec<_>>()[..] else {
+                return Err(malformed("a parameter is a keyword, a name and a default"));
+            };
+            if !matches!(keyword, SteelVal::BoolV(false)) {
+                arguments.push(decode(keyword)?);
+            }
+            arguments.push(match left_out {
+                SteelVal::BoolV(false) => name_of(name)?,
+                left_out => {
+                    let pair = alloc::vec![name_of(name)?, decode(left_out)?];
+                    ExprKind::List(List::new(thin_vec::ThinVec::from(pair)))
+                }
+            });
+        }
+        let function = ExprKind::LambdaFunction(alloc::boxed::Box::new(LambdaFunction::new(
+            arguments,
+            decode(&body)?,
+            SyntaxObject::default(Datum::Lambda),
+        )));
+        let mut definition = ExprKind::Define(alloc::boxed::Box::new(Define::new(
+            name_of(&name)?,
+            function,
+            SyntaxObject::default(Datum::Define),
+        )));
+        crate::parser::expand_visitor::expand_keyword_arguments(&mut definition)?;
+        bridge.encode_detached(&definition)
+    })?
+}
+
 pub(crate) fn register(module: &mut BuiltInModule) {
+    module
+        .register_fn("contract-library-prefix", contract_library_prefix)
+        .register_fn("form-type", form_type)
+        .register_fn("form-type-given-contracts", form_type_given_contracts)
+        .register_fn("type-decides", type_decides)
+        .register_fn("type-shown", type_shown)
+        .register_fn("declare-contract-types!", declare_contract_types)
+        .register_fn("contracts-rewritten!", contracts_rewritten_by_pass)
+        .register_fn("source-path", source_path)
+        .register_fn("contract-records", contract_records)
+        .register_fn("keyword-function-definition", keyword_function_definition)
+        .register_fn("contract-checks-setting", contract_checks_setting)
+        .register_fn("predicate-decided", predicate_decided)
+        .register_fn("report-contract-violation!", report_contract_violation);
     module
         .register_fn("binding-info", binding_info)
         .register_fn("function-info", function_info)

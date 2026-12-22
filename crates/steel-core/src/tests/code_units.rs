@@ -192,3 +192,23 @@ fn the_compiles_of_a_dropped_engine_are_skipped() {
     // About 320 queued, and the 170 or so that nothing calls skip anyway
     assert!(after - before > 250, "{} compiles skipped", after - before);
 }
+
+// The engine keeps the prototype of a closure that captures something by
+// value. Compiled in the background, the queue holds the only handle to the
+// copy it compiles, and that compile is not skipped for having no other
+// holder: a closure made once it is done has the compiled code.
+#[test]
+fn a_closure_that_captures_is_compiled() {
+    let mut engine = Engine::new();
+    run(
+        &mut engine,
+        "(define (make-adder n) (lambda (x) (+ x n)))
+         (define made-before (make-adder 1))
+         (#%jit-drain)",
+    );
+    let SteelVal::Closure(made_after) = run(&mut engine, "(make-adder 2)") else {
+        panic!("make-adder did not return a closure");
+    };
+    assert!(made_after.super_instructions().is_some());
+    assert_eq!(run(&mut engine, "(+ (made-before 1) ((make-adder 2) 1))"), SteelVal::IntV(5));
+}

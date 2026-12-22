@@ -57,6 +57,17 @@
          lower-rest
          unused-lets
          fold-primitives
+         ;; What a compile says of the checks of contracts, and what the
+         ;; types say of a builtin predicate on a variable (pass_queries.rs)
+         contract-checks-setting
+         predicate-decided
+         report-contract-violation!
+         decide-contract-checks
+         report-certain-violations
+         ;; (all? ok? items), and the value of a `let` binding pair
+         all?
+         binding-value
+         place-of-call
          ;; (rebuild form parts): `form` with new parts, keeping its span, scopes
          ;; and identity. Use it rather than datum->syntax to rebuild a form a
          ;; pass was given.
@@ -107,7 +118,14 @@
            [else name]))))
 
 ;; Where passes can run, in the order compilation reaches them
-(define pass-points '(after-constant-folding after-analysis-passes after-inlining before-code-generation))
+;; `write-contracts` and `check-contract-calls` are where the passes for
+;; contracts run: before names are resolved across modules, and after it
+(define pass-points
+  '(after-constant-folding after-analysis-passes
+                           write-contracts
+                           check-contract-calls
+                           after-inlining
+                           before-code-generation))
 
 ;; Passes with a Rust version, each run where the compiler runs that version.
 ;; The site is the pass's name.
@@ -1012,6 +1030,145 @@
       (datum->syntax call result)
       call))
 
+;; ---------------------------------------------------------------------------
+;; Contracts. The checks of a contract are written out as tests, each with a
+;; call that reports the violation as what runs when it fails:
+;; (if (fixnum? x) body (#%contract-violation f##contract-slow site x)).
+;; Once inlined into a caller, a test can be settled by what is known there.
+
+;; What separates a module's prefix from a name in it
+(define module-prefix-end "__%#__")
+
+;; An identifier's name as a string, split into the prefix of the module
+;; that defines it and the name in that module
+(define (prefix-and-name identifier)
+  (define name (symbol->string (identifier-name identifier)))
+  (define pieces (split-many name module-prefix-end))
+  (if (null? (cdr pieces))
+      (cons "" name)
+      (let ([own (last pieces)])
+        (cons (substring name 0 (- (string-length name) (string-length own))) own))))
+
+;; The contract module's functions that report a broken contract, each with
+;; what it says was broken
+(define contract-reports
+  '(("#%contract-violation" . "this call")
+    ("#%contract-result-violation" . "the result of this call")
+    ("#%dependent-result-violation" . "the result of this call")
+    ("#%function-argument-violation" . "how a function passed here is called")
+    ("#%function-argument-result-violation" . "what a function passed here returns")))
+
+;; What a call of one of those says was broken, or #f for any other form.
+;; Each takes the function `bind/c` made first.
+(define (reported-as stx)
+  (match-syntax stx
+    [(list head made _ ...)
+     #:when (and (identifier? head) (identifier? made))
+     (let ([report (assoc (cdr (prefix-and-name head)) contract-reports)]) (and report (cdr report)))]
+    [_ #f]))
+
+;; The call in `stx` that reports a violation, when running `stx` always
+;; reaches one
+(define (certain-report stx)
+  (match-syntax stx
+    [(list 'quote _) #f]
+    [(list 'if _ then otherwise) (and (certain-report otherwise) (certain-report then))]
+    [(list 'let _ body) (certain-report body)]
+    [(list 'begin parts ...) (and (pair? parts) (certain-report (last parts)))]
+    [_ (and (reported-as stx) stx)]))
+
+;; The call that says the compiler was wrong to take the check `predicate`
+;; makes as decided, for a program whose reports are made by `report`
+(define (proof-failure report predicate)
+  (define library (car (prefix-and-name (car (syntax-e report)))))
+  (datum->syntax predicate
+                 (list (datum->syntax predicate
+                                      (string->symbol (string-append library "#%contract-proof-failed")))
+                       (cdr (prefix-and-name predicate)))))
+
+;; `test`, what a check tests, with each builtin predicate on a variable that
+;; the types settle decided: a predicate call, or `and/c` and `or/c` of them
+;; as `if`s, inside the `let` that names what it depends on. When decided
+;; checks are being verified, the call stays, and coming out the other way
+;; runs `(wrong predicate)`.
+(define (decided-test test wrong)
+  (match-syntax test
+    [(list (and keyword 'if) first second third)
+     (rebuild test
+              (list keyword
+                    (decided-test first wrong)
+                    (decided-test second wrong)
+                    (decided-test third wrong)))]
+    [(list (and keyword 'let) bindings body)
+     (rebuild test (list keyword bindings (decided-test body wrong)))]
+    [(list predicate value)
+     #:when (and (identifier? predicate) (identifier? value))
+     (let ([decided (predicate-decided (identifier-name predicate) value)])
+       (cond
+         [(void? decided) test]
+         [(not (contract-checks-setting 'verify)) (datum->syntax test decided)]
+         [decided (datum->syntax test (list (datum->syntax test 'if) test #t (wrong predicate)))]
+         [else (datum->syntax test (list (datum->syntax test 'if) test (wrong predicate) #f))]))]
+    [_ test]))
+
+;; Decides the checks of contracts that the types of the values settle.
+;; Constant folding then takes the check away, or leaves only the report that
+;; it failed.
+(define (decide-contract-checks stx)
+  (match-syntax stx
+    [(list 'quote _) stx]
+    [(list (and keyword 'if) test then otherwise)
+     (let* ([report (certain-report otherwise)]
+            [test (if report
+                      (decided-test test (lambda (predicate) (proof-failure report predicate)))
+                      test)])
+       (rebuild stx
+                (list keyword
+                      (decide-contract-checks test)
+                      (decide-contract-checks then)
+                      (decide-contract-checks otherwise))))]
+    [_ (map-subforms decide-contract-checks stx)]))
+
+;; Where a call that was inlined is in the source: the call's own place, or
+;; that of the function it names. #f when neither has one.
+(define (place-of-call call)
+  (define (sourced span)
+    (and (int? (list-ref span 2)) span))
+  (or (sourced (syntax-span call)) (sourced (syntax-span (car (syntax-e call))))))
+
+(define (report-certain-violation report)
+  (define place (place-of-call report))
+  (define made (cdr (prefix-and-name (cadr (syntax-e report)))))
+  (when place
+    (report-contract-violation! place
+                                (string-append (reported-as report)
+                                               " always breaks the contract of "
+                                               (trim-end-matches made "##contract-slow")))))
+
+;; Reports the calls in `stx` that are known to break a contract whenever
+;; they run. A check left to run keeps the report of its failure as what it
+;; does when it fails, so a report anywhere else is of a check that was
+;; decided, and failed.
+(define (report-certain-violations stx)
+  (define report (certain-report stx))
+  (if report
+      (report-certain-violation report)
+      (match-syntax stx
+        [(list 'quote _) void]
+        [(list 'if test then otherwise)
+         (begin
+           (report-certain-violations test)
+           (report-certain-violations then)
+           (unless (certain-report otherwise)
+             (report-certain-violations otherwise)))]
+        [(list (or 'define 'lambda 'set!) _ body) (report-certain-violations body)]
+        [(list 'let (list pairs ...) body)
+         (begin
+           (for-each (lambda (pair) (report-certain-violations (binding-value pair))) pairs)
+           (report-certain-violations body))]
+        [(list parts ...) (for-each report-certain-violations parts)]
+        [_ void])))
+
 (register-pass! 'anonymous-lets 'anonymous-lets 'steel
                 (lambda (exprs context) (map anonymous-lets exprs)))
 (register-pass! 'empty-lets 'empty-lets 'steel (lambda (exprs context) (map empty-lets exprs)))
@@ -1021,3 +1178,13 @@
 (register-pass! 'unused-lets 'after-inlining 'off (lambda (exprs context) (map unused-lets exprs)))
 (register-pass! 'fold-primitives 'after-analysis-passes 'off
                 (lambda (exprs context) (map fold-primitives exprs)))
+(register-pass! 'decide-contract-checks 'after-inlining 'steel
+                (lambda (exprs context)
+                  (if (contract-checks-setting 'decide)
+                      (map decide-contract-checks exprs)
+                      exprs)))
+(register-pass! 'report-certain-violations 'before-code-generation 'steel
+                (lambda (exprs context)
+                  (when (contract-checks-setting 'report)
+                    (for-each report-certain-violations exprs))
+                  exprs))

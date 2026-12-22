@@ -287,13 +287,13 @@ pub(crate) struct BackgroundJob {
     self_slot: bool,
 }
 
-/// What a queued compile waits on to be worth doing.
+// What a queued compile waits on to be worth doing.
 enum InUse {
-    /// Something other than the queue holding the function
+    // Something other than the queue holding the function
     WhileHeld,
-    /// The function's engine. The queue holds the only handle to a
-    /// closure's prototype: the engine keeps its own by value, and each
-    /// closure made from it is another function with the same body.
+    // The function's engine. The queue holds the only handle to a
+    // closure's prototype: the engine keeps its own by value, and each
+    // closure made from it is another function with the same body.
     WithItsEngine,
 }
 

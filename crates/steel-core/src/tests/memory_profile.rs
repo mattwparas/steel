@@ -34,6 +34,10 @@ fn each_required_module_costs_little() {
         engine.compile_and_run_raw_program(text).unwrap();
         engine.memory_budget().unwrap().live()
     };
+    // The names these modules intern go in a table every engine shares,
+    // which grows a few megabytes at a time and charges whichever engine is
+    // compiling then. Compiled once before, the names are there already.
+    live(11);
     let one = live(1);
     let eleven = live(11);
     let each = eleven.saturating_sub(one) / 10;

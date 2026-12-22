@@ -2289,14 +2289,38 @@ impl Compiler {
         analysis.populate_captures(&expanded_statements);
         let mut semantic = SemanticAnalysis::from_analysis(&mut expanded_statements, analysis);
 
-        if super::passes::contracts::specialize_flat_contracts(
-            semantic.exprs,
-            &semantic.analysis,
-            self.modules(),
-        ) {
+        // What the passes that look at contracts are told, from here to
+        // code generation
+        let proven_calls = if debug {
+            ProvenCalls::Checked
+        } else {
+            self.proven_calls
+        };
+        let contract_facts = self.contract_facts.when(proven_calls);
+        let mut told = super::passes::pass_queries::ContractChecks::new(
+            self.builtin_modules.clone(),
+            super::passes::contracts::library_prefix(self.modules()),
+            &self.sources,
+            self.module_manager.modules(),
+        )
+        .handling_proven_calls(proven_calls, contract_facts);
+        if !debug && crate::config::config().decide_contract_checks {
+            told = told.deciding_checks();
+        }
+        if self.check_contracts != ContractChecking::Off {
+            told = told.reporting_violations();
+        }
+        let contract_checks = super::passes::pass_queries::enter_contract_checks(told);
+        // A function under a contract gets one that makes the contract's
+        // checks as plain tests. The inliner reads a module's functions from
+        // its recorded code, where a `define/contract` function is still the
+        // one without checks.
+        let written = core::mem::take(semantic.exprs);
+        *semantic.exprs = self
+            .steel_passes
+            .run(self.kernel.as_mut(), "write-contracts", written)?;
+        if super::passes::pass_queries::contracts_rewritten() {
             semantic.refresh_variables();
-            // The inliner reads a module's functions from its recorded code,
-            // where a `define/contract` function is still the one without checks
             self.record_compiled_modules(semantic.exprs);
         }
 
@@ -2313,40 +2337,13 @@ impl Compiler {
 
         // Calls of contracted functions are by the functions' own names now.
         // Each is checked where it is, before inlining moves anything.
-        let proven_calls = if debug {
-            ProvenCalls::Checked
-        } else {
-            self.proven_calls
-        };
-        let mut contract_violations = Vec::new();
-        {
-            let analysis = &semantic.analysis;
-            let builtins = &self.builtin_modules;
-            let checked = super::passes::contracts::check_contracted_calls(
-                semantic.exprs,
-                self.module_manager.modules(),
-                &self.sources,
-                proven_calls,
-                self.contract_facts.when(proven_calls),
-                |exprs, contracts| {
-                    let signatures =
-                        super::passes::types::PrimitiveSignatures::from_modules(builtins);
-                    match contracts {
-                        Some(contracts) => super::passes::types::infer_types_with_contracts(
-                            exprs,
-                            analysis,
-                            &signatures,
-                            contracts,
-                        ),
-                        None => super::passes::types::infer_types(exprs, analysis, &signatures),
-                    }
-                },
-            );
-            contract_violations = checked.violations;
-            if checked.changed {
-                semantic.refresh_variables();
-                self.record_compiled_modules(semantic.exprs);
-            }
+        let checked = core::mem::take(semantic.exprs);
+        *semantic.exprs =
+            self.steel_passes
+                .run(self.kernel.as_mut(), "check-contract-calls", checked)?;
+        if super::passes::pass_queries::contracts_rewritten() {
+            semantic.refresh_variables();
+            self.record_compiled_modules(semantic.exprs);
         }
 
         if !debug {
@@ -2465,44 +2462,16 @@ impl Compiler {
 
         let mut analysis = semantic.into_analysis();
 
-        // The checks of contracts are inlined into their callers by now. The
-        // ones the types of the arguments settle are decided here, and the
-        // constant folding below takes them away.
-        if !debug
+        // The checks of contracts are inlined into their callers by now. A
+        // pass written in Steel decides the ones the types of the arguments
+        // settle, and the constant folding below takes them away. Another
+        // one, before code generation, reports the calls left that always
+        // break a contract.
+        let trusted = !debug
             && crate::config::config().decide_contract_checks
-            && super::passes::contracts::has_contract_checks(&expanded_statements)
-        {
-            analysis.fresh_from_exprs(&expanded_statements);
-            analysis.populate_captures(&expanded_statements);
-            let signatures =
-                super::passes::types::PrimitiveSignatures::from_modules(&self.builtin_modules);
-            let decided_by_contracts =
-                self.contract_facts.when(proven_calls) == ContractFacts::DecideChecks;
-            let contracts = decided_by_contracts
-                .then(|| {
-                    super::passes::contracts::contract_types(
-                        &expanded_statements,
-                        self.module_manager.modules(),
-                    )
-                })
-                .flatten();
-            let types = match &contracts {
-                Some(contracts) => super::passes::types::infer_types_with_contracts(
-                    &expanded_statements,
-                    &analysis,
-                    &signatures,
-                    contracts,
-                ),
-                None => {
-                    super::passes::types::infer_types(&expanded_statements, &analysis, &signatures)
-                }
-            };
-            super::passes::contracts::decide_checks_by_type(
-                &mut expanded_statements,
-                &types,
-                self.module_manager.modules(),
-                proven_calls,
-            );
+            && contract_facts == ContractFacts::DecideChecks;
+        if trusted {
+            super::passes::pass_queries::know_declared_contract_types();
         }
 
         let expanded_statements = self.steel_pass_point("after-inlining", expanded_statements)?;
@@ -2653,18 +2622,20 @@ impl Compiler {
         self.analysis = semantic.into_analysis();
         self.analysis.shrink_capacity();
 
-        if self.check_contracts != ContractChecking::Off {
-            // Inlining and constant folding decide checks the pass above could not
-            for violation in super::passes::contracts::proven_violations(&expanded_statements) {
-                if !contract_violations.iter().any(|x| x.span == violation.span) {
-                    contract_violations.push(violation);
-                }
-            }
-            self.report_contract_violations(contract_violations)?;
-        }
-
         let expanded_statements =
             self.steel_pass_point("before-code-generation", expanded_statements)?;
+
+        // Inlining and constant folding decide checks the pass that checks
+        // calls could not, and find again the ones it reported, which said more
+        let mut contract_violations: Vec<super::passes::contracts::ProvenViolation> = Vec::new();
+        for violation in contract_checks.finish() {
+            if !contract_violations.iter().any(|x| x.span == violation.span) {
+                contract_violations.push(violation);
+            }
+        }
+        if self.check_contracts != ContractChecking::Off {
+            self.report_contract_violations(contract_violations)?;
+        }
 
         if crate::config::config().debug_ast {
             steel_parser::ast::AstTools::pretty_print(&expanded_statements);

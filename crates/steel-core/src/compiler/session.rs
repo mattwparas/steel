@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use steel_parser::scopes::{Scope, ScopeSetId};
 
 use crate::compiler::modules::RequireContext;
-use crate::compiler::passes::pass_queries::Facts;
+use crate::compiler::passes::pass_queries::{ContractChecks, Facts};
 use crate::parser::expand_visitor::ScopeChain;
 use crate::parser::interner::InternedString;
 use crate::parser::kernel::MacroInput;
@@ -246,6 +246,9 @@ compile_session! {
             RefCell::new((String::new(), 0));
         /// What the pass running now has worked out about the program
         FACTS facts: RefCell<Option<Facts>> = RefCell::new(None);
+        /// What the compile running now tells passes about contract checks,
+        /// and what they report back
+        CONTRACT_CHECKS contract_checks: RefCell<Option<ContractChecks>> = RefCell::new(None);
         /// Set while the pass engine is made or used: code it compiles doesn't
         /// run passes written in Steel
         IN_PASS_ENGINE in_pass_engine: Cell<bool> = Cell::new(false);

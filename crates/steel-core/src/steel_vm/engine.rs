@@ -487,7 +487,7 @@ impl HostModule {
 }
 
 // The program the Steel passes' engine runs: its value is the registry's `passes-at`
-pub(crate) const PASS_ENGINE_PROGRAM: &str = "(require \"#%private/steel/passes\")\npasses-at\n";
+pub(crate) const PASS_ENGINE_PROGRAM: &str = "(require \"#%private/steel/passes\")\n(require \"#%private/steel/contract-passes\")\n(require \"#%private/steel/contract-calls\")\npasses-at\n";
 
 impl Engine {
     pub fn enter_safepoint<T, F: FnMut() -> T>(&mut self, mut thunk: F) -> T {

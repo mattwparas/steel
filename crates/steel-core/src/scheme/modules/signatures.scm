@@ -49,7 +49,7 @@
     [(and (pair? type) (equal? (car type) 'custom)) (custom/c (cadr type))]
     [else (error "signature->contract: unknown type" type)]))
 
-(define (clause name clauses)
+(define (clause-named name clauses)
   (let ([found (assoc name clauses)]) (if found (cdr found) #f)))
 
 ;;@doc
@@ -63,8 +63,8 @@
 ;; (signature->contract (function-signature string-length)) ;; => (-> string? fixnum?)
 ;; ```
 (define (signature->contract signature)
-  (define args (and signature (clause 'args signature)))
-  (define returns (and signature (clause 'returns signature)))
+  (define args (and signature (clause-named 'args signature)))
+  (define returns (and signature (clause-named 'returns signature)))
   (cond
     [(not args) #f]
     [else

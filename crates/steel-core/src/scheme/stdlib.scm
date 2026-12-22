@@ -992,13 +992,13 @@
     [(module gen-defines mod
        (contract/out name contract))
      (define name
-       (bind/c contract (%proto-hash-get% mod 'name)))]
+       (bind/c contract (%proto-hash-get% mod 'name) 'name))]
     [(module gen-defines mod
        (contract/out name contract)
        rest ...)
      (begin
        (define name
-         (bind/c contract (%proto-hash-get% mod 'name)))
+         (bind/c contract (%proto-hash-get% mod 'name) 'name))
        (module gen-defines mod
          rest ...))]
 
@@ -1744,7 +1744,8 @@
 
 (define-syntax contract/out
   (syntax-rules ()
-    [(contract/out name contract) (%require-ident-spec name (bind/c contract name 'name))]))
+    [(contract/out name contract)
+     (%require-ident-spec name (bind/c contract name 'name (#%contract-location contract)))]))
 
 ;; What `delay` makes: a box with the function that computes the value, then
 ;; with a list of the value once it has.

@@ -69,6 +69,8 @@ pub(crate) struct SyntaxBridge {
     // copies, while copies the program already had keep theirs
     occurrences: FxHashMap<u32, u32>,
     handed_out: FxHashMap<u32, u32>,
+    // How many `quote`s the form being decoded is inside
+    quoted: usize,
 }
 
 fn fresh() -> u32 {
@@ -137,6 +139,12 @@ impl SyntaxBridge {
             };
             (entry.node_id, rest)
         })
+    }
+
+    /// `expr`, which is not part of the program yet, as syntax a pass can
+    /// put in it
+    pub(crate) fn encode_detached(&mut self, expr: &ExprKind) -> Result<SteelVal> {
+        self.encode(expr)
     }
 
     /// `decode_program`, leaving the bridge as it was: for a look at what a
@@ -443,11 +451,13 @@ impl SyntaxBridge {
                 self.decode_core(s, items, form)
             }
             // A core form when its head names one and a pass wrote it: the
-            // program's own heads are tokens, not symbols
-            _ if items
-                .iter()
-                .next()
-                .is_some_and(|head| self.names_core_form(head)) =>
+            // program's own heads are tokens, not symbols. Quoted data is
+            // data whatever its head.
+            _ if self.quoted == 0
+                && items
+                    .iter()
+                    .next()
+                    .is_some_and(|head| self.names_core_form(head)) =>
             {
                 self.decode_core(s, items, None)
             }
@@ -611,8 +621,11 @@ impl SyntaxBridge {
             }
             Datum::Quote => {
                 arity(2)?;
+                self.quoted += 1;
+                let expr = self.decode(items[1]);
+                self.quoted -= 1;
                 Ok(ExprKind::Quote(Box::new(Quote {
-                    expr: self.decode(items[1])?,
+                    expr: expr?,
                     location,
                 })))
             }
@@ -737,6 +750,23 @@ fn token_for(datum: &SteelVal) -> Result<Datum<InternedString>> {
             )))
         }
     })
+}
+
+/// Quoted data as the value it is, with each name as the program has it.
+pub(crate) fn quoted_value(expr: &ExprKind) -> Result<SteelVal> {
+    match expr {
+        ExprKind::Atom(a) => {
+            SteelVal::try_from(a.syn.ty.clone()).map_err(|err| err.with_span(a.syn.span))
+        }
+        ExprKind::List(l) if !l.improper => {
+            let items: Result<Vec<SteelVal>> = l.args.iter().map(quoted_value).collect();
+            Ok(SteelVal::ListV(items?.into()))
+        }
+        ExprKind::Quote(q) => Ok(SteelVal::ListV(
+            alloc::vec![SteelVal::SymbolV("quote".into()), quoted_value(&q.expr)?].into(),
+        )),
+        other => Err(conversion_error(format!("{other} is not quoted data"))),
+    }
 }
 
 // `==`, except a float is the same as itself even when it's NaN, in a
@@ -1158,6 +1188,32 @@ mod tests {
         );
         let back = bridge.decode_program(&syntax).unwrap();
         assert_eq!(first_difference(&exprs, &back), None);
+    }
+
+    // Data a pass quotes stays data, whatever form it looks like
+    #[test]
+    fn quoted_data_a_pass_writes_is_not_code() {
+        let int = |i| stx(SteelVal::IntV(i));
+        let binding = list(vec![list(vec![sym("a"), int(1)])]);
+        let quoted = list(vec![
+            sym("quote"),
+            list(vec![
+                list(vec![sym("let"), binding, sym("a")]),
+                list(vec![sym("if"), int(1), int(2), int(3)]),
+                list(vec![sym("quote"), sym("z")]),
+            ]),
+        ]);
+        let ExprKind::Quote(quote) = decode_one(quoted).unwrap() else {
+            panic!("not a quote");
+        };
+        let ExprKind::List(data) = &quote.expr else {
+            panic!("{}", quote.expr);
+        };
+        for (item, head) in data.args.iter().zip(["let", "if", "quote"]) {
+            assert_eq!(node_name(item), "list", "{item}");
+            let first = item.list().and_then(|x| x.first_ident()).map(|x| x.resolve());
+            assert_eq!(first, Some(head), "{item}");
+        }
     }
 
     #[test]

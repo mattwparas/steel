@@ -48,7 +48,9 @@
 (define checked-length
   (bind/c (signature->contract (function-signature string-length)) string-length 'checked-length))
 (assert! (= (checked-length "abc") 3))
-(assert! (equal? (with-handler (lambda (e) 'raised) (checked-length 'abc)) 'raised))
+;; `string-length` raises for a symbol by itself, so what is caught has to
+;; be the contract's own error
+(assert! (contract-violation? (with-handler (lambda (e) e) (checked-length 'abc))))
 
 ;; Functions with rest arguments
 (define/contract (sum-all start . rest)
@@ -56,8 +58,8 @@
   (apply + start rest))
 (assert! (= (sum-all 1) 1))
 (assert! (= (sum-all 1 2 3) 6))
-(assert! (equal? (with-handler (lambda (e) 'raised) (sum-all 1 "x")) 'raised))
-(assert! (equal? (with-handler (lambda (e) 'raised) (sum-all)) 'raised))
+(assert! (contract-violation? (with-handler (lambda (e) e) (sum-all 1 "x"))))
+(assert! (equal? (with-handler (lambda (e) (error-object-kind e)) (sum-all)) 'arity-mismatch))
 
 (define/contract (joined . parts)
   (->*/c () #:rest (listof string?) string?)

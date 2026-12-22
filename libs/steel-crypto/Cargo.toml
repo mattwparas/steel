@@ -1,0 +1,21 @@
+[package]
+name = "steel-crypto"
+edition = "2021"
+version.workspace = true
+publish = false
+
+[lib]
+name = "steel_crypto"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+steel-core = { path = "../../crates/steel-core", version = "0.8.3", features = ["dylibs", "sync"] }
+abi_stable = "0.11.1"
+argon2 = "0.5"
+sha2 = "0.10"
+getrandom = "0.2"
+flate2 = "1.0.35"
+crc32fast = "1.4"
+
+[package.metadata.dist]
+dist = false

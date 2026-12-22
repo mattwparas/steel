@@ -9,6 +9,21 @@
                   (thunk)
                   #f)))
 
+;; The kind of the error from `thunk`, or #f when it returns
+(define (kind-of thunk)
+  (with-handler (lambda (e) (error-object-kind e))
+                (begin
+                  (thunk)
+                  #f)))
+
+;; A call with the wrong number of arguments is refused. Whether the
+;; contract or the function under it does that, and so what the error says,
+;; depends on how the contract was compiled. What the contract itself
+;; reports is tested with `placed` below.
+(define (assert-refused! thunk)
+  (unless (kind-of thunk)
+    (error "Expected the call to be refused")))
+
 (define (assert-violation! expected thunk)
   (let ([message (violation thunk)])
     (unless (and message (string-contains? message expected))
@@ -23,7 +38,7 @@
 (assert-violation! "argument 2 is" (lambda () (vector-at (vector 'a 'b 'c) 3)))
 (assert-violation! "blaming the caller of vector-at" (lambda () (vector-at (vector 'a 'b 'c) 3)))
 (assert-violation! "argument 1 is" (lambda () (vector-at '(a b c) 0)))
-(assert-violation! "expected 2 arguments" (lambda () (vector-at (vector 'a))))
+(assert-refused! (lambda () (vector-at (vector 'a))))
 
 ;; And the ones after it
 (define/contract (below limit-first? x limit)
@@ -78,7 +93,7 @@
 (assert-equal! 6 (sum-of-at-least 2 1 2 3))
 (assert-equal! 0 (sum-of-at-least 0))
 (assert-violation! "argument 2 is" (lambda () (sum-of-at-least 4 1 2 3)))
-(assert-violation! "rity mismatch" (lambda () (sum-of-at-least)))
+(assert-refused! (lambda () (sum-of-at-least)))
 
 ;; A contract that depends on nothing is made once, and one that depends on
 ;; an argument is made again for each call
@@ -167,8 +182,8 @@
 (assert-equal! '("ab" 7 #\x) (pad "ab" 7 #\x))
 (assert-violation! "argument 2 is" (lambda () (pad "ab" 1)))
 (assert-violation! "argument 3 is" (lambda () (pad "ab" 7 "x")))
-(assert-violation! "rity mismatch" (lambda () (pad "ab" 7 #\x 9)))
-(assert-violation! "rity mismatch" (lambda () (pad)))
+(assert-refused! (lambda () (pad "ab" 7 #\x 9)))
+(assert-refused! (lambda () (pad)))
 
 ;; Arguments given by keyword, required and optional
 (define/contract (clamp-to x #:low low #:high [high 100])
@@ -183,10 +198,10 @@
 (assert-violation! "argument #:low is" (lambda () (clamp-to 500 #:low "ten")))
 ;; A call without a required keyword is refused, by the contract or as the
 ;; function itself refuses it
-(assert-equal! #t (string? (violation (lambda () (clamp-to 500)))))
+(assert-refused! (lambda () (clamp-to 500)))
 (assert-violation! "does not expect an argument with given keyword: #:other"
                    (lambda () (clamp-to 500 #:low 1 #:other 3)))
-(assert-violation! "rity mismatch" (lambda () (clamp-to 500 600 #:low 1)))
+(assert-refused! (lambda () (clamp-to 500 600 #:low 1)))
 
 (define/contract (tagged #:tag tag . items)
   (->i (#:tag [tag symbol?]) #:rest [items (tag) (listof int?)] [result (items) (lambda (l) (= (length l) (+ 1 (length items))))])
@@ -283,3 +298,63 @@
 (assert-equal! #t ((cons/c int? string?) (cons 1 "one")))
 (assert-equal! "(-> (vectorof (struct/c span-of int? int?)) any/c)"
                (contract->string (->/c (vectorof (struct/c span-of? int? int?)) any/c)))
+
+;; What the contract itself reports for a call it can't place. The function
+;; under it takes anything, so nothing here comes from the function.
+(define placed
+  (bind/c (->i ([s string?]) ([width int?]) any) (lambda arguments arguments) 'placed))
+(assert-equal! '("ab" 7) (placed "ab" 7))
+(assert-violation! "function expected 1 to 2 arguments, found 0" (lambda () (placed)))
+(assert-violation! "function expected 1 to 2 arguments, found 3" (lambda () (placed "ab" 7 8)))
+(assert-equal! 'arity-mismatch (kind-of (lambda () (placed))))
+
+(define needs-low
+  (bind/c (->i ([x int?] #:low [low int?]) any) (lambda arguments arguments) 'needs-low))
+(assert-violation! "the argument #:low is missing, blaming the caller of needs-low"
+                   (lambda () (needs-low 1)))
+(assert-equal! 'contract-violation (kind-of (lambda () (needs-low 1))))
+
+(define four
+  (bind/c (->/c int? int? int? int? int?) (lambda arguments 1) 'four))
+(assert-violation! "function expected 4 arguments, found 1" (lambda () (four 1)))
+(assert-equal! 'arity-mismatch (kind-of (lambda () (four 1))))
+
+;; A value that is not a function is refused where a function is asked for,
+;; before anything calls it
+(define/contract (maybe-call f x)
+  (->/c (->/c int? int?) int? int?)
+  (if (> x 0) (f x) 0))
+(assert-violation! "argument 1 is 5, which is not a function" (lambda () (maybe-call 5 0)))
+(assert-equal! 'contract-violation (kind-of (lambda () (maybe-call 5 0))))
+
+(define/contract (make-wrong)
+  (->/c (->/c int? int?))
+  7)
+(assert-violation! "the result is 7, which is not a function" (lambda () (make-wrong)))
+
+;; A function argument that takes a function: each side is blamed for its part
+(define/contract (hands-on h)
+  (->/c (->/c (->/c int? int?) int?) int?)
+  (h (lambda (x) "not an int")))
+(assert-violation! "blaming hands-on" (lambda () (hands-on (lambda (g) (g 1)))))
+(assert-violation! "blaming the caller of hands-on" (lambda () (hands-on (lambda (g) (g "x")))))
+
+;; A contract part that is not a contract is refused when the contract is made
+(assert-violation! "Unexpected value found in a function contract"
+                   (lambda () (make-function/c 5 (make/c int? 'int?))))
+
+;; `struct/c` given the wrong number of contracts says so
+(assert-violation! "struct/c: span-of is not the predicate of a struct with 1 fields"
+                   (lambda () ((struct/c span-of? int?) (span-of 1 2))))
+
+;; A vector of any kind
+(assert-equal! #t ((vectorof int?) (immutable-vector 1 2)))
+
+;; `define/contract` of a value checks the value
+(define/contract checked-answer int? 42)
+(assert-equal! 42 checked-answer)
+(assert-violation! "the result is \"no\", which int? refuses"
+                   (lambda ()
+                     (let ()
+                       (define/contract wrong-answer int? "no")
+                       wrong-answer)))

@@ -142,6 +142,7 @@ declare_builtins!(
     "steel/fibers" => "../scheme/modules/fibers.scm",
     "steel/coroutines" => "../scheme/modules/coroutines.scm",
     "#%private/steel/contract" => "../scheme/modules/contracts.scm",
+    "#%private/steel/contract-summary" => "../scheme/modules/contract-summary.scm",
     "#%private/steel/print" => "../scheme/print.scm",
     "#%private/steel/ports" => "../scheme/modules/ports.scm",
     "#%private/steel/control" => "../scheme/modules/parameters.scm",
@@ -163,7 +164,9 @@ declare_builtins!(
     "steel/provide-transform" => "../scheme/modules/provide-transform.scm",
     "steel/require" => "../scheme/modules/require.scm",
     "steel/provide" => "../scheme/modules/provide.scm",
-    "#%private/steel/passes" => "../scheme/modules/passes.scm";
+    "#%private/steel/passes" => "../scheme/modules/passes.scm",
+    "#%private/steel/contract-passes" => "../scheme/modules/contract-passes.scm",
+    "#%private/steel/contract-calls" => "../scheme/modules/contract-calls.scm";
     "steel/markdown" => source MARKDOWN_MODULE
 );
 
@@ -198,6 +201,7 @@ create_prelude!(
     "#%private/steel/stdlib",
     "#%private/steel/let",
     "#%private/steel/control",
+    "#%private/steel/contract-summary",
     "#%private/steel/contract",
     "#%private/steel/print",
     "#%private/steel/ports",
@@ -2160,10 +2164,9 @@ pub struct CompiledModule {
     #[serde(skip)]
     compiled_functions:
         std::sync::OnceLock<Arc<crate::compiler::passes::analysis::ModuleFunctions>>,
-    // The contracts of its functions, read from `compiled_ast` the same way
+    // The records of its contracted functions, read from `compiled_ast` the same way
     #[serde(skip)]
-    contract_summaries:
-        std::sync::OnceLock<Arc<crate::compiler::passes::contracts::ContractSummaries>>,
+    contract_records: std::sync::OnceLock<Arc<Vec<(InternedString, ExprKind)>>>,
     // The syntax-rules macros it defines. The rest of its macro map comes from the prelude
     #[serde(default)]
     own_macros: FxHashSet<InternedString>,
@@ -3052,7 +3055,7 @@ impl CompiledModule {
             downstream_builtins,
             compiled_ast: None,
             compiled_functions: Default::default(),
-            contract_summaries: Default::default(),
+            contract_records: Default::default(),
             own_macros: FxHashSet::default(),
             reexports: Vec::new(),
         }
@@ -3120,7 +3123,7 @@ impl CompiledModule {
 
     pub(crate) fn replace_compiled_ast(&mut self, ast: Option<ExprKind>) -> Option<ExprKind> {
         self.compiled_functions = Default::default();
-        self.contract_summaries = Default::default();
+        self.contract_records = Default::default();
         core::mem::replace(&mut self.compiled_ast, ast)
     }
 
@@ -3132,14 +3135,10 @@ impl CompiledModule {
         })
     }
 
-    pub(crate) fn contract_summaries(
-        &self,
-        modules: &crate::HashMap<PathBuf, CompiledModule>,
-    ) -> &crate::compiler::passes::contracts::ContractSummaries {
-        self.contract_summaries.get_or_init(|| {
-            Arc::new(crate::compiler::passes::contracts::ContractSummaries::of(
+    pub(crate) fn contract_records(&self) -> &[(InternedString, ExprKind)] {
+        self.contract_records.get_or_init(|| {
+            Arc::new(crate::compiler::passes::contracts::contract_records(
                 self.compiled_ast.as_ref(),
-                modules,
             ))
         })
     }

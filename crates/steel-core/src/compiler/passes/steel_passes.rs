@@ -158,6 +158,13 @@ fn call(engine: &mut Engine, function: SteelVal, args: Vec<SteelVal>) -> Result<
     crate::memory::unscoped(|| engine.call_function_with_args(function, args))
 }
 
+// The program as the syntax a pass is given. The pass engine can hold on to
+// parts of it after the pass returns, until it next collects, so like what
+// `call` keeps it is charged to no engine.
+fn program_for_passes(bridge: &mut SyntaxBridge, exprs: &[ExprKind]) -> Result<SteelVal> {
+    crate::memory::unscoped(|| bridge.encode_program(exprs))
+}
+
 impl SteelPasses {
     pub(crate) fn from_config() -> Self {
         let config = crate::config::config();
@@ -379,7 +386,7 @@ impl SteelPasses {
         exprs: &[ExprKind],
     ) -> Result<Vec<ExprKind>> {
         let mut bridge = SyntaxBridge::new();
-        let syntax = bridge.encode_program(exprs)?;
+        let syntax = program_for_passes(&mut bridge, exprs)?;
         let result = {
             let _facts = crate::compiler::passes::pass_queries::enter(exprs, &mut bridge);
             call(engine, pass.procedure.clone(), vec![syntax, context(point)])
@@ -398,7 +405,7 @@ impl SteelPasses {
         exprs: &[ExprKind],
     ) -> Result<Vec<ExprKind>> {
         let mut bridge = SyntaxBridge::new();
-        let mut syntax = bridge.encode_program(exprs)?;
+        let mut syntax = program_for_passes(&mut bridge, exprs)?;
         for (i, pass) in passes.iter().enumerate() {
             let result = {
                 let _facts = if i == 0 {

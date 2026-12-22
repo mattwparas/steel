@@ -2933,7 +2933,7 @@ impl<'a> VmCore<'a> {
                 self.thread
                     .synchronizer
                     .state
-                    .flags
+                    .flags()
                     .fetch_and(!PROFILE_SAMPLE, AtomicOrdering::SeqCst);
                 crate::memory_profile::capture_steel_stack(self);
             }

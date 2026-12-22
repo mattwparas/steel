@@ -22,18 +22,27 @@
          contract-violation?
          #%contract-violation
          #%contract-at-site
+         #%argument-contract
+         #%function-argument-violation
+         #%function-argument-result-violation
          (for-syntax ->/c)
          (for-syntax ->*/c)
          (for-syntax ->i)
          make-dependent-function/c
          #%independent-parts
          #%list-of?
+         #%passes?
+         #%means
+         #%summary-part
+         #%with-summary
+         #%keyword-argument
          DependentContract?
          the-unsupplied-arg
          unsupplied-arg?
          (for-syntax define/contract))
 
 (require-builtin steel/base)
+(require "#%private/steel/contract-summary")
 
 ;; struct definitions
 (struct FlatContract (predicate name)
@@ -203,7 +212,7 @@
 (define (function-contract pre-conditions rest post-condition)
   (let ([pre (map contract-part pre-conditions)]
         [post (contract-part post-condition)])
-    (FunctionContract pre post void '() rest #f (function-wrapper pre rest post))))
+    (FunctionContract pre post void '() (and rest (contract-part rest)) #f (function-wrapper pre rest post))))
 
 ;; Raises an error of `kind` at `span`. The message is `message`, and then,
 ;; when they are given, a value as it is written and what comes after it.
@@ -227,38 +236,6 @@
       (to-string (+ position 1))
       (to-string position)))
 
-;; Calls the function `contract` is attached to, with every check made
-(define (apply-contracted-function contract arguments span)
-  (apply-function-contract contract
-                           (FunctionContract-blame contract)
-                           (FunctionContract-function contract)
-                           arguments
-                           span))
-
-(define (apply-contracted-function-one-arg contract arg span)
-  (apply-function-contract-one-arg contract
-                                   (FunctionContract-blame contract)
-                                   (FunctionContract-function contract)
-                                   arg
-                                   span))
-
-(define (apply-contracted-function-two-arg contract arg arg2 span)
-  (apply-function-contract-two-arg contract
-                                   (FunctionContract-blame contract)
-                                   (FunctionContract-function contract)
-                                   arg
-                                   arg2
-                                   span))
-
-(define (apply-contracted-function-three-arg contract arg arg2 arg3 span)
-  (apply-function-contract-three-arg contract
-                                     (FunctionContract-blame contract)
-                                     (FunctionContract-function contract)
-                                     arg
-                                     arg2
-                                     arg3
-                                     span))
-
 ;; Checks `arg`, the argument at `position`, against `contract`. A function is
 ;; returned wrapped in its contract.
 (define (test-arg contract arg span blame position)
@@ -278,16 +255,26 @@
                                             " refuses, blaming "
                                             (to-string (Blame-client blame)))))]
     [(or (FunctionContract? contract) (DependentContract? contract))
+     (unless (procedure? arg)
+       (contract-violation span
+                           (string-append "contract violation: argument "
+                                          (argument-label position)
+                                          " is ")
+                           arg
+                           (string-append ", which is not a function, as "
+                                          (contract->string contract)
+                                          " asks, blaming "
+                                          (to-string (Blame-client blame)))))
      (bind-blamed contract arg (blame-for-argument blame) span)]
     [else (error! "Unexpected value in pre conditions: " contract)]))
 
-(define (map2 func lst1 lst2 accum i)
+(define (map-each-with-index func lst1 lst2 accum i)
   (if (empty? lst1)
       ;; Reverse the accum, if it exists
       (reverse accum)
 
       (let ([evaluated (func (car lst1) (car lst2) i)])
-        (map2 func (cdr lst1) (cdr lst2) (cons evaluated accum) (+ i 1)))))
+        (map-each-with-index func (cdr lst1) (cdr lst2) (cons evaluated accum) (+ i 1)))))
 
 (define (verify-preconditions-test self-contract arguments blame span)
   (define pre-conditions (FunctionContract-pre-conditions self-contract))
@@ -299,9 +286,7 @@
               (equal? (length arguments) fixed))
     (raise-at span
               'arity-mismatch
-              (to-string "arity mismatch: the contract"
-                         (contract->string self-contract)
-                         "expects"
+              (to-string "function expected"
                          (if rest
                              (to-string "at least" fixed)
                              fixed)
@@ -309,13 +294,13 @@
                          (length arguments))))
 
   (if rest
-      (append (map2 (lambda (arg contract i) (test-arg contract arg span blame i))
+      (append (map-each-with-index (lambda (arg contract i) (test-arg contract arg span blame i))
                     (take arguments fixed)
                     pre-conditions
                     '()
                     0)
               (test-arg rest (drop arguments fixed) span blame fixed))
-      (map2 (lambda (arg contract i) (test-arg contract arg span blame i))
+      (map-each-with-index (lambda (arg contract i) (test-arg contract arg span blame i))
             arguments
             pre-conditions
             '()
@@ -341,44 +326,54 @@
                                             ", blaming "
                                             (to-string (Blame-server blame)))))]
     [(or (FunctionContract? contract) (DependentContract? contract))
+     (unless (procedure? output)
+       (contract-violation span
+                           "contract violation: the result is "
+                           output
+                           (string-append ", which is not a function, as "
+                                          (contract->string contract)
+                                          " asks, in the contract "
+                                          (contract->string self-contract)
+                                          ", blaming "
+                                          (to-string (Blame-server blame)))))
      (bind-blamed contract output blame span)]
     [else (error! "Unhandled value in post condition: " contract)]))
 
-(define (apply-function-contract contract blame function arguments span)
+;; Calls the function `contract` is attached to with `arguments`, with every
+;; check made.
+(define (apply-function-contract contract arguments span)
+  (define blame (FunctionContract-blame contract))
   (define validated-arguments (verify-preconditions-test contract arguments blame span))
-  (define output (apply function validated-arguments))
+  (define output (apply (FunctionContract-function contract) validated-arguments))
   (check-output output contract blame span))
 
-;; TODO: Make macros for the below so we can just auto generate
-;; all of the various handlers for args from 0..8 before bailing
-;; to heap allocated arguments
-(define (apply-function-contract-one-arg contract blame function arg span)
+;; The same for one, two and three arguments, without a list of them
+(define (apply-function-contract-one-arg contract arg span)
   (define preconditions (FunctionContract-pre-conditions contract))
-
-  ;; Apply this for one function
-  (let ([output (function (test-arg (car preconditions) arg span blame 0))])
+  (define blame (FunctionContract-blame contract))
+  (let ([output ((FunctionContract-function contract) (test-arg (car preconditions) arg span blame 0))])
     (check-output output contract blame span)))
 
-(define (apply-function-contract-two-arg contract blame function arg arg2 span)
-
+(define (apply-function-contract-two-arg contract arg arg2 span)
   (define preconditions (FunctionContract-pre-conditions contract))
-
-  ;; Apply this for one function
-  (let ([output (function (test-arg (list-ref preconditions 0) arg span blame 0)
-                          (test-arg (list-ref preconditions 1) arg2 span blame 1))])
+  (define blame (FunctionContract-blame contract))
+  (let ([output ((FunctionContract-function contract)
+                 (test-arg (list-ref preconditions 0) arg span blame 0)
+                 (test-arg (list-ref preconditions 1) arg2 span blame 1))])
     (check-output output contract blame span)))
 
-(define (apply-function-contract-three-arg contract blame function arg arg2 arg3 span)
+(define (apply-function-contract-three-arg contract arg arg2 arg3 span)
   (define preconditions (FunctionContract-pre-conditions contract))
-
-  ;; Apply this for one function
-  (let ([output (function (test-arg (list-ref preconditions 0) arg span blame 0)
-                          (test-arg (list-ref preconditions 1) arg2 span blame 1)
-                          (test-arg (list-ref preconditions 2) arg3 span blame 2))])
+  (define blame (FunctionContract-blame contract))
+  (let ([output ((FunctionContract-function contract)
+                 (test-arg (list-ref preconditions 0) arg span blame 0)
+                 (test-arg (list-ref preconditions 1) arg2 span blame 1)
+                 (test-arg (list-ref preconditions 2) arg3 span blame 2))])
     (check-output output contract blame span)))
 
-(define (all-flat? contracts)
-  (or (null? contracts) (and (FlatContract? (car contracts)) (all-flat? (cdr contracts)))))
+;; Whether every element of `lst` passes `pred`
+(define (all-pass? pred lst)
+  (or (null? lst) (and (pred (car lst)) (all-pass? pred (cdr lst)))))
 
 ;; `call`, the call of the function `contract` is attached to, with its
 ;; result checked.
@@ -394,23 +389,23 @@
 (define (function-wrapper pre rest post)
   (define arity (length pre))
   (cond
-    [(and (not rest) (<= arity 3) (FlatContract? post) (all-flat? pre))
+    [(and (not rest) (<= arity 3) (FlatContract? post) (all-pass? FlatContract? pre))
      (flat-wrapper (map FlatContract-predicate pre) (FlatContract-predicate post) arity)]
     ;; Extra arguments go through the general path
     [rest
-     (lambda (contract span) (lambda args (apply-contracted-function contract args span)))]
+     (lambda (contract span) (lambda args (apply-function-contract contract args span)))]
     ;; Switch on the arity so that we can fast path (and avoid allocating)
     ;; on low enough argument counts
-    [(= 0 arity) (lambda (contract span) (lambda () (apply-contracted-function contract '() span)))]
+    [(= 0 arity) (lambda (contract span) (lambda () (apply-function-contract contract '() span)))]
     [(= 1 arity)
-     (lambda (contract span) (lambda (arg) (apply-contracted-function-one-arg contract arg span)))]
+     (lambda (contract span) (lambda (arg) (apply-function-contract-one-arg contract arg span)))]
     [(= 2 arity)
      (lambda (contract span)
-       (lambda (arg arg2) (apply-contracted-function-two-arg contract arg arg2 span)))]
+       (lambda (arg arg2) (apply-function-contract-two-arg contract arg arg2 span)))]
     [(= 3 arity)
      (lambda (contract span)
-       (lambda (arg arg2 arg3) (apply-contracted-function-three-arg contract arg arg2 arg3 span)))]
-    [else (lambda (contract span) (lambda args (apply-contracted-function contract args span)))]))
+       (lambda (arg arg2 arg3) (apply-function-contract-three-arg contract arg arg2 arg3 span)))]
+    [else (lambda (contract span) (lambda args (apply-function-contract contract args span)))]))
 
 ;; The wrapper for a contract whose arguments and result are all checked by
 ;; flat contracts, for up to three arguments. It calls their predicates
@@ -428,7 +423,7 @@
            (lambda (arg)
              (if (p0 arg)
                  (checked-output post contract span (function arg))
-                 (apply-contracted-function-one-arg contract arg span))))))]
+                 (apply-function-contract-one-arg contract arg span))))))]
     [(= arity 2)
      (let ([p0 (car pre)]
            [p1 (cadr pre)])
@@ -437,7 +432,7 @@
            (lambda (arg arg2)
              (if (and (p0 arg) (p1 arg2))
                  (checked-output post contract span (function arg arg2))
-                 (apply-contracted-function-two-arg contract arg arg2 span))))))]
+                 (apply-function-contract-two-arg contract arg arg2 span))))))]
     [else
      (let ([p0 (car pre)]
            [p1 (cadr pre)]
@@ -447,7 +442,7 @@
            (lambda (arg arg2 arg3)
              (if (and (p0 arg) (p1 arg2) (p2 arg3))
                  (checked-output post contract span (function arg arg2 arg3))
-                 (apply-contracted-function-three-arg contract arg arg2 arg3 span))))))]))
+                 (apply-function-contract-three-arg contract arg arg2 arg3 span))))))]))
 
 ;; A site is what the compiler knows of a call it wrote the checks of a
 ;; contract for: a list of the span to report a violation at and who made
@@ -458,15 +453,22 @@
 ;; `contracted`, a function `bind/c` made, as it is to a call at `site`
 (define (#%contract-at-site contracted site)
   (let ([contract (get-contract-struct contracted)])
-    (if (DependentContract? contract)
-        (bind-blamed contract
-                     (DependentContract-function contract)
-                     (blame-for-client (DependentContract-blame contract) (site-client site))
-                     (site-span site))
-        (bind-blamed contract
-                     (FunctionContract-function contract)
-                     (blame-for-client (FunctionContract-blame contract) (site-client site))
-                     (site-span site)))))
+    (bind-blamed contract
+                 (attached-function contract)
+                 (blame-for-client (attached-blame contract) (site-client site))
+                 (site-span site))))
+
+;; The function a contract of either kind is attached to, and who is blamed
+;; for breaking it
+(define (attached-function contract)
+  (if (DependentContract? contract)
+      (DependentContract-function contract)
+      (FunctionContract-function contract)))
+
+(define (attached-blame contract)
+  (if (DependentContract? contract)
+      (DependentContract-blame contract)
+      (FunctionContract-blame contract)))
 
 ;; Calls `contracted`, a function `bind/c` made, for a call at `site` that
 ;; failed a check the compiler wrote out. The checks are made again to
@@ -474,6 +476,36 @@
 (define #%contract-violation
   (#%black-box (lambda (contracted site . arguments)
                  (apply (#%contract-at-site contracted site) arguments))))
+
+;; For a call at `site` of `contracted`, a function `bind/c` made: the
+;; contract of the function argument at `position`, paired with who is
+;; blamed for it. The function is blamed for how it calls its argument, and
+;; the caller for what the argument returns.
+(define (function-argument-contract contracted site position)
+  (cons (#%argument-contract contracted position)
+        (blame-for-argument (blame-for-client (FunctionContract-blame (get-contract-struct contracted))
+                                              (site-client site)))))
+
+;; The contract of the argument at `position` of `contracted`, a function
+;; `bind/c` made.
+(define (#%argument-contract contracted position)
+  (list-ref (FunctionContract-pre-conditions (get-contract-struct contracted)) position))
+
+;; Calls `function`, the function argument at `position` of a call at `site`
+;; of `contracted`, with `arguments` that failed a check the compiler wrote
+;; out. The checks are made again to report the one that failed.
+(define #%function-argument-violation
+  (#%black-box
+   (lambda (contracted site position function . arguments)
+     (let ([found (function-argument-contract contracted site position)])
+       (apply (bind-blamed (car found) function (cdr found) (site-span site)) arguments)))))
+
+;; Reports that `output`, what the function argument at `position` of a call
+;; at `site` of `contracted` returned, breaks that argument's contract.
+(define #%function-argument-result-violation
+  (#%black-box (lambda (contracted site position output)
+                 (let ([found (function-argument-contract contracted site position)])
+                   (check-output output (car found) (cdr found) (site-span site))))))
 
 ;; Reports that `output`, the result of a call at `site` of the function
 ;; `bind/c` made as `contracted`, breaks its contract. Calls to it are inlined
@@ -494,6 +526,15 @@
 ;; Gives `function` the contract of `contracted`, a function `bind/c` made.
 (define (#%contract-attach function contracted)
   (attach-contract-struct! function (get-contract-struct contracted)))
+
+;; What `->/c` and `->i` write beside the contract they make, for the
+;; compiler to read: what the contract asks of a call (see
+;; `#%private/steel/contract-summary`). `#%with-summary` gives the contract.
+;; The rest stand for pieces of the summary, and nothing calls them.
+(define #%with-summary (#%black-box (lambda (contract summary) contract)))
+(define #%summary-part (#%black-box (lambda pieces pieces)))
+(define #%passes? (#%black-box (lambda (predicate value) (predicate value))))
+(define #%means (#%black-box (lambda (combinator name test) test)))
 
 ;; `function` checked against `contract`. A violation is reported at
 ;; `location`, where the contract was written. Without one it is where
@@ -538,8 +579,9 @@
 
 (define-syntax ->/c
   (syntax-rules ()
-    [(->/c r) (make-function/c (make/c r 'r))]
-    [(->/c r ...) (make-function/c (make/c r 'r) ...)]))
+    [(->/c r ...)
+     (#%with-summary (make-function/c (make/c r 'r) ...)
+                     (#%function-contract-summary #%with-summary r ...))]))
 
 ;;@doc
 ;; Syntax:
@@ -580,8 +622,6 @@
        (DependentPart-optional? part))
       part))
 
-(define (all-members? items lst)
-  (or (null? items) (and (member (car items) lst) (all-members? (cdr items) lst))))
 
 ;; Orders the positions of `parts` so that each comes after the ones it
 ;; depends on. `waiting` pairs a position with its part.
@@ -589,7 +629,8 @@
   (if (null? waiting)
       (reverse checked)
       (let ([ready (filter (lambda (entry)
-                             (all-members? (or (DependentPart-positions (cdr entry)) '()) checked))
+                             (all-pass? (lambda (position) (member position checked))
+                                        (or (DependentPart-positions (cdr entry)) '())))
                            waiting)])
         (when (null? ready)
           (error! "->i: these arguments depend on each other:"
@@ -600,7 +641,7 @@
 
 ;; The keyword of an argument given by keyword, paired with what a call
 ;; passes to give it. It is called with both.
-(define (keyword-argument . keyword-and-passed)
+(define (#%keyword-argument . keyword-and-passed)
   (unless (keyword? (car keyword-and-passed))
     (error! "->i: expected an argument like [name contract], found" (car keyword-and-passed)))
   (cons (car keyword-and-passed) (cadr keyword-and-passed)))
@@ -673,15 +714,13 @@
   (define range (DependentContract-range contract))
   (and (not (DependentContract-pre contract))
        (not (DependentContract-post contract))
-       (all-independent? arguments)
+       (all-pass? independent-part? arguments)
        (or (not rest) (independent-part? rest))
        (or (not range) (independent-part? range))
        (list (map DependentPart-contract arguments)
              (and rest (DependentPart-contract rest))
              (and range (DependentPart-contract range)))))
 
-(define (all-independent? parts)
-  (or (null? parts) (and (independent-part? (car parts)) (all-independent? (cdr parts)))))
 
 ;; The contract or condition of `part`, given the values checked so far
 (define (dependent-part-value part seen)
@@ -703,14 +742,12 @@
   (raise-at
    span
    'arity-mismatch
-   (to-string "arity mismatch: the contract"
-              (contract->string contract)
-              "expects"
+   (to-string "function expected"
               (cond
                 [(DependentContract-rest contract) (to-string "at least" required)]
                 [(null? (ArgumentSlots-optional slots)) required]
                 [else (to-string required "to" (+ required (length (ArgumentSlots-optional slots))))])
-              "arguments by position, found"
+              "arguments, found"
               given)))
 
 ;; Puts the arguments given by position in their places, and returns the ones left over
@@ -762,6 +799,8 @@
   (define checked (make-vector (+ count 2) the-unsupplied-arg))
   (define seen (make-vector (+ count 2) the-unsupplied-arg))
 
+  ;; A keyword the function does not take, or one given twice, is refused
+  ;; the way the function itself would refuse it
   (unless (null? keywords)
     (plist-check-keywords arguments (ArgumentSlots-declared slots) (Blame-server blame)))
 
@@ -879,14 +918,13 @@
        (null? (ArgumentSlots-optional slots))
        (null? (ArgumentSlots-keywords slots))
        (equal? (DependentContract-order contract) (range 0 (length parts)))
-       (all-flat-or-dependent? (if (DependentContract-range contract)
+       (all-pass? flat-or-dependent? (if (DependentContract-range contract)
                                    (cons (DependentContract-range contract) parts)
                                    parts))))
 
-(define (all-flat-or-dependent? parts)
-  (or (null? parts)
-      (and (or (DependentPart-positions (car parts)) (FlatContract? (DependentPart-contract (car parts))))
-           (all-flat-or-dependent? (cdr parts)))))
+;; Whether the contract of `part` is a flat one, or is made from other values
+(define (flat-or-dependent? part)
+  (or (DependentPart-positions part) (FlatContract? (DependentPart-contract part))))
 
 ;; A function that picks the value at `position` out of three arguments and
 ;; the result of a function that takes `count`
@@ -1128,7 +1166,7 @@
      (dependent-parts optional? (part ... (dependent-part optional? #f (name . contract))) (more ...))]
     [(_ optional? (part ...) (keyword argument more ...))
      (dependent-parts optional?
-                      (part ... (dependent-part optional? (keyword-argument 'keyword keyword) argument))
+                      (part ... (dependent-part optional? (#%keyword-argument 'keyword keyword) argument))
                       (more ...))]))
 
 (define-syntax dependent-range
@@ -1208,6 +1246,12 @@
 ;; ```
 (define-syntax ->i
   (syntax-rules ()
+    [(_ part ...)
+     (#%with-summary (#%dependent-contract part ...)
+                     (#%dependent-contract-summary #%with-summary part ...))]))
+
+(define-syntax #%dependent-contract
+  (syntax-rules ()
     [(_ (required ...) #:rest rest after ...)
      (dependent-contract-after-arguments (dependent-parts #f () (required ...))
                                          (dependent-part #f #f rest)
@@ -1262,7 +1306,7 @@
        (define name
          (lambda (args ... . rest)
            body ...))
-       (set! name (bind/c contract name 'name))
+       (set! name (bind/c contract name 'name (#%contract-location contract)))
        void)]
     [(define/contract (name args ...)
        contract
@@ -1271,20 +1315,21 @@
        (define name
          (lambda (args ...)
            body ...))
-       (set! name (bind/c contract name 'name))
+       (set! name (bind/c contract name 'name (#%contract-location contract)))
        void)
      ;  (define name (bind/c contract (lambda (args ...) body ...) 'name))
      ]
     [(define/contract name
        contract
        expr)
-     (define name ((bind/c (make-function/c (make/c contract 'contract)) (lambda () expr))))]))
+     (define name ((bind/c (make-function/c (make/c contract 'contract)) (lambda () expr) 'name)))]))
 
 (provide (for-syntax contract/out/test))
 
 (define-syntax contract/out/test
   (syntax-rules ()
-    [(contract/out/test name contract) (%require-ident-spec name (bind/c contract name 'name))]))
+    [(contract/out/test name contract)
+     (%require-ident-spec name (bind/c contract name 'name (#%contract-location contract)))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;; Types ;;;;;;;;;;;;;;;;;;;;;;
 
@@ -1309,26 +1354,16 @@
          or/c
          custom/c)
 
-(define (loop pred lst)
-  (cond
-    [(null? lst) #t]
-    [(pred (car lst)) (loop pred (cdr lst))]
-    [else #f]))
-
 ;; Contract combinators
 ;; Whether `value` is a list whose elements all pass `pred`. The compiler
 ;; writes the check of a `listof` contract as a call of this.
 (define (#%list-of? pred value)
-  (and (list? value) (loop pred value)))
+  (and (list? value) (all-pass? pred value)))
 
 (define (listof pred)
   (make/c (CombinedPredicate 'listof
                              (list pred)
-                             (lambda (lst)
-                               (cond
-                                 [(null? lst) #t]
-                                 [(list? lst) (loop pred lst)]
-                                 [else #f])))
+                             (lambda (lst) (#%list-of? pred lst)))
           (list 'listof (contract-or-procedure-name pred))))
 
 ;;@doc
@@ -1365,14 +1400,29 @@
 ;; ```
 (define (struct/c predicate . field-preds)
   (define count (length field-preds))
+  (define name (contract-or-procedure-name predicate))
+  ;; Set once a struct has been seen to have `count` fields
+  (define counted (box #f))
   (make/c (CombinedPredicate
            'struct/c
            (cons predicate field-preds)
            (lambda (value)
-             (and (predicate value) (each-passes? field-preds (#%struct-fields value count)))))
+             (and (predicate value)
+                  (begin
+                    (unless (unbox counted)
+                      (fields-counted value count name)
+                      (set-box! counted #t))
+                    (each-passes? field-preds (#%struct-fields value count))))))
           (cons 'struct/c
                 (cons (contract-or-procedure-name predicate)
                       (map contract-or-procedure-name field-preds)))))
+
+;; Raises unless `value`, which the predicate called `name` accepts, is a
+;; struct with `count` fields.
+(define (fields-counted value count name)
+  (with-handler (lambda (_)
+                  (error "struct/c:" name "is not the predicate of a struct with" count "fields"))
+                (#%struct-fields value count)))
 
 (define (each-passes? preds values)
   (or (null? preds) (and ((car preds) (car values)) (each-passes? (cdr preds) (cdr values)))))
@@ -1413,11 +1463,7 @@
 (define (non-empty-listof pred)
   (make/c (CombinedPredicate 'non-empty-listof
                              (list pred)
-                             (lambda (lst)
-                               (cond
-                                 [(null? lst) #f]
-                                 [(list? lst) (loop pred lst)]
-                                 [else #f])))
+                             (lambda (lst) (and (pair? lst) (#%list-of? pred lst))))
           (list 'non-empty-listof (contract-or-procedure-name pred))))
 
 ;; Contracts for <
