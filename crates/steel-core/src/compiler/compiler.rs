@@ -903,13 +903,6 @@ impl Compiler {
                 return string.map(StringOrSteelString::String);
             }
 
-            // If this is specifically the meta doc, we can attempt to
-            // grab a quick one here
-            if module.name().as_ref() == "steel/meta" {
-                let doc = self.function_docs.get(value);
-                return doc.map(StringOrSteelString::SteelString);
-            }
-
             for (key, module_value) in module.module.read().values.iter() {
                 if value.ptr_eq(module_value) {
                     let doc = module.get_documentation(key);
@@ -918,7 +911,9 @@ impl Compiler {
             }
         }
 
-        None
+        self.function_docs
+            .get(value)
+            .map(StringOrSteelString::SteelString)
     }
 
     // A better solution _in general_ would be to replace the source
@@ -2103,7 +2098,12 @@ impl Compiler {
                 stop!(ContractViolation => message; first.span)
             }
         }
-        for violation in &violations {
+        let printed = if self.check_contracts == ContractChecking::Warn {
+            violations.as_slice()
+        } else {
+            &[]
+        };
+        for violation in printed {
             let source = violation.span.source_id().and_then(|id| {
                 let sources = &self.sources.sources;
                 Some((sources.get_path(&id), sources.get(id)?))

@@ -1284,6 +1284,12 @@ impl Executable {
     pub fn time_stamp(&self) -> &Option<SystemTime> {
         &self.time_stamp
     }
+
+    /// The program's top-level code blocks, as they run: global slots and
+    /// constant indices are resolved. Nested lambdas' bodies are inline.
+    pub fn instructions(&self) -> impl Iterator<Item = &[DenseInstruction]> {
+        self.instructions.iter().map(|block| &**block)
+    }
 }
 
 /// A global that only code compiled with its definition can refer to, meaning a

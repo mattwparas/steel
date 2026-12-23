@@ -31,6 +31,8 @@ pub enum ContractChecking {
     Off,
     /// Prints a warning, and keeps it for `Engine::take_contract_warnings`
     Warn,
+    /// Keeps it for `Engine::take_contract_warnings` without printing
+    Collect,
     /// Fails to compile
     Error,
 }
@@ -39,6 +41,7 @@ impl ConfigValue for ContractChecking {
     fn parse(raw: &str) -> Option<Self> {
         Some(match raw.trim().to_ascii_lowercase().as_str() {
             "warn" => ContractChecking::Warn,
+            "collect" => ContractChecking::Collect,
             "0" | "false" | "off" | "no" => ContractChecking::Off,
             _ => ContractChecking::Error,
         })

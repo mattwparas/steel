@@ -3484,6 +3484,11 @@ impl Engine {
     /// vm.run("(define a 10)").unwrap();
     /// assert_eq!(vm.extract_value("a").unwrap(), SteelVal::IntV(10));
     /// ```
+    /// The constant map that compiled code's PUSHCONST indices refer to.
+    pub fn constant_map(&self) -> crate::compiler::constants::ConstantMap {
+        self.virtual_machine.constant_map.clone()
+    }
+
     pub fn extract_value(&self, name: &str) -> Result<SteelVal> {
         let idx = self.virtual_machine.compiler.read().get_idx(name).ok_or_else(throw!(
             Generic => format!("free identifier: {name} - identifier given cannot be found in the global environment")

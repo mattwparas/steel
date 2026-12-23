@@ -1790,3 +1790,66 @@ mod malformed_source_tests {
         assert_eq!(location.range, range_of_nth(fixed, "x", 0));
     }
 }
+
+mod contract_diagnostics_tests {
+    use super::*;
+
+    // A call the compiler finds always breaks the contract of a function
+    // another file provides is reported where it is written. A call that
+    // could pass is not.
+    #[test]
+    fn diagnostics_report_calls_that_always_break_a_contract() {
+        let provider = r#"(provide (contract/out halve (->/c even? number?))
+         (contract/out total (->/c (vectorof number?) number?)))
+(define (halve n) (/ n 2))
+(define (total numbers) (vector-length numbers))
+"#;
+        let source = r#"(require "shapes.scm")
+(define (fine n) (list (halve 4) (halve n) (total (vector 1 2))))
+(define (odd) (halve 3))
+(define (text) (total "numbers"))
+"#;
+
+        let mut server = TestServer::new();
+        server.write("shapes.scm", provider);
+        let uri = server.open("caller.scm", source);
+
+        let mut broken: Vec<_> = server
+            .diagnostics(&uri)
+            .into_iter()
+            .filter(|d| d.message.contains("breaks the contract"))
+            .collect();
+        broken.sort_by_key(|d| d.range.start.line);
+
+        let reported: Vec<_> = broken
+            .iter()
+            .map(|d| (d.message.as_str(), d.range, d.severity))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    "this call always breaks the contract of halve: argument 1 is 3, which even? refuses",
+                    range_of_nth(source, "halve", 2),
+                    Some(DiagnosticSeverity::ERROR)
+                ),
+                (
+                    "this call always breaks the contract of total: argument 1 is \"numbers\", which (vectorof number?) refuses",
+                    range_of_nth(source, "total", 1),
+                    Some(DiagnosticSeverity::ERROR)
+                ),
+            ]
+        );
+
+        // Fixing the call takes the report away
+        let fixed = source.replace("(halve 3)", "(halve 6)");
+        server.did_change(uri.clone(), &fixed);
+        let left: Vec<_> = server
+            .diagnostics(&uri)
+            .into_iter()
+            .filter(|d| d.message.contains("breaks the contract"))
+            .map(|d| d.range)
+            .collect();
+        assert_eq!(left, vec![range_of_nth(&fixed, "total", 1)]);
+    }
+}

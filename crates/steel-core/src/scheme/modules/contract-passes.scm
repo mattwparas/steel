@@ -32,6 +32,11 @@
          assignment-counts
          runs-when-compiling?
          record-ref
+         each-form
+         records-known
+         records-of
+         module-imports
+         imports-provided
          record-held
          record-kept
          forwarded-call
@@ -116,7 +121,15 @@
      (if (and (pair? e) (equal? (program-datum (car e)) 'quote))
          (list 'quote (syntax->datum (cadr e)))
          (map program-datum e))]
+    ;; A vector written in the program is a constant
+    [(vector? e) (list->vector (map written-constant (vector->list e)))]
     [else e]))
+
+(define (written-constant stx)
+  (define datum (if (syntax? stx) (syntax->datum stx) stx))
+  (if (vector? datum)
+      (list->vector (map written-constant (vector->list datum)))
+      datum))
 
 ;; ---------------------------------------------------------------------------
 ;; A module's names for what the contract module provides
@@ -126,23 +139,35 @@
     [(list 'begin forms ...) forms]
     [_ #f]))
 
-;; `(define x (%proto-hash-get% <the contract module> 'name))` makes `x` the
-;; module's name for `name`. A module that defines the name itself means its
-;; own by it.
-(define (library-aliases forms)
-  (define module-name (string-append "__module-" (contract-library-prefix)))
-  (define (alias form aliases)
+;; `(define x (%proto-hash-get% module 'name))` makes `x` the module's name
+;; for what another module provides as `name`. A module that defines the
+;; name itself means its own by it. A hash from each such name to the
+;; providing module's name and the export, as a pair.
+(define (module-imports forms)
+  (define (imported form imports)
     (match-syntax form
       [(list 'define name (list get from (list 'quote export)))
-       #:when (and (equal? (name-string get) "%proto-hash-get%") (equal? (name-string from) module-name))
-       (hash-insert aliases (identifier-name name) (symbol->string (syntax-e export)))]
-      [(list 'define name _) (hash-remove aliases (identifier-name name))]
-      [_ aliases]))
+       #:when (and (equal? (name-string get) "%proto-hash-get%") (identifier? from))
+       (hash-insert imports (identifier-name name) (cons (name-string from) (symbol->string (syntax-e export))))]
+      [(list 'define name _) (hash-remove imports (identifier-name name))]
+      [_ imports]))
   (let loop ([forms forms]
-             [aliases (hash)])
+             [imports (hash)])
     (if (null? forms)
-        aliases
-        (loop (cdr forms) (alias (car forms) aliases)))))
+        imports
+        (loop (cdr forms) (imported (car forms) imports)))))
+
+;; The names among `imports` for what the contract module provides, each
+;; with the export
+(define (library-aliases imports)
+  (define module-name (string-append "__module-" (contract-library-prefix)))
+  (let loop ([names (hash-keys->list imports)]
+             [aliases (hash)])
+    (cond
+      [(null? names) aliases]
+      [(equal? (car (hash-ref imports (car names))) module-name)
+       (loop (cdr names) (hash-insert aliases (car names) (cdr (hash-ref imports (car names)))))]
+      [else (loop (cdr names) aliases)])))
 
 ;; Whether `stx` names the contract module's `export`. A name that starts
 ;; with `#%` is the implementation's own, so outside a module, where a name
@@ -258,8 +283,10 @@
                "positive?" "zero?"))
 
 ;; What reading a summary goes by: the module's names for the contract
-;; module's, and its pure functions of one argument
-(struct Reading (aliases predicates))
+;; module's, its own predicates (pure functions of one argument and the
+;; predicates of its structs), and a hash from each of its names for a
+;; predicate of another module to that module's name for it
+(struct Reading (aliases predicates imported))
 
 ;; The pieces of `(#%summary-part 'kind piece ...)` with the kind first, or #f
 (define (summary-part stx reading)
@@ -274,7 +301,8 @@
 ;; `test` as the passes use it, as data: over `renamed`, a hash from the
 ;; summary's own names for the arguments and the result to the ones tests go
 ;; by, with each `#%passes?` a call of its predicate, each `#%means` the test
-;; in it, and each `every` piece a call of the function that tests a list.
+;; in it, and each piece that tests what is inside a value a call of the
+;; contract module's function for it.
 ;; `refused` when a predicate is not one a check can call, or a combinator
 ;; is not the contract module's.
 (define (written-test test renamed reading)
@@ -285,12 +313,11 @@
     (let ([written (map write forms)]) (if (member refused written) refused written)))
   (define part (summary-part test reading))
   (cond
-    [(and part (equal? (car part) 'every))
-     ;; `(#%summary-part 'every list (let ([element list]) test))`
-     (match-syntax (caddr part)
-       [(list (list 'lambda (list element) each) _) (write-every (cadr part) element each write)]
-       [(list 'let (list (list element _)) each) (write-every (cadr part) element each write)]
-       [_ refused])]
+    [(and part (member (car part) '(every every-element every-entry)))
+     (write-test-of-each (car part) (cadr part) (map test-of-inside (cddr part)) write)]
+    ;; `(#%summary-part 'fields struct 'predicate (let ([field struct]) test) ...)`
+    [(and part (equal? (car part) 'fields) (>= (length part) 3))
+     (write-test-of-fields (cadr part) (caddr part) (map test-of-inside (cdddr part)) write)]
     [else
      (match-syntax test
        [(list 'quote _) (program-datum test)]
@@ -337,21 +364,105 @@
             ;; used in others, which have other names for the contract
             ;; module's
             [(hash-try-get aliases name) (library-name (hash-try-get aliases name))]
+            [(hash-try-get (Reading-imported reading) name) (hash-try-get (Reading-imported reading) name)]
             [else name]))])]))
 
-(define (write-every lst element each write)
-  (let ([lst (write lst)]
-        [each (write each)])
-    (if (or (equal? lst refused) (equal? each refused))
+;; The name and the test in `(let ([inside value]) test)`, the test of
+;; something inside a value, as a pair. #f for anything else.
+(define (test-of-inside stx)
+  (match-syntax stx
+    [(list (list 'lambda (list inside) test) _) (cons (identifier-name inside) test)]
+    [(list 'let (list (list inside _)) test) (cons (identifier-name inside) test)]
+    [_ #f]))
+
+;; The function of the contract module that makes a test of everything
+;; inside a value, for each kind of piece
+(define (tester-of-each kind)
+  (library-name (cond
+                  [(equal? kind 'every) "#%list-of?"]
+                  [(equal? kind 'every-element) "#%vector-of?"]
+                  [else "#%hash-of?"])))
+
+;; The call that tests everything inside `value`: a function for each of
+;; `insides`, which a hash has two of
+(define (write-test-of-each kind value insides write)
+  (let ([value (write value)]
+        [tests (written-inside-tests insides write)])
+    (if (or (equal? value refused) (equal? tests refused))
         refused
-        (list (library-name "#%list-of?") (list 'lambda (list (identifier-name element)) each) lst))))
+        (append (list (tester-of-each kind))
+                (map (lambda (inside test) (list 'lambda (list (car inside)) test)) insides tests)
+                (list value)))))
+
+;; The call that tests the fields of the struct `value`, with one of
+;; `insides` for each
+(define (write-test-of-fields value predicate insides write)
+  (let ([value (write value)]
+        [tests (written-inside-tests insides write)])
+    (if (or (equal? value refused) (equal? tests refused))
+        refused
+        (list (library-name "#%struct-fields-pass?")
+              (list 'lambda (map car insides) (all-of-tests tests))
+              value
+              (length insides)
+              (program-datum predicate)))))
+
+(define (written-inside-tests insides write)
+  (if (all? (lambda (inside) inside) insides)
+      (let ([tests (map (lambda (inside) (write (cdr inside))) insides)])
+        (if (member refused tests) refused tests))
+      refused))
+
+;; The test that each of `tests` passes
+(define (all-of-tests tests)
+  (cond
+    [(null? tests) #t]
+    [(null? (cdr tests)) (car tests)]
+    [else (list 'if (car tests) (all-of-tests (cdr tests)) #f)]))
 
 (define (allowed-predicate? predicate reading)
   (define name (name-string predicate))
   (and name
        (if (starts-with? name "#%prim.")
            (and (member (substring name 7 (string-length name)) builtin-predicates) #t)
-           (and (member (identifier-name predicate) (Reading-predicates reading)) #t))))
+           (let ([own (identifier-name predicate)])
+             (and (or (member own (Reading-predicates reading)) (hash-try-get (Reading-imported reading) own)) #t)))))
+
+;; The predicates of the structs `forms` define, by name. `struct` leaves
+;; `(define made (#%prim.make-struct-type ...))`, the predicate as
+;; `(define taken (#%prim.list-ref made 2))`, and `(define name taken)`.
+;; Such a predicate takes one argument, changes nothing and never raises.
+(define (struct-predicates forms assigned)
+  (define definitions (definitions-in forms))
+  (define (defined-once name)
+    (let ([found (filter (lambda (entry) (equal? (car entry) name)) definitions)])
+      (and (= (length found) 1) (not (hash-try-get assigned name)) (cdr (car found)))))
+  (define (makes-struct-type? name)
+    (match-syntax (defined-once name)
+      [(list head _ ...) (equal? (name-string head) "#%prim.make-struct-type")]
+      [_ #f]))
+  (define (taken-predicate? name)
+    (match-syntax (defined-once name)
+      [(list head made position)
+       (and (equal? (name-string head) "#%prim.list-ref")
+            (equal? (syntax-e position) 2)
+            (identifier? made)
+            (makes-struct-type? (identifier-name made)))]
+      [_ #f]))
+  (filter (lambda (name)
+            (let ([value (defined-once name)])
+              (and value (identifier? value) (taken-predicate? (identifier-name value)))))
+          (map car definitions)))
+
+;; Each name `forms` define at their top, with its value, looking inside `begin`
+(define (definitions-in forms)
+  (apply append
+         (map (lambda (form)
+                (match-syntax form
+                  [(list 'begin inner ...) (definitions-in inner)]
+                  [(list 'define name value) (list (cons (identifier-name name) value))]
+                  [_ '()]))
+              forms)))
 
 ;; The contract and the summary in `(#%with-summary contract summary)`, or #f
 (define (summary-beside contract reading)
@@ -467,7 +578,8 @@
                     [contract (and position (argument-contract made position reading))]
                     [inner (and contract (contract-asked contract inner-argument-name inner-output-name reading))])
                (and inner
-                    (not (Asked-dependent inner))
+                    ;; An `->i` one, when every argument is given by position
+                    (all? (lambda (parameter) (not (or (car parameter) (cadr parameter)))) (Asked-parameters inner))
                     (null? (Asked-wrapped inner))
                     (all? (lambda (argument) (int? (car argument))) (Asked-arguments inner))
                     (next (Asked (Asked-dependent asked)
@@ -482,7 +594,8 @@
                                          (list (list position
                                                      (length (Asked-parameters inner))
                                                      (map cadr (Asked-arguments inner))
-                                                     (Asked-results inner))))))))]
+                                                     (Asked-results inner)
+                                                     (Asked-dependent inner))))))))]
             [_ #f])]
          [_ #f]))]))
 
@@ -569,6 +682,31 @@
      (record-kept (syntax->datum record))]
     [_ #f]))
 
+;; The records among `forms`
+(define (records-in forms)
+  (filter (lambda (x) x) (map record-held forms)))
+
+(define (each-form f exprs)
+  (for-each (lambda (form)
+              (let ([inner (module-forms form)])
+                (if inner
+                    (for-each f inner)
+                    (f form))))
+            exprs))
+
+;; The records in `exprs` and in the modules compiled before
+(define (records-known exprs)
+  (define found (box (map record-kept (contract-records))))
+  (each-form (lambda (form)
+               (let ([record (record-held form)])
+                 (when record
+                   (set-box! found (cons record (unbox found))))))
+             exprs)
+  (unbox found))
+
+(define (records-of kind records)
+  (filter (lambda (record) (equal? (record-ref record 'kind) kind)) records))
+
 ;; ---------------------------------------------------------------------------
 ;; Writing the checks out
 
@@ -620,20 +758,27 @@
 
 ;; The function passed on in place of `function`, an argument that is a
 ;; function with a contract of its own, for a call at `site`. `wrapped` is
-;; the position, how many arguments it takes, and the tests of its arguments
-;; and of its result. A test that fails goes to the contract module, which
-;; reports it as it would have. `report` makes a call that reports.
+;; the position, how many arguments it takes, the tests of its arguments and
+;; of its result, and whether its contract is an `->i` one, whose report of
+;; a result needs the arguments. A test that fails goes to the contract
+;; module, which reports it as it would have. `report` makes a call that
+;; reports.
 (define (argument-wrapper record wrapped function site report)
   (define position (car wrapped))
   (define given (map inner-argument-name (range 0 (cadr wrapped))))
+  (define result-report
+    (if (list-ref wrapped 4)
+        (report (library-name "#%function-argument-dependent-result-violation")
+                (append (list (record-ref record 'slow) site position inner-output-name) given))
+        (report (library-name "#%function-argument-result-violation")
+                (list (record-ref record 'slow) site position inner-output-name))))
   (list 'lambda
         given
         (guarded-by-tests (caddr wrapped)
                  (checked-call inner-output-name
                                (cons function given)
                                (list-ref wrapped 3)
-                               (report (library-name "#%function-argument-result-violation")
-                                       (list (record-ref record 'slow) site position inner-output-name)))
+                               result-report)
                  (report (library-name "#%function-argument-violation")
                          (append (list (record-ref record 'slow) site position function) given)))))
 
@@ -962,60 +1107,172 @@
                          (starts-with? name (contract-library-prefix))))))
          (not (all? (lambda (part) (not (calls-a-function? part))) datum)))]))
 
-(define (write-contracts-in unlocated assigned module?)
-  (define aliases (if module? (library-aliases unlocated) (hash)))
+;; What a module provides, from `(define __module-... (%proto-hash% 'export
+;; name ...))`: the module's name, then each export paired with the name it
+;; has in the program. #f when `forms` have no such definition.
+(define (module-provides forms)
+  (define (provided pairs)
+    (cond
+      [(or (null? pairs) (null? (cdr pairs))) '()]
+      [else
+       (let ([export (match-syntax (car pairs)
+                       [(list 'quote export) (and (identifier? (cadr pairs)) (syntax-e export))]
+                       [_ #f])]
+             [rest (provided (cddr pairs))])
+         (if export
+             (cons (cons export (identifier-name (cadr pairs))) rest)
+             rest))]))
+  (define (provides form)
+    (match-syntax form
+      [(list 'define name (list make pairs ...))
+       #:when (and (starts-with? (name-string name) "__module-") (equal? (name-string make) "%proto-hash%"))
+       (cons (name-string name) (provided pairs))]
+      [_ #f]))
+  (let ([found (filter (lambda (x) x) (map provides forms))])
+    (and (pair? found) (car found))))
+
+;; The record of what a module provides that the modules and programs that
+;; require it go by, or '() when there is nothing: its `predicates`, each
+;; `(export name kind)` with whether it is the predicate of a `struct` or a
+;; `pure` function, and its `contracted` functions, each `(export name)`
+;; with the name the function that makes the checks has.
+(define (provided-record forms unary structs imported)
+  (define provides (module-provides forms))
+  (define checked
+    (map (lambda (record) (record-ref record 'checked)) (records-of 'written (records-in forms))))
+  (define (predicate-kind name)
+    (cond
+      [(member name structs) (list name 'struct)]
+      [(member name unary) (list name 'pure)]
+      [else (hash-try-get imported name)]))
+  (define (entries-with f)
+    (filter (lambda (x) x) (map f (if provides (cdr provides) '()))))
+  (define predicates
+    (entries-with (lambda (entry)
+                    (let ([kind (predicate-kind (cdr entry))]) (and kind (cons (car entry) kind))))))
+  (define contracted
+    (entries-with (lambda (entry) (and (member (cdr entry) checked) (list (car entry) (cdr entry))))))
+  (if (and (null? predicates) (null? contracted))
+      '()
+      (list (record-definition (car provides)
+                               (make-record 'kind 'provided
+                                            'module (car provides)
+                                            'predicates predicates
+                                            'contracted contracted)))))
+
+;; What the module `import` names provides under the export it names, in
+;; the list its record has under `key`: the rest of the entry, or #f
+(define (provided-as import key known)
+  (let ([record (find-record (lambda (record) (equal? (record-ref record 'module) (car import))) known)])
+    (and record
+         (let ([entry (assoc (string->symbol (cdr import)) (record-ref record key))])
+           (and entry (cdr entry))))))
+
+;; Each of `imports` that nothing assigns and that is among what the `known`
+;; records have under `key`, as a hash from the name to the rest of the entry
+(define (imports-provided imports key known assigned)
+  (let loop ([names (hash-keys->list imports)]
+             [found (hash)])
+    (if (null? names)
+        found
+        (let ([provided (and (not (hash-try-get assigned (car names)))
+                             (provided-as (hash-ref imports (car names)) key known))])
+          (loop (cdr names)
+                (if provided
+                    (hash-insert found (car names) provided)
+                    found))))))
+
+(define (find-record matches? records)
+  (cond
+    [(null? records) #f]
+    [(matches? (car records)) (car records)]
+    [else (find-record matches? (cdr records))]))
+
+(define (unary-functions pure)
+  (filter (lambda (name)
+            (match-syntax (hash-ref pure name)
+              [(list 'lambda (list _) _) #t]
+              [_ #f]))
+          (hash-keys->list pure)))
+
+;; `unlocated` with its contracts written out. `known` has the records of
+;; what other modules provide.
+(define (write-contracts-in unlocated assigned module? known)
+  (define imports (if module? (module-imports unlocated) (hash)))
+  (define aliases (library-aliases imports))
   ;; The modules in a program have been through this already
   (define own (if module? unlocated (filter (lambda (form) (not (module-forms form))) unlocated)))
-  (cond
-    [(not (binds-a-contract? own (Reading aliases '()))) unlocated]
-    [else
-     (contracts-rewritten!)
-     ;; A predicate of a module's own is only one to call there: a name at
-     ;; the top level can be defined again
-     (let* ([forms (map (lambda (form) (if (module-forms form) form (locate-contracts form aliases))) unlocated)]
-            [pure (if module? (pure-functions forms assigned) (hash))]
-            [unary (filter (lambda (name)
-                             (match-syntax (hash-ref pure name)
-                               [(list 'lambda (list _) _) #t]
-                               [_ #f]))
-                           (hash-keys->list pure))]
-            [reading (Reading aliases unary)]
-            [provided (if module? (write-provided-contracts forms assigned reading) forms)]
-            [written (with-general-records (write-defined-contracts provided assigned reading) assigned reading)])
-       (if (and module? (not (null? (hash-keys->list pure))))
-           (append written (pure-record written pure))
-           written))]))
+  (define binds (binds-a-contract? own (Reading aliases '() (hash))))
+  (define forms
+    (if binds
+        (map (lambda (form) (if (module-forms form) form (locate-contracts form aliases))) unlocated)
+        unlocated))
+  ;; A predicate of a module's own is only one to call there: a name at the
+  ;; top level can be defined again
+  (define pure (if module? (pure-functions forms assigned) (hash)))
+  (define unary (unary-functions pure))
+  (define structs (if module? (struct-predicates forms assigned) '()))
+  ;; The module's names for predicates other modules provide, each with
+  ;; `(name kind)`
+  (define imported (imports-provided imports 'predicates known assigned))
+  (define written
+    (if binds
+        (let* ([reading (Reading aliases (append unary structs) (hash-map-values car imported))]
+               [provided (if module? (write-provided-contracts forms assigned reading) forms)]
+               [written (with-general-records (write-defined-contracts provided assigned reading) assigned reading)])
+          (append written
+                  (pure-record written
+                               pure
+                               (append structs
+                                       (map car
+                                            (filter (lambda (predicate) (equal? (cadr predicate) 'struct))
+                                                    (hash-values->list imported)))))))
+        forms))
+  (define provided (if module? (provided-record written unary structs imported) '()))
+  (when (or binds (pair? provided))
+    (contracts-rewritten!))
+  (append written provided))
 
-;; The record of a module's pure functions, when a test of one of the
-;; records in `forms` calls a function of the program
-(define (pure-record forms pure)
+(define (hash-map-values f table)
+  (let loop ([keys (hash-keys->list table)]
+             [mapped (hash)])
+    (if (null? keys)
+        mapped
+        (loop (cdr keys) (hash-insert mapped (car keys) (f (hash-ref table (car keys))))))))
+
+;; The record of a module's pure functions and the predicates of its
+;; structs, when a test of one of the records in `forms` calls a function of
+;; the program
+(define (pure-record forms pure structs)
   (define (test-calls? form)
     (let ([record (record-held form)])
       (and record
            (equal? (record-ref record 'kind) 'written)
            (calls-a-function? (append (map cadr (record-ref record 'arguments)) (record-ref record 'results))))))
-  (if (all? (lambda (form) (not (test-calls? form))) forms)
+  (define names (hash-keys->list pure))
+  (if (or (and (null? names) (null? structs)) (all? (lambda (form) (not (test-calls? form))) forms))
       '()
-      (let ([names (hash-keys->list pure)])
-        (list (record-definition
-               (string-append (symbol->string (car names)) "##pure")
-               (make-record 'kind 'pure
-                       'functions (map (lambda (name) (list name (program-datum (hash-ref pure name)))) names)))))))
+      (list (record-definition
+             (string-append (symbol->string (car (append names structs))) "##pure")
+             (make-record 'kind 'pure
+                          'functions (map (lambda (name) (list name (program-datum (hash-ref pure name)))) names)
+                          'structs structs)))))
 
 (define (write-contracts exprs)
   (cond
     [(not (contract-library-prefix)) exprs]
     [else
-     (let ([assigned (assignment-counts exprs)])
-       (write-contracts-in (map (lambda (form)
-                                  (let ([forms (module-forms form)])
-                                    (if forms
-                                        (rebuild form
-                                                 (cons (car (syntax-e form))
-                                                       (write-contracts-in forms assigned #t)))
-                                        form)))
-                                exprs)
-                           assigned
-                           #f))]))
+     (let ([assigned (assignment-counts exprs)]
+           [known (box (records-of 'provided (records-known exprs)))])
+       ;; In order: a module can use the predicates of one before it
+       (let loop ([exprs exprs]
+                  [written '()])
+         (cond
+           [(null? exprs) (write-contracts-in (reverse written) assigned #f (unbox known))]
+           [(module-forms (car exprs))
+            (let ([forms (write-contracts-in (module-forms (car exprs)) assigned #t (unbox known))])
+              (set-box! known (append (records-of 'provided (records-in forms)) (unbox known)))
+              (loop (cdr exprs) (cons (rebuild (car exprs) (cons (car (syntax-e (car exprs))) forms)) written)))]
+           [else (loop (cdr exprs) (cons (car exprs) written))])))]))
 
 (register-pass! 'write-contracts 'write-contracts 'steel (lambda (exprs context) (write-contracts exprs)))

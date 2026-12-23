@@ -61,19 +61,41 @@
                               [second second])
                   (#%meaning library (car items) #'(if first #t second)))))]
         [(and (= (length items) 2) (#%spelled? (car items) 'listof))
-         (let* ([element (car (generate-temporaries (list #'element)))]
-                [each (#%part-test library (cadr items) element operands)])
-           ;; Written without a function of the element: one inside the
-           ;; summary would be moved out of it before the compiler reads it
-           (and each
-                (with-syntax ([element element]
-                              [each each]
+         (#%tests-of-parts library (car items) 'every '() (cdr items) value operands)]
+        [(and (= (length items) 2) (#%spelled? (car items) 'vectorof))
+         (#%tests-of-parts library (car items) 'every-element '() (cdr items) value operands)]
+        [(and (= (length items) 3) (or (#%spelled? (car items) 'hashof) (#%spelled? (car items) 'hash/c)))
+         (#%tests-of-parts library (car items) 'every-entry '() (cdr items) value operands)]
+        [(and (= (length items) 3) (#%spelled? (car items) 'cons/c))
+         (let* ([insides (generate-temporaries (cdr items))]
+                [first (#%part-test library (cadr items) (car insides) operands)]
+                [rest (#%part-test library (caddr items) (cadr insides) operands)])
+           (and first
+                rest
+                (with-syntax ([pair? (datum->syntax library 'pair?)]
+                              [car (datum->syntax library 'car)]
+                              [cdr (datum->syntax library 'cdr)]
+                              [(head tail) insides]
+                              [first first]
+                              [rest rest]
                               [value value])
                   (#%meaning library
                              (car items)
-                             (#%summary-part library
-                                             'every
-                                             (list #'value #'(let ([element value]) each)))))))]
+                             #'(if (pair? value)
+                                   (if (let ([head (car value)]) first)
+                                       (let ([tail (cdr value)]) rest)
+                                       #f)
+                                   #f)))))]
+        ;; The predicate of the struct, then a test of each field
+        [(and (>= (length items) 2) (#%spelled? (car items) 'struct/c) (identifier? (cadr items)))
+         (let ([fields (with-syntax ([predicate (cadr items)])
+                         (#%tests-of-parts library (car items) 'fields (list #''predicate) (cddr items) value operands))])
+           (and fields
+                (with-syntax ([passes? (datum->syntax library '#%passes?)]
+                              [predicate (cadr items)]
+                              [value value]
+                              [fields fields])
+                  #'(if (passes? predicate value) fields #f))))]
         [(and (= (length items) 2) (#%comparison-builtin (car items)))
          (and (or (equal? operands 'expressions) (number? (syntax-e (cadr items))))
               (with-syntax ([compare (datum->syntax library (#%comparison-builtin (car items)))]
@@ -81,6 +103,29 @@
                             [value value])
                 (#%meaning library (car items) #'(compare value operand))))]
         [else #f])))
+
+  ;; The test a combinator makes of the tests of its `parts`, each of
+  ;; something inside `value`: `(#%summary-part 'kind value noted ... (let
+  ;; ([inside value]) test) ...)`, or #f when a part is not a test. Written
+  ;; without a function of what is inside: one in the summary would be moved
+  ;; out of it before the compiler reads it.
+  (define (#%tests-of-parts library combinator kind noted parts value operands)
+    (let* ([insides (generate-temporaries parts)]
+           [tests (map (lambda (part inside) (#%part-test library part inside operands)) parts insides)])
+      (and (#%every? (lambda (test) test) tests)
+           (#%meaning library
+                      combinator
+                      (#%summary-part library
+                                      kind
+                                      (cons value
+                                            (append noted
+                                                    (map (lambda (inside test)
+                                                           (with-syntax ([inside inside]
+                                                                         [test test]
+                                                                         [value value])
+                                                             #'(let ([inside value]) test)))
+                                                         insides
+                                                         tests))))))))
 
   ;; One piece of a summary, `(#%summary-part 'kind piece ...)`
   (define (#%summary-part library kind pieces)

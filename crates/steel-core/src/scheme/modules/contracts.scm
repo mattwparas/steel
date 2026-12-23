@@ -25,12 +25,16 @@
          #%argument-contract
          #%function-argument-violation
          #%function-argument-result-violation
+         #%function-argument-dependent-result-violation
          (for-syntax ->/c)
          (for-syntax ->*/c)
          (for-syntax ->i)
          make-dependent-function/c
          #%independent-parts
          #%list-of?
+         #%vector-of?
+         #%hash-of?
+         #%struct-fields-pass?
          #%passes?
          #%means
          #%summary-part
@@ -1116,16 +1120,21 @@
 ;; Calls to it are inlined with the checks of a contract, so it is kept out
 ;; of line.
 (define #%dependent-result-violation
-  (#%black-box
-   (lambda (contracted site output . arguments)
-     (let ([contract (get-contract-struct contracted)])
-       (let ([seen (make-vector (+ (length arguments) 2) the-unsupplied-arg)])
-         (place-optional! seen (range 0 (length arguments)) arguments)
-         (checked-dependent-result contract
-                                   (DependentContract-blame contract)
-                                   output
-                                   seen
-                                   (site-span site)))))))
+  (#%black-box (lambda (contracted site output . arguments)
+                 (let ([contract (get-contract-struct contracted)])
+                   (dependent-result-reported contract (DependentContract-blame contract) output arguments site)))))
+
+;; The same for the function argument at `position` of a call at `site` of
+;; `contracted`, when that argument's contract is an `->i` one.
+(define #%function-argument-dependent-result-violation
+  (#%black-box (lambda (contracted site position output . arguments)
+                 (let ([found (function-argument-contract contracted site position)])
+                   (dependent-result-reported (car found) (cdr found) output arguments site)))))
+
+(define (dependent-result-reported contract blame output arguments site)
+  (let ([seen (make-vector (+ (length arguments) 2) the-unsupplied-arg)])
+    (place-optional! seen (range 0 (length arguments)) arguments)
+    (checked-dependent-result contract blame output seen (site-span site))))
 
 (define (dependent-checked-function contract function blame span)
   (let ([attached (DependentContract (DependentContract-arguments contract)
@@ -1375,11 +1384,13 @@
 ;; ((vectorof int?) (vector 1 2 3)) ;; => #true
 ;; ((vectorof int?) (vector 1 "two")) ;; => #false
 ;; ```
+;; Whether `value` is a vector whose elements all pass `pred`. The compiler
+;; writes the check of a `vectorof` contract as a call of this.
+(define (#%vector-of? pred value)
+  (and (vector? value) (elements-pass? pred value 0 (vector-length value))))
+
 (define (vectorof pred)
-  (make/c (CombinedPredicate 'vectorof
-                             (list pred)
-                             (lambda (vec)
-                               (and (vector? vec) (elements-pass? pred vec 0 (vector-length vec)))))
+  (make/c (CombinedPredicate 'vectorof (list pred) (lambda (vec) (#%vector-of? pred vec)))
           (list 'vectorof (contract-or-procedure-name pred))))
 
 (define (elements-pass? pred vec index end)
@@ -1410,19 +1421,24 @@
              (and (predicate value)
                   (begin
                     (unless (unbox counted)
-                      (fields-counted value count name)
+                      (counted-fields value count name)
                       (set-box! counted #t))
                     (each-passes? field-preds (#%struct-fields value count))))))
           (cons 'struct/c
                 (cons (contract-or-procedure-name predicate)
                       (map contract-or-procedure-name field-preds)))))
 
-;; Raises unless `value`, which the predicate called `name` accepts, is a
-;; struct with `count` fields.
-(define (fields-counted value count name)
+;; The `count` fields of `value`, which the predicate called `name` accepts.
+;; Raises when it is not a struct with that many.
+(define (counted-fields value count name)
   (with-handler (lambda (_)
                   (error "struct/c:" name "is not the predicate of a struct with" count "fields"))
                 (#%struct-fields value count)))
+
+;; Whether the fields of `value` pass `test`, a function of them all. The
+;; compiler writes the check of a `struct/c` contract as a call of this.
+(define (#%struct-fields-pass? test value count name)
+  (apply test (counted-fields value count name)))
 
 (define (each-passes? preds values)
   (or (null? preds) (and ((car preds) (car values)) (each-passes? (cdr preds) (cdr values)))))
@@ -1433,17 +1449,19 @@
                              (λ (pair) (and (pair? pair) (car-pred (car pair)) (cdr-pred (cdr pair)))))
           (list 'cons/c (contract-or-procedure-name car-pred) (contract-or-procedure-name cdr-pred))))
 
+;; Whether `value` is a hash whose keys all pass `key-pred` and whose
+;; values all pass `value-pred`. The compiler writes the check of a `hashof`
+;; contract as a call of this.
+(define (#%hash-of? key-pred value-pred value)
+  (and (hash? value)
+       (#%list-of? key-pred (hash-keys->list value))
+       (#%list-of? value-pred (hash-values->list value))))
+
 (define (hashof key-pred value-pred)
-  (make/c
-   (CombinedPredicate 'hashof
-                      (list key-pred value-pred)
-                      (lambda (hashmap)
-                        ;; For hashof - we want to assert that both all of the keys and all of the values abide by
-                        ;; a specific predicate
-                        (and (hash? hashmap)
-                             ((listof key-pred) (hash-keys->list hashmap))
-                             ((listof value-pred) (hash-values->list hashmap)))))
-   (list 'hashof (contract-or-procedure-name key-pred) (contract-or-procedure-name value-pred))))
+  (make/c (CombinedPredicate 'hashof
+                             (list key-pred value-pred)
+                             (lambda (hashmap) (#%hash-of? key-pred value-pred hashmap)))
+          (list 'hashof (contract-or-procedure-name key-pred) (contract-or-procedure-name value-pred))))
 
 ;;@doc
 ;; `hashof`, by the name Racket has for it.

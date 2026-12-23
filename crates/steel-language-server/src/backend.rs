@@ -885,6 +885,17 @@ impl Backend {
         )
     }
 
+    fn identifier_is_written_at(&self, uri: &Url, offset: usize, expanded: &str) -> bool {
+        let Some(raw_ast) = self.raw_ast_map.get(uri.as_str()) else {
+            return true;
+        };
+
+        match find_identifier_at_position(&raw_ast, offset as _) {
+            Some(written) => expanded.ends_with(written.resolve()),
+            None => true,
+        }
+    }
+
     fn hover_identifier_impl(&self, uri: &Url, position: Position) -> Option<Hover> {
         let mut ast = self.ast_map.get_mut(uri.as_str())?;
         let rope = self.document_map.get(uri.as_str())?;
@@ -897,6 +908,15 @@ impl Backend {
 
         let mut syntax_object_id_to_interned_string = HashMap::new();
         syntax_object_id_to_interned_string.insert(*syntax_object_id, None);
+
+        // A macro's expansion can leave one of its own identifiers on the span
+        // of the macro's name. That is not what is written here.
+        analysis.syntax_object_ids_to_identifiers(&mut syntax_object_id_to_interned_string);
+        if let Some(Some(expanded)) = syntax_object_id_to_interned_string.get(syntax_object_id) {
+            if !self.identifier_is_written_at(uri, offset, expanded.resolve()) {
+                return None;
+            }
+        }
 
         // If this is a builtin, reference the engine's internal documentation
         // Note: This does not handle resolving the identifier if it has been brought into scope
@@ -1106,6 +1126,8 @@ impl Backend {
 
         let expression = text;
 
+        let mut contract_violations = Vec::new();
+
         let diagnostics = {
             let raw_program = Engine::emit_ast(&expression);
 
@@ -1118,6 +1140,10 @@ impl Backend {
 
                 // TODO: Add span to the macro definition!
                 let mut introduced_macros: HashMap<InternedString, SteelMacro> = HashMap::new();
+
+                // Before the file is expanded on its own: a module it requires
+                // has its contracts written out where it is first compiled
+                contract_violations = calls_breaking_contracts(&mut guard, expression, uri);
 
                 let now = std::time::Instant::now();
                 let expressions = guard
@@ -1227,6 +1253,17 @@ impl Backend {
                         }),
                     );
                 }
+
+                free_identifiers_and_unused.extend(contract_violations.iter().filter_map(
+                    |violation| {
+                        let range = self.config.span_to_range(&violation.span, &rope)?;
+                        Some(create_diagnostic(
+                            range,
+                            DiagnosticSeverity::ERROR,
+                            violation.message.clone(),
+                        ))
+                    },
+                ));
 
                 let now = std::time::Instant::now();
 
@@ -1376,6 +1413,31 @@ fn query_for_top_level_define(
         })
         .cloned();
     top_level_define
+}
+
+// The calls in `text`, the file at `uri`, that the compiler finds always
+// break the contract of the function they call. Compiling as far as the
+// check of contracts is what finds them.
+fn calls_breaking_contracts(
+    engine: &mut Engine,
+    text: &str,
+    uri: &Url,
+) -> Vec<steel::compiler::passes::contracts::ProvenViolation> {
+    let path = uri.to_file_path().ok();
+    engine.check_contracts_when_compiling(steel::config::ContractChecking::Collect);
+    // A file that does not compile has its error reported from expanding it
+    let _ = engine.emit_fully_expanded_ast(text, path.clone());
+    engine
+        .take_contract_warnings()
+        .into_iter()
+        .filter(|violation| {
+            let found = violation
+                .span
+                .source_id()
+                .and_then(|id| engine.get_path_for_source_id(&id));
+            found.is_some() && found == path
+        })
+        .collect()
 }
 
 fn uri_to_source_id(uri: &Url) -> Option<steel::parser::parser::SourceId> {

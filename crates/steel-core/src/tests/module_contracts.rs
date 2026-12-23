@@ -1612,3 +1612,312 @@ fn a_later_compile_checks_calls_of_an_earlier_module() {
     assert_eq!(run(&mut engine, "(fine)").to_string(), "3");
     assert_breaks_a_contract(&mut engine, "(wrong)");
 }
+
+const COLLECTIONS: &str = r#"
+(provide (contract/out total (->/c (vectorof fixnum?) fixnum?))
+         (contract/out ages (->/c (hashof string? fixnum?) fixnum?))
+         (contract/out norm (->/c (struct/c point? number? number?) number?))
+         (contract/out same (->/c point? any/c))
+         (contract/out wide (->/c (struct/c point? number?) any/c))
+         point
+         point-x)
+(struct point (x y))
+(define (total v) (vector-length v))
+(define (ages h) (hash-length h))
+(define (norm p) (+ (point-x p) (point-y p)))
+(define (same p) p)
+(define (wide p) p)
+"#;
+
+const COLLECTION_CALLER: &str = r#"
+(require "collections")
+(provide fine literal mixed text number sum unknown miscounted)
+(define (fine) (list (total (vector 1 2)) (ages (hash "a" 1)) (norm (point 1 2)) (point-x (same (point 3 4)))))
+(define (literal) (total #(1 2 3)))
+(define (mixed) (total #(1 "x")))
+(define (text) (ages "str"))
+(define (number) (norm 5))
+(define (sum x) (same (+ x 1)))
+(define (unknown v h p) (list (total v) (ages h) (norm p)))
+(define (miscounted) (wide (point 1 2)))
+"#;
+
+fn collection_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.register_steel_module("collections".to_owned(), COLLECTIONS.to_owned());
+    engine.register_steel_module("caller".to_owned(), COLLECTION_CALLER.to_owned());
+    engine
+}
+
+// `vectorof`, `hashof` and `struct/c` are written out like `listof`, and so
+// is the predicate of a module's own struct. A vector written in the
+// program is checked when the call is compiled; a hash or a struct never is
+// a constant, so all that is known there is that some other value is not
+// one.
+#[test]
+fn vector_hash_and_struct_contracts_are_written_out() {
+    let program = collection_engine()
+        .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+        .unwrap();
+    for name in ["total", "ages", "norm", "same", "wide"] {
+        assert!(program.contains(&format!("{name}##contract-slow")), "{name}: {program}");
+    }
+    let literal = definition(&program, "literal");
+    assert!(
+        !literal.contains("vector?") && literal.contains("contract-output"),
+        "{literal}"
+    );
+
+    let mut engine = collection_engine();
+    engine.check_contracts_when_compiling(ContractChecking::Warn);
+    engine.run(r#"(require "caller") (require "collections")"#.to_owned()).unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert!(warnings[0].contains(r#"#(1 "x"), which (vectorof fixnum?) refuses"#), "{warnings:?}");
+    assert!(warnings[1].contains("which (hashof string? fixnum?) refuses"), "{warnings:?}");
+    assert!(warnings[2].contains("is 5, which (struct/c point? number? number?) refuses"), "{warnings:?}");
+    assert!(warnings[3].contains("of type number, which point? refuses"), "{warnings:?}");
+
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"(list (fine) (literal) (unknown (vector) (hash "k" 2) (point 3 4)))"#
+        )
+        .to_string(),
+        "((2 1 3 3) 3 (0 1 7))"
+    );
+    for call in [
+        "(mixed)",
+        "(text)",
+        "(number)",
+        "(sum 1)",
+        "(unknown (vector 'a) (hash) (point 1 2))",
+        "(unknown (list 1) (hash) (point 1 2))",
+        r#"(unknown (vector) (hash 'k 2) (point 1 2))"#,
+        r#"(unknown (vector) (hash "k" "v") (point 1 2))"#,
+        r#"(unknown (vector) (hash) (point 1 "y"))"#,
+        "(unknown (vector) (hash) 7)",
+    ] {
+        let error = engine.run(call.to_owned()).expect_err(call);
+        assert_eq!(error.kind(), crate::rerrs::ErrorKind::ContractViolation, "{call}");
+    }
+    let miscounted = engine.run("(miscounted)".to_owned()).expect_err("miscounted");
+    assert!(
+        miscounted.to_string().contains("is not the predicate of a struct with 1 fields"),
+        "{miscounted}"
+    );
+}
+
+// A module that has its own `vectorof` means that one. The predicate of a
+// struct that is assigned is not written out as a call: the contract keeps
+// the predicate it was made with.
+#[test]
+fn collection_contracts_of_other_meanings_are_not_written_out() {
+    let module = r#"
+        (provide (contract/out lenient (->/c (vectorof fixnum?) any/c))
+                 (contract/out loose (->/c point? any/c))
+                 loosen!)
+        (define (vectorof part) (lambda (value) #t))
+        (struct point (x))
+        (define (loosen!) (set! point? (lambda (value) #t)))
+        (define (lenient x) x)
+        (define (loose x) x)"#;
+    let mut engine = Engine::new();
+    engine.register_steel_module("own".to_owned(), module.to_owned());
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "own")"#, None)
+        .unwrap();
+    assert!(!program.contains("lenient##contract-slow"), "{program}");
+    assert!(!program.contains("loose##contract-slow"), "{program}");
+
+    let mut engine = Engine::new();
+    engine.register_steel_module("own".to_owned(), module.to_owned());
+    assert_eq!(
+        run(&mut engine, r#"(require "own") (loosen!) (lenient "not a vector")"#).to_string(),
+        r#""not a vector""#
+    );
+    assert_breaks_a_contract(&mut engine, "(loose 5)");
+}
+
+const GEOMETRY: &str = r#"
+(provide point point? point-x small?)
+(struct point (x y))
+(define (small? n) (and (number? n) (< n 10)))
+"#;
+
+const GEOMETRY_USER: &str = r#"
+(require "geometry")
+(provide (contract/out left (->/c point? any/c))
+         (contract/out paired (->/c (cons/c small? point?) any/c))
+         (contract/out tiny (->/c small? any/c)))
+(define (left p) (point-x p))
+(define (paired p) (car p))
+(define (tiny n) n)
+"#;
+
+const GEOMETRY_CALLER: &str = r#"
+(require "geometry")
+(require "geometry-user")
+(provide fine not-a-point not-a-pair unknown)
+(define (fine) (list (left (point 1 2)) (paired (cons 3 (point 1 2))) (tiny 4)))
+(define (not-a-point) (left 5))
+(define (not-a-pair) (paired 5))
+(define (unknown p pair n) (list (left p) (paired pair) (tiny n)))
+"#;
+
+fn geometry_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.register_steel_module("geometry".to_owned(), GEOMETRY.to_owned());
+    engine.register_steel_module("geometry-user".to_owned(), GEOMETRY_USER.to_owned());
+    engine.register_steel_module("caller".to_owned(), GEOMETRY_CALLER.to_owned());
+    engine
+}
+
+// A contract can use a predicate another module provides: the predicate of
+// a struct, or a pure function of one argument. `cons/c` is written out as
+// tests of the two halves of a pair.
+#[test]
+fn contracts_use_the_predicates_other_modules_provide() {
+    let program = geometry_engine()
+        .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+        .unwrap();
+    for name in ["left", "paired", "tiny"] {
+        assert!(program.contains(&format!("{name}##contract-slow")), "{name}: {program}");
+    }
+
+    let mut engine = geometry_engine();
+    engine.check_contracts_when_compiling(ContractChecking::Warn);
+    engine
+        .run(r#"(require "caller") (require "geometry")"#.to_owned())
+        .unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("is 5, which point? refuses"), "{warnings:?}");
+    assert!(warnings[1].contains("is 5, which (cons/c small? point?) refuses"), "{warnings:?}");
+
+    assert_eq!(
+        run(&mut engine, "(list (fine) (unknown (point 5 6) (cons 7 (point 1 2)) 8))").to_string(),
+        "((1 3 4) (5 7 8))"
+    );
+    for call in [
+        "(not-a-point)",
+        "(not-a-pair)",
+        "(unknown 1 (cons 7 (point 1 2)) 8)",
+        "(unknown (point 5 6) (cons 70 (point 1 2)) 8)",
+        "(unknown (point 5 6) (cons 7 8) 8)",
+        "(unknown (point 5 6) (cons 7 (point 1 2)) 80)",
+    ] {
+        assert_breaks_a_contract(&mut engine, call);
+    }
+}
+
+const DEPENDENT_ARGUMENTS: &str = r#"
+(provide (contract/out grow (->/c (->i ([n fixnum?]) [r (n) (>/c n)]) fixnum? fixnum?))
+         (contract/out grow-badly (->/c (->i ([n fixnum?]) [r (n) (>/c n)]) fixnum?))
+         (contract/out described (->/c (->i ([n fixnum?]) [r (n) (>/c n)]) string?)))
+(define (grow f x) (f x))
+(define (grow-badly f) (f "bad"))
+(define (described f) (contract->string (get-contract-struct f)))
+"#;
+
+const DEPENDENT_ARGUMENT_CALLER: &str = r#"
+(require "dependent-functions")
+(provide fine given misused contract-of)
+(define (inc x) (+ x 1))
+(define (fine) (list (grow inc 1) (grow (lambda (x) (* x 2)) 5)))
+(define (given f x) (list 1 (grow f x)))
+(define (misused) (list 1 (grow-badly inc)))
+(define (contract-of) (described inc))
+"#;
+
+// The same goes for a function argument whose contract is an `->i` one:
+// what its result has to be depends on what it was called with.
+#[test]
+fn a_function_argument_with_a_dependent_contract_is_checked_the_same_way() {
+    let dependent_engine = || {
+        let mut engine = Engine::new();
+        engine.register_steel_module("dependent-functions".to_owned(), DEPENDENT_ARGUMENTS.to_owned());
+        engine.register_steel_module("blamed".to_owned(), DEPENDENT_ARGUMENT_CALLER.to_owned());
+        engine
+    };
+    let program = dependent_engine()
+        .emit_fully_expanded_ast_to_string(r#"(require "blamed")"#, None)
+        .unwrap();
+    for written in ["grow", "grow-badly", "described"] {
+        assert!(program.contains(&format!("{written}##contract-slow")), "{written}: {program}");
+    }
+    let named = definition(&program, "misused");
+    assert!(named.contains("grow-badly##contract-wrapper0"), "{named}");
+
+    let mut engine = dependent_engine();
+    assert_eq!(
+        run(&mut engine, r#"(require "blamed") (list (fine) (given (lambda (x) (+ x 10)) 1))"#).to_string(),
+        "((2 10) (1 11))"
+    );
+    assert_eq!(
+        run(&mut engine, "(contract-of)").to_string(),
+        r#""(->i ((n fixnum?)) (r (n) (>/c n)))""#
+    );
+
+    let returned = error_message_of(&mut engine, "(given (lambda (x) (- x 1)) 5)");
+    assert!(
+        returned.contains("the result is 4, which (>/c 5) refuses")
+            && returned.ends_with("blaming the caller of grow in blamed"),
+        "{returned}"
+    );
+    let called = error_message_of(&mut engine, "(misused)");
+    assert!(
+        called.contains("\"bad\"") && called.ends_with("blaming grow-badly"),
+        "{called}"
+    );
+    assert_calls_blamed(
+        &mut engine,
+        &[("(given (lambda (x) x) 5)", "grow"), ("(misused)", "grow-badly")],
+    );
+}
+
+// A program outside any module calls what a module provides by a name of
+// its own. Such a call is reported when it always breaks the contract, and
+// left as it is: a later program can give the name another meaning.
+#[test]
+fn calls_outside_modules_are_reported() {
+    let mut engine = collection_engine();
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    let program = r#"
+        (require "collections")
+        (define (fine) (total (vector 1 2)))
+        (define (text) (total "numbers"))
+        (define (shadowed total) (total "numbers"))
+        (define (number) (norm 5))"#;
+    let expanded = engine.emit_fully_expanded_ast_to_string(program, None).unwrap();
+    let warnings: Vec<String> = engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains(r#"is "numbers", which (vectorof fixnum?) refuses"#), "{warnings:?}");
+    assert!(warnings[1].contains("is 5, which (struct/c point? number? number?) refuses"), "{warnings:?}");
+    let text = &expanded[expanded.rfind("(define text").unwrap()..];
+    assert!(text.contains("(total \"numbers\")"), "{text}");
+
+    // The name means something else from here on
+    let mut engine = collection_engine();
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine
+        .run(r#"(require "collections") (define (text) (total "numbers"))"#.to_owned())
+        .unwrap();
+    assert_eq!(engine.take_contract_warnings().len(), 1);
+    assert_eq!(
+        run(&mut engine, r#"(define (total x) x) (text)"#).to_string(),
+        r#""numbers""#
+    );
+}

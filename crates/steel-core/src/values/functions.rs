@@ -1054,6 +1054,12 @@ impl ByteCodeLambda {
     // should probably hold on to any functions that are contains
     // strongly - so there should be some kind of slot on the continuation
     // to hold on to a strong reference to each instruction set.
+    /// A copy of the function's body, as it runs. Nested lambdas' bodies are
+    /// inline in it.
+    pub fn instructions(&self) -> Vec<DenseInstruction> {
+        self.body_exp().to_vec()
+    }
+
     pub(crate) fn body_exp(&self) -> RootedInstructions {
         #[cfg(feature = "rooted-instructions")]
         return RootedInstructions::from_slice(&self.body_exp);

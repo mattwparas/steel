@@ -29,7 +29,10 @@
 ;; contracts written out, by the name of the function that makes the checks;
 ;; `general` where each other contract was written, by the name its function
 ;; is bound to; `made` every function `bind/c` made that a copy can be made
-;; of; `pure` the functions tests can run, by name. The rest are boxes:
+;; of; `pure` the functions tests can run, by name; `structs` the predicates
+;; of structs, by name; `aliases` the names the program outside its modules
+;; has for contracted functions modules provide, each with the name of the
+;; function that makes the checks. The rest are boxes:
 ;; `unbound` has the ones of `made` that the code still to run binds,
 ;; `copies` the definitions to put before the form being checked, `copied`
 ;; the names those have defined so far, `scope` what the definitions at the
@@ -39,7 +42,8 @@
 ;; and `type-given-contracts` the same with what contracts say taken as
 ;; known, or is #f when `type-of` already does.
 (struct Checker
-        (written general made pure assigned unbound copies copied scope fuel unconfirmed type-of
+        (written general made pure structs aliases assigned unbound copies copied scope fuel unconfirmed
+                 type-of
                  type-given-contracts))
 
 ;; ---------------------------------------------------------------------------
@@ -198,7 +202,7 @@
        (if found
            (cdr found)
            nothing))]
-    [(or (boolean? expr) (number? expr) (string? expr) (char? expr)) (known-constant expr)]
+    [(or (boolean? expr) (number? expr) (string? expr) (char? expr) (vector? expr)) (known-constant expr)]
     [(not (pair? expr)) nothing]
     [(equal? (car expr) 'quote) (known-constant (cadr expr))]
     [(equal? (car expr) 'if)
@@ -247,32 +251,50 @@
 (define undecided 'undecided)
 
 ;; What `(#%list-of? passes? value)` returns: whether `value` is a list
-;; whose elements all pass. `undecided` when that is not known.
-(define (list-of checker passes known variables)
+;; whose elements all pass. `undecided` when that is not known. The same for
+;; `#%vector-of?` and a vector, where `sequence` is 'vector.
+(define (all-inside-pass checker sequence passes known variables)
   (define each (and (pair? passes) (equal? (car passes) 'lambda) (= (length (cadr passes)) 1) (car (cadr passes))))
+  (define elements
+    (and (known-constant? known)
+         (cond
+           [(and (equal? sequence 'list) (list? (cadr known))) (cadr known)]
+           ;; A vector written in the program can't be changed
+           [(and (equal? sequence 'vector) (vector? (cadr known))) (vector->list (cadr known))]
+           [else #f])))
   (cond
     [(not each) undecided]
-    [(known-constant? known)
-     (if (list? (cadr known))
-         (let loop ([elements (cadr known)]
-                    [all #t])
-           (cond
-             [(null? elements) all]
-             [(not (spend-step! checker)) undecided]
-             [else
-              (let ([passed (truth-of checker
-                                      (caddr passes)
-                                      (cons (cons each (known-constant (car elements))) variables))])
-                (cond
-                  [(equal? passed #f) #f]
-                  [(equal? passed #t) (loop (cdr elements) all)]
-                  [else (loop (cdr elements) undecided)]))]))
-         #f)]
-    [(and (or (known-as? known 'type) (known-as? known 'sized))
-          (last known)
-          (equal? (type-decides '#%prim.list? (last known)) #f))
-     #f]
+    [elements
+     (let loop ([elements elements]
+                [all #t])
+       (cond
+         [(null? elements) all]
+         [(not (spend-step! checker)) undecided]
+         [else
+          (let ([passed (truth-of checker
+                                  (caddr passes)
+                                  (cons (cons each (known-constant (car elements))) variables))])
+            (cond
+              [(equal? passed #f) #f]
+              [(equal? passed #t) (loop (cdr elements) all)]
+              [else (loop (cdr elements) undecided)]))]))]
+    [(or (known-constant? known) (never-accepted? (if (equal? sequence 'list) '#%prim.list? '#%prim.vector?) known)) #f]
     [else undecided]))
+
+;; Whether the builtin predicate `name` refuses every value `known` could be,
+;; going by its type
+(define (never-accepted? name known)
+  (and (or (known-as? known 'type) (known-as? known 'sized))
+       (last known)
+       (equal? (type-decides name (last known)) #f)))
+
+;; What the predicate of a struct returns: #f for a constant, since none is
+;; a struct, and for a type no struct has. A struct can be made to be
+;; called, so it is among what `procedure?` could accept.
+(define (struct-predicate-value known)
+  (if (or (known-constant? known) (never-accepted? '#%prim.procedure? known))
+      (known-constant #f)
+      nothing))
 
 ;; A builtin called with constants, when it can be run here. A call that
 ;; raises is left to raise when the program runs.
@@ -299,12 +321,24 @@
        [(equal? (car arguments) unsupplied) (known-constant #t)]
        [(or (known-constant? (car arguments)) (known-as? (car arguments) 'sized)) (known-constant #f)]
        [else nothing])]
-    [(equal? function (library-name "#%list-of?"))
+    [(member function (list (library-name "#%list-of?") (library-name "#%vector-of?")))
      (if (= (length arguments) 2)
-         (let ([passes (list-of checker (cadr call) (cadr arguments) variables)])
+         (let ([passes (all-inside-pass checker
+                                        (if (equal? function (library-name "#%list-of?")) 'list 'vector)
+                                        (cadr call)
+                                        (cadr arguments)
+                                        variables)])
            (if (boolean? passes)
                (known-constant passes)
                nothing))
+         nothing)]
+    ;; All that is known of a hash is whether the value is one
+    [(equal? function (library-name "#%hash-of?"))
+     (if (and (= (length arguments) 3)
+              (let ([known (caddr arguments)])
+                (or (and (known-constant? known) (not (hash? (cadr known))))
+                    (never-accepted? '#%prim.hash? known))))
+         (known-constant #f)
          nothing)]
     ;; A function called where it is written is a `let`
     [(and (pair? function) (equal? (car function) 'lambda))
@@ -315,6 +349,8 @@
            (value-of checker (caddr function) (append bound variables))
            nothing))]
     [(not (symbol? function)) nothing]
+    [(and (= (length arguments) 1) (hash-try-get (Checker-structs checker) function))
+     (struct-predicate-value (car arguments))]
     [(hash-try-get (Checker-pure checker) function) (applied-function checker (hash-ref (Checker-pure checker) function) arguments)]
     [(and (= (length arguments) 1) (known-as? (car arguments) 'sized))
      (let ([shape (cadr (car arguments))])
@@ -711,6 +747,17 @@
        (let ([variables (known-arguments checker record given (cdr (syntax-e call)) scope type-of)])
          (and (equal? (truth-of checker (cadr test) variables) #f) (violation-message record test variables)))))
 
+;; Whether `test` of `record` passes at `call`, as `truth-of` gives it, and
+;; what to say of the call when it always fails, or #f, as a pair
+(define (test-decided checker record test variables given call scope)
+  (set-box! (Checker-unconfirmed checker) #f)
+  (let ([passes (truth-of checker (cadr test) variables)])
+    (cons passes
+          (cond
+            [(equal? passes #t) #f]
+            [(equal? passes #f) (violation-message record test variables)]
+            [else (refused-given-contracts checker record test given call scope)]))))
+
 ;; `call`, a call of the function `record` is of, checked: `given` says what
 ;; each of its arguments is
 (define (check-contracted-call checker record call given scope)
@@ -724,14 +771,10 @@
              [decided 0])
     (if (pair? tests)
         (let* ([test (car tests)]
-               [passes (begin
-                         (set-box! (Checker-unconfirmed checker) #f)
-                         (truth-of checker (cadr test) variables))]
-               [confirmed (not (unbox (Checker-unconfirmed checker)))]
-               [refused (cond
-                          [(equal? passes #t) #f]
-                          [(equal? passes #f) (violation-message record test variables)]
-                          [else (refused-given-contracts checker record test given call scope)])])
+               [outcome (test-decided checker record test variables given call scope)]
+               [passes (car outcome)]
+               [refused (cdr outcome)]
+               [confirmed (not (unbox (Checker-unconfirmed checker)))])
           (cond
             [refused
              (report-violation! call refused)
@@ -762,12 +805,43 @@
             [else
              (checked-at-call record call given left (wrappers-made-once checker record call given))])))))
 
+;; Reports `call`, a call of the function `record` is of, when one of its
+;; tests always fails. The call is left as it is.
+(define (report-refused-call! checker record call given scope)
+  (define variables (known-arguments checker record given (cdr (syntax-e call)) scope (Checker-type-of checker)))
+  (set-box! (Checker-fuel checker) most-steps-for-a-call)
+  (let loop ([tests (record-ref record 'arguments)])
+    (when (pair? tests)
+      (let ([refused (cdr (test-decided checker record (car tests) variables given call scope))])
+        (if refused
+            (report-violation! call refused)
+            (loop (cdr tests)))))))
+
+;; The names the program has outside its modules for the contracted
+;; functions modules provide, as a hash from each to the name of the
+;; function that makes the checks. Such a name can be defined again by a
+;; later program, so a call by it is only reported, never changed.
+(define (program-aliases exprs provided assigned)
+  (define imports (module-imports (filter (lambda (form) (not (module-forms form))) exprs)))
+  (let ([contracted (imports-provided imports 'contracted provided assigned)])
+    (hash-keyed-by (lambda (name) name) (lambda (name) (car (hash-ref contracted name))) (hash-keys->list contracted))))
+
+;; The record of the function `call` calls by one of the program's own
+;; names for it, when no variable around the call has that name
+(define (record-by-alias checker name scope)
+  (define checked (and name (not (assoc name scope)) (hash-try-get (Checker-aliases checker) name)))
+  (and checked (hash-try-get (Checker-written checker) checked)))
+
 ;; `call` checked, when it calls a contracted function by name
 (define (check-call checker call scope)
   (define parts (syntax-e call))
   (define name (identifier-name (car parts)))
   (define record (and name (= (times-assigned checker name) 0) (hash-try-get (Checker-written checker) name)))
   (define given (and record (arguments-given (record-ref record 'parameters) (cdr parts))))
+  (define aliased (and (not record) (record-by-alias checker name scope)))
+  (define given-by-alias (and aliased (arguments-given (record-ref aliased 'parameters) (cdr parts))))
+  (when given-by-alias
+    (report-refused-call! checker aliased call given-by-alias scope))
   (if given
       (check-contracted-call checker record call given scope)
       (call-copy-at-site checker call)))
@@ -859,30 +933,6 @@
           (when bound
             (set-box! (Checker-unbound checker) (hash-remove (unbox (Checker-unbound checker)) bound)))
           (loop (cdr forms) (cons form (append (reverse copies) done)))))))
-
-;; ---------------------------------------------------------------------------
-;; The records of the program
-
-(define (each-form f exprs)
-  (for-each (lambda (form)
-              (let ([inner (module-forms form)])
-                (if inner
-                    (for-each f inner)
-                    (f form))))
-            exprs))
-
-;; The records in `exprs` and in the modules compiled before
-(define (records-known exprs)
-  (define found (box (map record-kept (contract-records))))
-  (each-form (lambda (form)
-               (let ([record (record-held form)])
-                 (when record
-                   (set-box! found (cons record (unbox found))))))
-             exprs)
-  (unbox found))
-
-(define (records-of kind records)
-  (filter (lambda (record) (equal? (record-ref record 'kind) kind)) records))
 
 ;; Whether `exprs` use one of `names`, a hash, outside quoted data
 (define (uses-one? exprs names)
@@ -995,11 +1045,18 @@
                          (apply append
                                 (map (lambda (record) (record-ref record 'functions))
                                      (records-of 'pure records))))]
+            [structs (hash-keyed-by (lambda (name) name)
+                                    (lambda (_) #t)
+                                    (apply append
+                                           (map (lambda (record) (or (record-ref record 'structs) '()))
+                                                (records-of 'pure records))))]
+            [aliases (program-aliases exprs (records-of 'provided records) assigned)]
             [unbound (box (hash))]
             [trusted (contract-checks-setting 'trust-contract-facts)])
        (declare-types-said! written assigned)
        (cond
-         [(not (or (uses-one? exprs written-by-name) (uses-one? exprs general-by-name))) exprs]
+         [(not (or (uses-one? exprs written-by-name) (uses-one? exprs general-by-name) (uses-one? exprs aliases)))
+          exprs]
          [else
           (contracts-rewritten!)
           ;; The ones this program binds, which a copy can't be made of before then
@@ -1014,6 +1071,8 @@
                                      general-by-name
                                      made
                                      pure
+                                     structs
+                                     aliases
                                      assigned
                                      unbound
                                      (box '())
