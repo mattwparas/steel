@@ -3740,7 +3740,7 @@ struct CollectSetTargets<'a> {
     targets: &'a mut FxHashSet<InternedString>,
 }
 
-fn set_targets(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
+pub(crate) fn set_targets(exprs: &[ExprKind]) -> FxHashSet<InternedString> {
     let mut targets = FxHashSet::default();
     let mut collector = CollectSetTargets {
         targets: &mut targets,
@@ -7616,6 +7616,24 @@ fn reference_count(expr: &ExprKind, var: &InternedString) -> usize {
     counter.count
 }
 
+/// Whether `l` is `(let ([z x]) (if z z y))` with no `z` in `y`, which is what
+/// `(or x y)` expands to.
+fn is_or_binding(l: &crate::parser::ast::Let) -> bool {
+    let [(binding, _)] = l.bindings.as_slice() else {
+        return false;
+    };
+    let Some(name) = binding.atom_identifier() else {
+        return false;
+    };
+    let ExprKind::If(if_expr) = &l.body_expr else {
+        return false;
+    };
+    // Any other reference would be left free once the binding is gone
+    if_expr.test_expr.atom_identifier() == Some(name)
+        && if_expr.then_expr.atom_identifier() == Some(name)
+        && reference_count(&if_expr.else_expr, name) == 0
+}
+
 /// Drops the binding `or` introduces.
 ///
 /// `(or x y)` expands to `(let ([z x]) (if z z y))`. The binding is there
@@ -7654,29 +7672,10 @@ impl SimplifyOrBindings {
         bound: &FxHashSet<InternedString>,
         struct_predicates: &FxHashSet<InternedString>,
     ) -> Option<ExprKind> {
-        if l.bindings.len() != 1 {
+        if !is_or_binding(l) {
             return None;
         }
-
-        let (binding, value) = l.bindings.first()?;
-        let name = *binding.atom_identifier()?;
-
-        let ExprKind::If(if_expr) = &l.body_expr else {
-            return None;
-        };
-
-        // The test and the true arm both have to be the binding itself.
-        if if_expr.test_expr.atom_identifier() != Some(&name)
-            || if_expr.then_expr.atom_identifier() != Some(&name)
-        {
-            return None;
-        }
-
-        // ... and nothing else may refer to it, or dropping the binding would
-        // leave a free identifier behind.
-        if reference_count(&if_expr.else_expr, &name) != 0 {
-            return None;
-        }
+        let (_, value) = l.bindings.first()?;
 
         let cheap_to_repeat = matches!(value, ExprKind::Atom(_));
         if !cheap_to_repeat && !is_boolean_valued(value, bound, struct_predicates) {
@@ -7737,6 +7736,141 @@ impl VisitorMutRefUnit for SimplifyOrBindings {
                 }
             }
         })
+    }
+}
+
+/// Whether a constant is true or false in a test, or `None` for anything else.
+fn constant_truth(expr: &ExprKind) -> Option<bool> {
+    match expr {
+        ExprKind::Atom(Atom { syn, .. }) => match &syn.ty {
+            crate::parser::tokens::Datum::BooleanLiteral(b) => Some(*b),
+            crate::parser::tokens::Datum::Number(_) | crate::parser::tokens::Datum::StringLiteral(_) | crate::parser::tokens::Datum::CharacterLiteral(_) => {
+                Some(true)
+            }
+            _ => None,
+        },
+        ExprKind::Quote(q) => Some(constant_truth(&q.expr) != Some(false)),
+        _ => None,
+    }
+}
+
+/// Whether writing `expr` a second time costs next to nothing: a variable, a
+/// constant, or a call on those.
+fn small_enough_to_repeat(expr: &ExprKind) -> bool {
+    let plain = |expr: &ExprKind| matches!(expr, ExprKind::Atom(_) | ExprKind::Quote(_));
+    match expr {
+        ExprKind::List(l) => l.args.len() <= 5 && l.args.iter().all(plain),
+        other => plain(other),
+    }
+}
+
+fn second_copy_of(expr: &ExprKind) -> ExprKind {
+    let mut copy = expr.clone();
+    RefreshVars.visit(&mut copy);
+    copy
+}
+
+/// Branches on the parts of a test that is itself a branch.
+///
+/// `(if (and a b) x y)` gets here as `(if (if a b #f) x y)`, which makes a
+/// boolean and then tests it. `(if a (if b x y) y)` branches once per part.
+/// `(if (or a b) x y)` becomes `(if a x (if b x y))`, whatever `a` is, since
+/// only its truth is used. One arm is written twice, so it has to be small.
+pub(crate) struct BranchOnTestParts {
+    rewritten: usize,
+}
+
+impl BranchOnTestParts {
+    pub(crate) fn rewrite_tests(exprs: &mut Vec<ExprKind>) -> usize {
+        let mut pass = Self { rewritten: 0 };
+        for expr in exprs {
+            pass.visit(expr);
+        }
+        pass.rewritten
+    }
+
+    fn branch_on_or(f: &mut crate::parser::ast::If) -> bool {
+        let ExprKind::Let(l) = &mut f.test_expr else {
+            return false;
+        };
+        if !is_or_binding(l) || !small_enough_to_repeat(&f.then_expr) {
+            return false;
+        }
+        let ExprKind::If(inner) = core::mem::replace(&mut l.body_expr, ExprKind::empty()) else {
+            unreachable!("just matched on it")
+        };
+        let (_, first) = l.bindings.pop().expect("an or binding has one");
+        let otherwise = core::mem::replace(&mut f.else_expr, ExprKind::empty());
+        f.else_expr = ExprKind::If(Box::new(crate::parser::ast::If::new(
+            inner.else_expr,
+            second_copy_of(&f.then_expr),
+            otherwise,
+            inner.location,
+        )));
+        f.test_expr = first;
+        true
+    }
+
+    fn branch_on_if(f: &mut crate::parser::ast::If) -> bool {
+        let ExprKind::If(inner) = &f.test_expr else {
+            return false;
+        };
+        let truths = (
+            constant_truth(&inner.then_expr),
+            constant_truth(&inner.else_expr),
+        );
+        // The arm a constant part goes straight to is the one written twice
+        let repeated = match truths {
+            (Some(true), Some(false)) | (Some(false), Some(true)) => None,
+            (Some(known), None) | (None, Some(known)) => {
+                Some(if known { &f.then_expr } else { &f.else_expr })
+            }
+            _ => return false,
+        };
+        if repeated.is_some_and(|arm| !small_enough_to_repeat(arm)) {
+            return false;
+        }
+        let copy = repeated.map(second_copy_of);
+
+        let ExprKind::If(inner) = core::mem::replace(&mut f.test_expr, ExprKind::empty()) else {
+            unreachable!("just matched on it")
+        };
+        let inner = *inner;
+        f.test_expr = inner.test_expr;
+        let rest = |part: ExprKind, f: &mut crate::parser::ast::If| {
+            ExprKind::If(Box::new(crate::parser::ast::If::new(
+                part,
+                core::mem::replace(&mut f.then_expr, ExprKind::empty()),
+                core::mem::replace(&mut f.else_expr, ExprKind::empty()),
+                inner.location.clone(),
+            )))
+        };
+        match truths {
+            (Some(true), Some(false)) => {}
+            (Some(false), Some(true)) => core::mem::swap(&mut f.then_expr, &mut f.else_expr),
+            (Some(_), None) => {
+                f.else_expr = rest(inner.else_expr, f);
+                f.then_expr = copy.expect("copied above");
+            }
+            (None, Some(_)) => {
+                f.then_expr = rest(inner.then_expr, f);
+                f.else_expr = copy.expect("copied above");
+            }
+            _ => unreachable!("returned above"),
+        }
+        true
+    }
+}
+
+impl VisitorMutRefUnit for BranchOnTestParts {
+    fn visit_if(&mut self, f: &mut crate::parser::ast::If) {
+        // The first part of the test can be a branch too
+        while Self::branch_on_if(f) || Self::branch_on_or(f) {
+            self.rewritten += 1;
+        }
+        self.visit(&mut f.test_expr);
+        self.visit(&mut f.then_expr);
+        self.visit(&mut f.else_expr);
     }
 }
 
@@ -11630,6 +11764,54 @@ mod analysis_pass_tests {
     };
 
     use super::*;
+
+    fn with_tests_branched(source: &str) -> String {
+        let mut exprs = Parser::parse(source).unwrap();
+        BranchOnTestParts::rewrite_tests(&mut exprs);
+        exprs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_test_that_is_a_branch_is_branched_on_by_part() {
+        for (before, after) in [
+            ("(if (if a b #f) x y)", "(if a (if b x y) y)"),
+            ("(if (if a #t b) x y)", "(if a x (if b x y))"),
+            ("(if (if a #f b) x y)", "(if a y (if b x y))"),
+            ("(if (if a b 1) x y)", "(if a (if b x y) x)"),
+            ("(if (if a #t #f) (f x) (g y))", "(if a (f x) (g y))"),
+            ("(if (if a #f #t) (f x) (g y))", "(if a (g y) (f x))"),
+            (
+                "(if (if a (if b c #f) #f) (f x) y)",
+                "(if a (if b (if c (f x) y) y) y)",
+            ),
+            (
+                "(if (%plain-let ((z (f a))) (if z z b)) x y)",
+                "(if (f a) x (if b x y))",
+            ),
+        ] {
+            assert_eq!(with_tests_branched(before), after);
+        }
+    }
+
+    #[test]
+    fn a_test_is_left_whole_when_branching_on_it_would_copy_much() {
+        for unchanged in [
+            // The arm that would be written twice is more than a small call
+            "(if (if a b #f) x (f (g y)))",
+            "(if (%plain-let ((z a)) (if z z b)) (f (g x)) y)",
+            // Neither part is a constant
+            "(if (if a b c) x y)",
+            // The binding is used again
+            "(if (%plain-let ((z a)) (if z z (f z))) x y)",
+        ] {
+            let parsed = Parser::parse(unchanged).unwrap()[0].to_string();
+            assert_eq!(with_tests_branched(unchanged), parsed);
+        }
+    }
 
     // Without `STEEL_SEPARATE_MODULES` a short program doesn't inline across
     // modules, a module of its own or not

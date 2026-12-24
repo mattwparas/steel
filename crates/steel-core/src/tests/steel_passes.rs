@@ -275,6 +275,100 @@ fn or_bindings_match_the_rust_version() {
     );
 }
 
+// Every part of a test runs at most once and in order, whatever it is made of
+#[test]
+fn tests_made_of_and_and_or_run_their_parts_in_order() {
+    let mut engine = Engine::new();
+    let program = r##"
+    (define seen '())
+    (define (part name value) (set! seen (cons name seen)) value)
+    (define (both a b c) (if (and (part 'a a) (part 'b b) (part 'c c)) 'yes 'no))
+    (define (either a b c) (if (or (part 'a a) (part 'b b) (part 'c c)) 'yes 'no))
+    (define (mixed a b c) (if (and (or (part 'a a) (part 'b b)) (not (part 'c c))) (list a b) 'no))
+    (define (unless-both a b) (if (not (and (part 'a a) (part 'b b))) 'yes 'no))
+    (define (run f . args)
+      (set! seen '())
+      (let ([result (apply f args)]) (cons result (reverse seen))))
+    (list (run both 1 2 3) (run both 1 #f 3) (run both #f 2 3)
+          (run either #f #f #f) (run either #f 0 #f) (run either '() #f #f)
+          (run mixed #f 2 #f) (run mixed 1 2 3) (run mixed #f #f 3)
+          (run unless-both 1 #f) (run unless-both 1 2))
+    "##;
+    assert_eq!(
+        run(&mut engine, program).unwrap().to_string(),
+        "((yes a b c) (no a b) (no a) (no a b c) (yes a b) (yes a) ((#false 2) a b c) (no a c) (no a b) (yes a b) (no a b))"
+    );
+}
+
+const STATES: &str = r##"
+(provide count-words even-steps? collatz-steps pair-up)
+;; Three local functions that hand over to each other
+(define (count-words chars)
+  (letrec ([in-word (lambda (l words)
+                      (cond [(null? l) words]
+                            [(char=? (car l) #\space) (in-space (cdr l) words)]
+                            [else (in-word (cdr l) words)]))]
+           [in-space (lambda (l words)
+                       (cond [(null? l) words]
+                             [(char=? (car l) #\space) (in-space (cdr l) words)]
+                             [(char-numeric? (car l)) (in-number (cdr l) words)]
+                             [else (in-word (cdr l) (+ words 1))]))]
+           [in-number (lambda (l words)
+                        (cond [(null? l) words]
+                              [(char-numeric? (car l)) (in-number (cdr l) words)]
+                              [else (in-space l words)]))])
+    (in-space chars 0)))
+;; Two of the module's own, with different numbers of arguments
+(define (even-steps? n) (if (= n 0) #t (odd-steps? (- n 1) 'unused)))
+(define (odd-steps? n ignored) (if (= n 0) #f (even-steps? (- n 1))))
+;; Members called where the call is not the last thing done
+(define (halve n steps) (if (= n 1) steps (if (even? n) (halve (quotient n 2) (+ steps 1)) (triple n steps))))
+(define (triple n steps) (halve (+ (* 3 n) 1) (+ steps 1)))
+(define (collatz-steps n) (+ 0 (halve n 0)))
+;; A member used as a value
+(define (pair-up l) (map (lambda (n) (list n (even-steps? n))) l))
+"##;
+
+#[test]
+fn functions_that_tail_call_each_other_are_merged() {
+    if !crate::config::config().merge_tail_groups {
+        return;
+    }
+    let mut engine = Engine::new();
+    engine.register_steel_module("tail-groups/states".to_string(), STATES.to_string());
+    let program = r##"
+    (require "tail-groups/states")
+    (list (count-words (string->list "one two 33 four  5six"))
+          (even-steps? 1000001)
+          (collatz-steps 27)
+          (pair-up '(0 1 2))
+          (map even-steps? '(3 4)))
+    "##;
+    assert_eq!(
+        run(&mut engine, program).unwrap().to_string(),
+        "(4 #false 111 ((0 #true) (1 #false) (2 #true)) (#false #true))"
+    );
+
+    // The module's functions were merged, and not only run
+    let mut engine = Engine::new();
+    engine.register_steel_module("tail-groups/states".to_string(), STATES.to_string());
+    let lowered = engine
+        .emit_expanded_ast("(require \"tail-groups/states\") (even-steps? 2)", None)
+        .unwrap();
+    let text: String = lowered.iter().map(|e| e.to_string()).collect();
+    // The inliner makes one loop of the even and odd pair before this
+    for group in ["halve##tail-group", "in-word"] {
+        assert!(
+            text.split("(define ").any(|d| d.contains(group) && d.contains("##tail-group-member")),
+            "no group for {group}: {:?}",
+            text.split("(define ")
+                .filter(|d| d.contains("##tail-group-member"))
+                .map(|d| d.split_whitespace().next().unwrap_or(""))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn unused_lets() {
     let mut engine = Engine::new();

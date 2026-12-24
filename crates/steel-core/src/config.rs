@@ -341,8 +341,9 @@ steel_config! {
     jit_letvar_cache: bool = false, "STEEL_JIT_LETVAR_CACHE";
     /// Lazy basic block versioning (experimental).
     lbbv: bool = false, "STEEL_LBBV";
-    /// Unboxed list cursors in loops (experimental).
-    jit_list_cursor: bool = false, "STEEL_JIT_LIST_CURSOR";
+    /// Walk a list in a self tail call as a cell and an index held in
+    /// registers, so `cdr` there allocates nothing.
+    jit_list_cursor: bool = true, "STEEL_JIT_LIST_CURSOR";
     /// Leave a self tail call's argument slot alone when it is passed its own value.
     jit_skip_unchanged_args: bool = true, "STEEL_JIT_SKIP_UNCHANGED_ARGS";
     /// Leave the register operands on top of the stack unspilled across an `if`.
@@ -426,6 +427,8 @@ steel_config! {
     substitute_lambdas: bool = true, "STEEL_SUBSTITUTE_LAMBDAS";
     /// Drop the binding `or` expands to where it is dead.
     simplify_or: bool = true, "STEEL_SIMPLIFY_OR";
+    /// Branch on each part of an `and` or `or` used as a test.
+    branch_on_test_parts: bool = true, "STEEL_BRANCH_ON_TEST_PARTS";
     /// Refer to builtins in programs by their `#%prim.` names, as modules do.
     rewrite_program_builtins: bool = true, "STEEL_REWRITE_PROGRAM_BUILTINS";
     /// Remove the `(let () body)` shells copy propagation leaves.
@@ -471,6 +474,10 @@ steel_config! {
     hoist_car_all: bool = false, "STEEL_HOIST_CAR_ALL";
     /// Log hoisted sites.
     hoist_car_debug: bool = false, "STEEL_HOIST_CAR_DEBUG";
+    /// Merge functions that tail call each other into one looping function.
+    merge_tail_groups: bool = true, "STEEL_MERGE_TAIL_GROUPS";
+    /// Print the groups of functions that tail call each other.
+    tail_groups_debug: bool = false, "STEEL_TAIL_GROUPS_DEBUG";
     /// Order top level defines callee first.
     topo_defines: bool = true, "STEEL_TOPO_DEFINES";
     /// Log the ordering.

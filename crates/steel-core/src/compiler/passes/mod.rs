@@ -9,6 +9,7 @@ pub mod opt;
 pub(crate) mod pass_queries;
 pub mod scopes_check;
 pub mod shadow;
+pub mod tail_groups;
 pub(crate) mod steel_passes;
 pub(crate) mod syntax_bridge;
 pub mod types;

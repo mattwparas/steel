@@ -817,12 +817,12 @@ pub(super) fn byte_vec_strict_unshared() -> bool {
     crate::config::config().jit_bytevector_strict_unshared
 }
 
-/// `STEEL_JIT_LIST_CURSOR=1` walks lists as an unboxed `(cell, index)` pair in
-/// registers instead of materialising a list per `cdr`.
+/// Walks lists as an unboxed `(cell, index)` pair in registers instead of
+/// materialising a list per `cdr`. `STEEL_JIT_LIST_CURSOR=0` turns it off.
 ///
-/// Off by default, this is a prototype. It only helps once a cursor survives a
-/// loop unmaterialised. Every deopt reachable while a cursor is live has to
-/// materialise it, or the interpreter resumes from the head of the list.
+/// It only helps once a cursor survives a loop unmaterialised. Every deopt
+/// reachable while a cursor is live has to materialise it, or the interpreter
+/// resumes from the head of the list.
 pub(super) fn list_cursor_enabled() -> bool {
     crate::config::config().jit_list_cursor
 }

@@ -2595,7 +2595,9 @@ impl Compiler {
         // Both have Steel versions; next to each other, they share one trip to
         // syntax when both run in Steel.
         {
-            use crate::compiler::passes::analysis::{HoistCarBeforeCdr, SimplifyOrBindings};
+            use crate::compiler::passes::analysis::{
+                BranchOnTestParts, HoistCarBeforeCdr, SimplifyOrBindings,
+            };
             let config = crate::config::config();
             let or_bindings = |exprs: &mut Vec<ExprKind>| SimplifyOrBindings::simplify(exprs) > 0;
             let hoist_car = |exprs: &mut Vec<ExprKind>| {
@@ -2605,7 +2607,14 @@ impl Compiler {
                 }
                 hoisted > 0
             };
+            let test_parts =
+                |exprs: &mut Vec<ExprKind>| BranchOnTestParts::rewrite_tests(exprs) > 0;
             let mut sites: Vec<(&str, &dyn Fn(&mut Vec<ExprKind>) -> bool)> = Vec::new();
+            // Before the `or` bindings go, since a test doesn't need the
+            // binding whatever its value is
+            if config.branch_on_test_parts && !debug {
+                sites.push(("test-parts", &test_parts));
+            }
             if config.simplify_or && !debug {
                 sites.push(("or-bindings", &or_bindings));
             }
@@ -2615,6 +2624,12 @@ impl Compiler {
             let kernel = self.kernel.is_some();
             self.steel_passes
                 .run_sites(kernel, semantic.exprs, &sites)?;
+            if config.tail_groups_debug {
+                crate::compiler::passes::tail_groups::print_groups(semantic.exprs);
+            }
+            if config.merge_tail_groups && !debug {
+                crate::compiler::passes::tail_groups::merge_tail_groups(semantic.exprs);
+            }
         }
 
         // Inlining and closure lifting can make a variable captured and mutated
