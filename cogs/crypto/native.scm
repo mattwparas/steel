@@ -1,17 +1,12 @@
-;; The `steel-crypto` dylib, when it is installed: native code for what
-;; `cogs/crypto` and `cogs/zip` otherwise do in Steel. Nothing here fails
-;; when the dylib is missing; `(native-crypto?)` says whether it is there.
-;;
-;; To install it:  cd libs/steel-crypto && cargo steel-lib
 (provide native-crypto?
          native-function)
 
 ;; #f until looked for, then 'missing or 'loaded
-(define state (box #f))
+(define dylib-state (box #f))
 
-(define (load!)
-  (unless (unbox state)
-    (set-box! state
+(define (load-dylib!)
+  (unless (unbox dylib-state)
+    (set-box! dylib-state
               (with-handler (lambda (err) 'missing)
                             (eval '(#%require-dylib "libsteel_crypto"
                                                     (only-in native-random-bytes
@@ -24,13 +19,14 @@
                             'loaded))))
 
 ;;@doc
-;; Whether the `steel-crypto` dylib is installed. Looked for once.
+;; Whether the `steel-crypto` dylib is installed. Looked for once. To install
+;; it, run `cargo steel-lib` in `libs/steel-crypto`.
 (define (native-crypto?)
-  (load!)
-  (equal? (unbox state) 'loaded))
+  (load-dylib!)
+  (equal? (unbox dylib-state) 'loaded))
 
 ;; The dylib's functions by name, each fetched once
-(define found (box (hash)))
+(define functions-found (box (hash)))
 
 ;;@doc
 ;; One of the dylib's functions by name, such as `'native-inflate`, or #f
@@ -38,8 +34,8 @@
 (define (native-function name)
   (cond
     [(not (native-crypto?)) #f]
-    [(hash-contains? (unbox found) name) (hash-ref (unbox found) name)]
+    [(hash-contains? (unbox functions-found) name) (hash-ref (unbox functions-found) name)]
     [else
      (let ([function (eval name)])
-       (set-box! found (hash-insert (unbox found) name function))
+       (set-box! functions-found (hash-insert (unbox functions-found) name function))
        function)]))

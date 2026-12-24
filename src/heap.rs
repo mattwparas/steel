@@ -1,7 +1,3 @@
-// `steel heap`: runs a file with memory profiling on, then writes what it
-// left: a heap snapshot for Chrome DevTools, the live allocations by Steel
-// stack as folded stacks for flame graph tools, and a summary.
-
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,10 +16,12 @@ pub(crate) fn run(
     if let Err(e) = steel::memory_profile::start(rate) {
         return Err(format!("steel heap needs a build with the memory-profile feature: {e}").into());
     }
-    let path = file.to_string_lossy().replace('\\', "/");
+    // Required, as `steel FILE` runs it. The path is written as a string.
+    let path = file.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
     let ran = vm.compile_and_run_raw_program(format!("(require \"{path}\")"));
     steel::memory_profile::stop();
     let sites = vm.compile_and_run_raw_program("(memory-profile-sites 64)".to_string());
+    let failed = ran.is_err();
     if let Err(e) = ran {
         vm.raise_error(e);
         eprintln!("(the program failed; what it had made so far follows)");
@@ -39,7 +37,7 @@ pub(crate) fn run(
     writer.flush()?;
 
     let sites = match sites.map(|mut values| values.pop()) {
-        Ok(Some(SteelVal::ListV(sites))) => sites.iter().filter_map(site).collect(),
+        Ok(Some(SteelVal::ListV(sites))) => sites.iter().filter_map(site_frames).collect(),
         Ok(other) => {
             eprintln!("memory-profile-sites gave {other:?}");
             Vec::new()
@@ -60,15 +58,15 @@ pub(crate) fn run(
 
     eprintln!(
         "\nmemory: {} live, {} at the peak, {} allocated",
-        bytes(profile.live),
-        bytes(profile.peak),
-        bytes(profile.allocated)
+        readable_bytes(profile.live),
+        readable_bytes(profile.peak),
+        readable_bytes(profile.allocated)
     );
     eprintln!("by module and stage:");
     for row in profile.tags.iter().take(8) {
         eprintln!(
             "  {:>10}  {} {}",
-            bytes(row.live),
+            readable_bytes(row.live),
             row.module.as_deref().unwrap_or("(untagged)"),
             row.stage
         );
@@ -76,18 +74,18 @@ pub(crate) fn run(
     eprintln!("live allocations by Steel code (sampled):");
     for (frames, live) in sites.iter().take(8) {
         let frames: Vec<&str> = frames.iter().take(3).map(|f| f.as_str()).collect();
-        eprintln!("  {:>10}  {}", bytes(*live), frames.join(" ◂ "));
+        eprintln!("  {:>10}  {}", readable_bytes(*live), frames.join(" ◂ "));
     }
     eprintln!(
         "heap: {} objects, about {}; keeping the most alive:",
         snapshot.objects,
-        bytes(snapshot.bytes)
+        readable_bytes(snapshot.bytes)
     );
     for (node, retained) in snapshot.top_retainers(5) {
         let path = snapshot.path_to(node).unwrap_or_default();
         eprintln!(
             "  {:>10}  {}  via {}",
-            bytes(retained),
+            readable_bytes(retained),
             snapshot.kind(node),
             snapshot.describe_path(&path).join(" ▸ ")
         );
@@ -97,11 +95,14 @@ pub(crate) fn run(
         heap_file.display(),
         folded_file.display()
     );
+    if failed {
+        return Err("the program failed".into());
+    }
     Ok(())
 }
 
 // A site's frames and live bytes, from `memory-profile-sites`
-fn site(value: &SteelVal) -> Option<(Vec<String>, usize)> {
+fn site_frames(value: &SteelVal) -> Option<(Vec<String>, usize)> {
     let SteelVal::HashMapV(map) = value else {
         return None;
     };
@@ -129,7 +130,7 @@ fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn bytes(n: usize) -> String {
+pub(crate) fn readable_bytes(n: usize) -> String {
     match n {
         n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1 << 20) as f64),
         n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / (1 << 10) as f64),

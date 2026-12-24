@@ -1132,41 +1132,77 @@
 ;; Where a call that was inlined is in the source: the call's own place, or
 ;; that of the function it names. #f when neither has one.
 (define (place-of-call call)
-  (define (sourced span)
+  (define (sourced-span span)
     (and (int? (list-ref span 2)) span))
-  (or (sourced (syntax-span call)) (sourced (syntax-span (car (syntax-e call))))))
+  (or (sourced-span (syntax-span call)) (sourced-span (syntax-span (car (syntax-e call))))))
 
-(define (report-certain-violation report)
+;; Whether two spans are in the same file
+(define (same-source? first second)
+  (equal? (list-ref first 2) (list-ref second 2)))
+
+;; Reports the call `report` is for. `definition` is the span of the
+;; definition it was found in, or #f. A call written in another file was
+;; inlined there, and breaks the contract only as it is called from here,
+;; so the report is put at `around`, the span of what it was inlined into.
+(define (report-certain-violation report definition around)
   (define place (place-of-call report))
-  (define made (cdr (prefix-and-name (cadr (syntax-e report)))))
-  (when place
-    (report-contract-violation! place
-                                (string-append (reported-as report)
-                                               " always breaks the contract of "
-                                               (trim-end-matches made "##contract-slow")))))
+  (define made (trim-end-matches (cdr (prefix-and-name (cadr (syntax-e report)))) "##contract-slow"))
+  (cond
+    [(not place) void]
+    [(or (not definition) (same-source? place definition))
+     (report-contract-violation! place
+                                 (string-append (reported-as report) " always breaks the contract of " made))]
+    [else
+     (report-contract-violation! around
+                                 (string-append "a call made from here always breaks the contract of " made))]))
 
 ;; Reports the calls in `stx` that are known to break a contract whenever
-;; they run. A check left to run keeps the report of its failure as what it
-;; does when it fails, so a report anywhere else is of a check that was
-;; decided, and failed.
+;; they run. A check left to run keeps the report of its failure as one
+;; branch of an `if`, and either one: `(if (not test) ...)` has its branches
+;; swapped. So a report that is a branch is never taken as certain.
 (define (report-certain-violations stx)
+  (match-syntax stx
+    ;; A module, or forms a macro left together: each is looked at on its own
+    [(list 'begin forms ...) (for-each report-certain-violations forms)]
+    [_
+     (let* ([span (syntax-span stx)]
+            [sourced (and (int? (list-ref span 2)) span)])
+       (reported-within stx sourced sourced))]))
+
+;; `definition` is the span of the definition `stx` is in, and `around` that
+;; of the nearest form around `stx` written in the same file. Both are #f
+;; outside a definition with a place in the source.
+(define (reported-within stx definition around)
   (define report (certain-report stx))
+  (define span (syntax-span stx))
+  (define sourced (and (int? (list-ref span 2)) span))
+  (define here
+    (if (and sourced definition (same-source? sourced definition))
+        sourced
+        around))
+  (define (reported-inside form)
+    (reported-within form definition here))
   (if report
-      (report-certain-violation report)
+      (report-certain-violation report definition around)
       (match-syntax stx
         [(list 'quote _) void]
         [(list 'if test then otherwise)
          (begin
-           (report-certain-violations test)
-           (report-certain-violations then)
+           (reported-inside test)
+           (unless (certain-report then)
+             (reported-inside then))
            (unless (certain-report otherwise)
-             (report-certain-violations otherwise)))]
-        [(list (or 'define 'lambda 'set!) _ body) (report-certain-violations body)]
+             (reported-inside otherwise)))]
+        [(list 'define _ body)
+         (if sourced
+             (reported-within body sourced sourced)
+             (reported-inside body))]
+        [(list (or 'lambda 'set!) _ body) (reported-inside body)]
         [(list 'let (list pairs ...) body)
          (begin
-           (for-each (lambda (pair) (report-certain-violations (binding-value pair))) pairs)
-           (report-certain-violations body))]
-        [(list parts ...) (for-each report-certain-violations parts)]
+           (for-each (lambda (pair) (reported-inside (binding-value pair))) pairs)
+           (reported-inside body))]
+        [(list parts ...) (for-each reported-inside parts)]
         [_ void])))
 
 (register-pass! 'anonymous-lets 'anonymous-lets 'steel

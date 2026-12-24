@@ -100,6 +100,26 @@ pub struct FileState {
     pub opened: bool,
 }
 
+// Whether `expanded`, a name as the compiler left it, is the name the
+// program wrote as `written`: the same name, with a module's prefix before
+// it or not, or a local variable's, which is renamed `##<name><marks>`.
+fn expanded_name_is(expanded: &str, written: &str) -> bool {
+    let name = expanded
+        .rsplit_once("__%#__")
+        .map_or(expanded, |(_, name)| name);
+    if name == written {
+        return true;
+    }
+    name.strip_prefix("##")
+        .and_then(|renamed| renamed.strip_prefix(written))
+        .is_some_and(|marks| {
+            !marks.is_empty()
+                && marks
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'_' || b == b'#')
+        })
+}
+
 pub struct Backend {
     pub config: Config,
 
@@ -891,7 +911,7 @@ impl Backend {
         };
 
         match find_identifier_at_position(&raw_ast, offset as _) {
-            Some(written) => expanded.ends_with(written.resolve()),
+            Some(written) => expanded_name_is(expanded, written.resolve()),
             None => true,
         }
     }
@@ -1425,6 +1445,8 @@ fn calls_breaking_contracts(
 ) -> Vec<steel::compiler::passes::contracts::ProvenViolation> {
     let path = uri.to_file_path().ok();
     engine.check_contracts_when_compiling(steel::config::ContractChecking::Collect);
+    // Other compiles on this engine, like the index of the workspace, leave theirs
+    engine.take_contract_warnings();
     // A file that does not compile has its error reported from expanding it
     let _ = engine.emit_fully_expanded_ast(text, path.clone());
     engine

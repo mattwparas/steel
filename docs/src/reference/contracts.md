@@ -1,6 +1,6 @@
 # Contracts
 
-Inspired by Racket's higher order contracts, `Steel` implements\* higher order contracts to enable design by contract, made easy with a `define/contract` macro for easier ergonomics. Racket makes use of a concept known as _blame_ which seeks to identify the violating party - `Steel` does not quite have fully fleshed out blame but that is a work in progress. Here are some examples:
+Inspired by Racket's higher order contracts, `Steel` implements higher order contracts to enable design by contract, made easy with a `define/contract` macro for easier ergonomics. Racket makes use of a concept known as _blame_ which seeks to identify the violating party, and `Steel` names that party too (see [Who is blamed](#who-is-blamed)). Here are some examples:
 
 ```scheme
 ;; Simple flat contracts
@@ -109,6 +109,11 @@ These make a contract from contracts for the parts of a value:
 
 Each of these looks at every element on every call.
 
+A part can be the contract of a function, as in `(listof (->/c int? int?))`.
+The value is then handed on as a new list, pair or hash map with each
+function in it checked. `vectorof` and `struct/c` hand on the value they were
+given, so they take only contracts that are tests.
+
 ## Telling a violation from other errors
 
 A broken contract raises an error of its own kind. `contract-violation?`
@@ -143,7 +148,8 @@ names, so a contract can depend on an argument that comes later. A contract
 that names no arguments is made once, and one that does is made again for each
 call.
 
-The result is written the same way, or as `any` to leave it unchecked.
+The result is written the same way, or as `any` to leave it unchecked. With
+`any` and no `#:post`, the function is called in tail position.
 `#:pre` and `#:post` are conditions on the call as a whole, and `#:post` can
 also name the result. `#:rest` is a contract on the list of extra arguments:
 
@@ -199,12 +205,16 @@ passed it is blamed when it returns the wrong thing.
 
 ### Where a violation points
 
-A violation is an error of kind `ContractViolation`. Its message says
-which argument or result was refused, by which contract, and who is blamed:
+A violation is an error of kind `contract-violation`, which is
+`ErrorKind::ContractViolation` from Rust. Its message says which argument or
+result was refused, by which contract, and who is blamed. The module is
+written as the path of its file:
 
 ```
-contract violation: argument 1 is "x", which int? refuses, blaming the caller of half in main.scm
+contract violation: argument 1 is "x", which (>/c 0) refuses, blaming the caller of half in /home/me/main.scm
 ```
+
+A message writes `->/c` as `->` and `->*/c` as `->*`.
 
 It points at the call that broke the contract when that call is by name,
 of a function a module provides with `contract/out` or defines with
@@ -222,8 +232,10 @@ These point at the contract and name the caller only as `the caller of name`:
   it calls, when the compiler does not write the contract out (see below)
 - a use in code that is in no module, like a string an embedder runs
 
-A function given its contract by calling `bind/c` directly points at that
-call of `bind/c`.
+A function given its contract by calling `bind/c` directly is no different
+when a module binds it to a name, as in `(define f (bind/c contract g 'f))`.
+One made anywhere else, like inside a function, points at the call of the
+function that called `bind/c`.
 
 The place of a call is never looked up while the program runs, so a
 violation does not point at the wrong call.
@@ -303,8 +315,12 @@ engine, and `Engine::take_contract_warnings` returns what was warned about.
 With a contract that compares with a length:
 
 ```scheme
+;; lib.scm
 (provide (contract/out at (->i ([v vector?] [i (v) (</c (vector-length v))]) any)))
+(define (at v i) (vector-ref v i))
 
+;; main.scm
+(require "lib.scm")
 (define (third) (at (vector 1 2 3) 3))
 ;; this call always breaks the contract of at: argument 2 is 3, which
 ;; (</c (vector-length v)) refuses, and argument 1 is a vector of length 3
@@ -317,9 +333,14 @@ are what its contract accepts. This is used to find calls that break a
 contract:
 
 ```scheme
+;; lib.scm
 (provide (contract/out count-of (->/c list? fixnum?))
          (contract/out shout (->/c string? string?)))
+(define (count-of xs) (length xs))
+(define (shout s) (string-upcase s))
 
+;; main.scm
+(require "lib.scm")
 (define (label xs) (shout (count-of xs)))
 ;; this call always breaks the contract of shout: argument 1 is of type
 ;; int, which string? refuses

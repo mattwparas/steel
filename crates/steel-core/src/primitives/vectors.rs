@@ -1748,18 +1748,17 @@ pub fn vec_cdr(args: &[SteelVal]) -> Result<SteelVal> {
     }
 }
 
-/// Checks if the given list or vector is empty.
+/// Checks if the given value is the empty list.
 ///
 /// (null? obj) -> boolean?
 ///
-/// * obj : (or/c list? vector?) - The list or vector to check.
+/// * obj : any/c
 ///
 /// # Examples
 /// ```scheme
-/// > (null? (vector)) ;; => #t
-/// > (null? (immutable-vector 1 2 3)) ;; => #f
 /// > (null? '()) ;; => #t
 /// > (null? '(1 2 3)) ;; => #f
+/// > (null? (vector)) ;; => #f
 /// ```
 #[steel_derive::native(
     name = "null?",
@@ -1770,18 +1769,9 @@ pub fn vec_cdr(args: &[SteelVal]) -> Result<SteelVal> {
     raises = Never
 )]
 pub fn list_vec_null(args: &[SteelVal]) -> Result<SteelVal> {
-    let result = match &args[0] {
-        SteelVal::ListV(l) => l.is_empty(),
-        SteelVal::VectorV(v) => v.is_empty(),
-        SteelVal::MutableVector(v) => {
-            let ptr = v.strong_ptr();
-            let guard = &ptr.lock().value;
-            guard.is_empty()
-        }
-        _ => false,
-    };
-
-    Ok(SteelVal::BoolV(result))
+    // The same answer a call written out gets, which is compiled to an
+    // instruction of its own
+    Ok(SteelVal::BoolV(crate::primitives::lists::is_empty(&args[0])))
 }
 
 fn unwrap_list_of_lists(args: Vec<SteelVal>) -> Result<Vec<Vector<SteelVal>>> {
@@ -2159,9 +2149,10 @@ mod vector_prim_tests {
 
     #[test]
     fn list_vec_empty_vec() {
+        // Only the empty list is null
         let args = vec![Vector::new().into()];
         let res = list_vec_null(&args);
-        let expected = SteelVal::BoolV(true);
+        let expected = SteelVal::BoolV(false);
         assert_eq!(res.unwrap(), expected);
     }
 }

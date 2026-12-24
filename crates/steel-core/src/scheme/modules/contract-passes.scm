@@ -1,10 +1,3 @@
-;; The compiler passes for contracts (STEEL_CONTRACT_CHECKING_PLAN.md).
-;;
-;; `write-contracts` gives a function under a contract a function that makes
-;; the contract's checks as plain tests, and keeps a record of what the
-;; contract asks of a call. `check-contract-calls` compares each call with
-;; that record where the call is written.
-
 (require-builtin #%private/steel/pass-support)
 (require "#%private/steel/match")
 (require "#%private/steel/passes")
@@ -37,6 +30,7 @@
          records-of
          module-imports
          imports-provided
+         imports-after
          record-held
          record-kept
          forwarded-call
@@ -45,9 +39,6 @@
          contract-attached
          with-wrapped-arguments
          checking-definition)
-
-;; ---------------------------------------------------------------------------
-;; Names
 
 ;; What separates a module's prefix from a name in it
 (define prefix-end "__%#__")
@@ -76,9 +67,6 @@
   (string->symbol (string-append "##contract-inner" (to-string position))))
 (define inner-output-name (string->symbol "##contract-inner-output"))
 (define site-name (string->symbol "##contract-site"))
-
-;; ---------------------------------------------------------------------------
-;; Code a pass writes
 
 ;; Syntax with no place in the source, to make code with
 (define unplaced (#%syntax/raw 'unplaced 'unplaced (list 0 0 #f)))
@@ -110,7 +98,6 @@
       call
       (list 'let (list (list result call)) (guarded-by-tests tests result violation))))
 
-;; ---------------------------------------------------------------------------
 ;; The program as data: an identifier is its name in the program
 
 (define (program-datum stx)
@@ -119,24 +106,38 @@
     [(and (syntax? stx) (identifier-name stx)) (identifier-name stx)]
     [(list? e)
      (if (and (pair? e) (equal? (program-datum (car e)) 'quote))
-         (list 'quote (syntax->datum (cadr e)))
+         (list 'quote (written-constant (cadr e)))
          (map program-datum e))]
     ;; A vector written in the program is a constant
     [(vector? e) (list->vector (map written-constant (vector->list e)))]
     [else e]))
 
+;; Quoted data as the value it is. `'(1 . 2)` is a list of two to
+;; `syntax->datum`, so a dotted list is rebuilt as the pairs it is.
 (define (written-constant stx)
-  (define datum (if (syntax? stx) (syntax->datum stx) stx))
-  (if (vector? datum)
-      (list->vector (map written-constant (vector->list datum)))
-      datum))
+  (define e (if (syntax? stx) (syntax-e stx) stx))
+  (cond
+    [(vector? e) (list->vector (map written-constant (vector->list e)))]
+    [(pair? e)
+     (let ([items (map written-constant e)])
+       (if (and (syntax? stx) (improper-list-form? stx))
+           (dotted-list items)
+           items))]
+    [(syntax? stx) (syntax->datum stx)]
+    [else e]))
 
-;; ---------------------------------------------------------------------------
+(define (dotted-list items)
+  (if (null? (cdr items))
+      (car items)
+      (cons (car items) (dotted-list (cdr items)))))
+
 ;; A module's names for what the contract module provides
 
+;; The forms of a module, or #f. A module is a `begin` that defines what it
+;; provides; any other `begin` is part of the program around it.
 (define (module-forms form)
   (match-syntax form
-    [(list 'begin forms ...) forms]
+    [(list 'begin forms ...) (and (module-provides forms) forms)]
     [_ #f]))
 
 ;; `(define x (%proto-hash-get% module 'name))` makes `x` the module's name
@@ -144,7 +145,11 @@
 ;; name itself means its own by it. A hash from each such name to the
 ;; providing module's name and the export, as a pair.
 (define (module-imports forms)
-  (define (imported form imports)
+  (imports-after (hash) forms))
+
+;; `imports` as `forms` leave them
+(define (imports-after imports forms)
+  (define (with-import form imports)
     (match-syntax form
       [(list 'define name (list get from (list 'quote export)))
        #:when (and (equal? (name-string get) "%proto-hash-get%") (identifier? from))
@@ -152,10 +157,10 @@
       [(list 'define name _) (hash-remove imports (identifier-name name))]
       [_ imports]))
   (let loop ([forms forms]
-             [imports (hash)])
+             [imports imports])
     (if (null? forms)
         imports
-        (loop (cdr forms) (imported (car forms) imports)))))
+        (loop (cdr forms) (with-import (car forms) imports)))))
 
 ;; The names among `imports` for what the contract module provides, each
 ;; with the export
@@ -179,13 +184,10 @@
            (equal? (hash-try-get aliases name) export)
            (and (starts-with? export "#%") (equal? (symbol->string name) export)))))
 
-;; ---------------------------------------------------------------------------
-;; Assignments
-
 ;; How many times each name is assigned, by name
 (define (assignment-counts forms)
   (define counts (box (hash)))
-  (define (count! form)
+  (define (count-assignments! form)
     (match-syntax form
       [(list 'quote _) void]
       [(list 'set! name value)
@@ -194,14 +196,11 @@
                    (hash-insert (unbox counts)
                                 (identifier-name name)
                                 (+ 1 (or (hash-try-get (unbox counts) (identifier-name name)) 0))))
-         (count! value))]
-      [(list parts ...) (for-each count! parts)]
+         (count-assignments! value))]
+      [(list parts ...) (for-each count-assignments! parts)]
       [_ void]))
-  (for-each count! forms)
+  (for-each count-assignments! forms)
   (unbox counts))
-
-;; ---------------------------------------------------------------------------
-;; Purity
 
 ;; The functions `forms` define at their top that are pure, as a hash from
 ;; name to the lambda: calling one with the same arguments gives the same
@@ -210,23 +209,33 @@
 ;; compiling and other pure functions. It refers to nothing else outside
 ;; itself.
 (define (pure-functions forms assigned)
-  (define (candidate form)
+  (define (pure-candidate form)
     (match-syntax form
       [(list 'define name (and function (list 'lambda (list params ...) _)))
        #:when (not (lambda-rest? function))
        (cons (identifier-name name) function)]
       [_ #f]))
-  (define defined (filter (lambda (x) x) (map candidate forms)))
-  (define (defined-once? name)
-    (= 1 (length (filter (lambda (entry) (equal? (car entry) name)) defined))))
+  (define defined (filter (lambda (x) x) (map pure-candidate forms)))
+  (define counts (definition-counts defined))
   (let loop ([pure (filter (lambda (entry)
-                             (and (defined-once? (car entry)) (not (hash-try-get assigned (car entry)))))
+                             (and (= 1 (hash-ref counts (car entry))) (not (hash-try-get assigned (car entry)))))
                            defined)])
-    (let* ([names (map car pure)]
+    (let* ([names (transduce pure (into-hashmap))]
            [kept (filter (lambda (entry) (pure-function? (cdr entry) names)) pure)])
       (if (= (length kept) (length pure))
           (transduce pure (into-hashmap))
           (loop kept)))))
+
+;; How many of `definitions`, pairs of a name and a value, define each name
+(define (definition-counts definitions)
+  (let loop ([definitions definitions]
+             [counts (hash)])
+    (if (null? definitions)
+        counts
+        (loop (cdr definitions)
+              (hash-insert counts
+                           (car (car definitions))
+                           (+ 1 (or (hash-try-get counts (car (car definitions))) 0)))))))
 
 (define (pure-function? function names)
   (match-syntax function
@@ -260,12 +269,11 @@
           (all? pure? arguments)
           ;; A local could hold any function
           (let ([name (identifier-name head)])
-            (and (not (member name locals)) (or (member name names) (runs-when-compiling? name)) #t)))]
+            (and (not (member name locals)) (or (hash-contains? names name) (runs-when-compiling? name)) #t)))]
     [_
      ;; A variable of its own, or a constant. Any other name is something outside.
      (or (not (identifier? body)) (and (member (identifier-name body) locals) #t))]))
 
-;; ---------------------------------------------------------------------------
 ;; What a contract asks of a call
 ;;
 ;; `->/c` and `->i` write it beside the contract they make:
@@ -307,24 +315,24 @@
 ;; is not the contract module's.
 (define (written-test test renamed reading)
   (define aliases (Reading-aliases reading))
-  (define (write form)
+  (define (written-part form)
     (written-test form renamed reading))
   (define (write-all forms)
-    (let ([written (map write forms)]) (if (member refused written) refused written)))
+    (let ([written (map written-part forms)]) (if (member refused written) refused written)))
   (define part (summary-part test reading))
   (cond
     [(and part (member (car part) '(every every-element every-entry)))
-     (write-test-of-each (car part) (cadr part) (map test-of-inside (cddr part)) write)]
+     (write-test-of-each (car part) (cadr part) (map test-of-inside (cddr part)) written-part)]
     ;; `(#%summary-part 'fields struct 'predicate (let ([field struct]) test) ...)`
     [(and part (equal? (car part) 'fields) (>= (length part) 3))
-     (write-test-of-fields (cadr part) (caddr part) (map test-of-inside (cdddr part)) write)]
+     (write-test-of-fields (cadr part) (caddr part) (map test-of-inside (cdddr part)) written-part)]
     [else
      (match-syntax test
        [(list 'quote _) (program-datum test)]
        [(list head combinator (list 'quote name) inner)
         #:when (names-library-export? head "#%means" aliases)
         (if (names-library-export? combinator (symbol->string (syntax-e name)) aliases)
-            (write inner)
+            (written-part inner)
             refused)]
        [(list head predicate value)
         #:when (names-library-export? head "#%passes?" aliases)
@@ -336,13 +344,13 @@
        [(list (and function (list 'lambda (list params ...) body)) values ...)
         #:when (and (not (lambda-rest? function)) (= (length params) (length values)))
         (let ([values (write-all values)]
-              [body (write body)])
+              [body (written-part body)])
           (if (or (equal? values refused) (equal? body refused))
               refused
               (list 'let (map list (map identifier-name params) values) body)))]
        [(list 'let (list pairs ...) body)
         (let ([values (write-all (map binding-value pairs))]
-              [body (write body)])
+              [body (written-part body)])
           (if (or (equal? values refused) (equal? body refused))
               refused
               (list 'let
@@ -385,9 +393,9 @@
 
 ;; The call that tests everything inside `value`: a function for each of
 ;; `insides`, which a hash has two of
-(define (write-test-of-each kind value insides write)
-  (let ([value (write value)]
-        [tests (written-inside-tests insides write)])
+(define (write-test-of-each kind value insides written-part)
+  (let ([value (written-part value)]
+        [tests (written-inside-tests insides written-part)])
     (if (or (equal? value refused) (equal? tests refused))
         refused
         (append (list (tester-of-each kind))
@@ -396,9 +404,9 @@
 
 ;; The call that tests the fields of the struct `value`, with one of
 ;; `insides` for each
-(define (write-test-of-fields value predicate insides write)
-  (let ([value (write value)]
-        [tests (written-inside-tests insides write)])
+(define (write-test-of-fields value predicate insides written-part)
+  (let ([value (written-part value)]
+        [tests (written-inside-tests insides written-part)])
     (if (or (equal? value refused) (equal? tests refused))
         refused
         (list (library-name "#%struct-fields-pass?")
@@ -407,9 +415,9 @@
               (length insides)
               (program-datum predicate)))))
 
-(define (written-inside-tests insides write)
+(define (written-inside-tests insides written-part)
   (if (all? (lambda (inside) inside) insides)
-      (let ([tests (map (lambda (inside) (write (cdr inside))) insides)])
+      (let ([tests (map (lambda (inside) (written-part (cdr inside))) insides)])
         (if (member refused tests) refused tests))
       refused))
 
@@ -434,9 +442,10 @@
 ;; Such a predicate takes one argument, changes nothing and never raises.
 (define (struct-predicates forms assigned)
   (define definitions (definitions-in forms))
+  (define counts (definition-counts definitions))
+  (define values (transduce definitions (into-hashmap)))
   (define (defined-once name)
-    (let ([found (filter (lambda (entry) (equal? (car entry) name)) definitions)])
-      (and (= (length found) 1) (not (hash-try-get assigned name)) (cdr (car found)))))
+    (and (equal? (hash-try-get counts name) 1) (not (hash-try-get assigned name)) (hash-ref values name)))
   (define (makes-struct-type? name)
     (match-syntax (defined-once name)
       [(list head _ ...) (equal? (name-string head) "#%prim.make-struct-type")]
@@ -468,7 +477,9 @@
 (define (summary-beside contract reading)
   (match-syntax contract
     [(list head made (and summary (list 'lambda (list params ...) body)))
-     #:when (and (names-library-export? head "#%with-summary" (Reading-aliases reading)) (not (lambda-rest? summary)) (pair? params))
+     #:when (and (names-library-export? head "#%with-summary" (Reading-aliases reading))
+                 (not (lambda-rest? summary))
+                 (pair? params))
      (list made params body)]
     [_ #f]))
 
@@ -524,15 +535,15 @@
     (written-test stx renamed reading))
   (define (position-of stx)
     (let ([position (syntax-e stx)]) (and (int? position) (< -1 position arity) position)))
-  (define (next asked)
+  (define (asked-next asked)
     (pieces-asked (cdr pieces) asked made arity renamed reading))
   (define (with-argument subject test written)
     (cond
       [(or (equal? test refused) (not subject)) #f]
       ;; A contract every value passes asks nothing
-      [(always-true? test) (next asked)]
+      [(always-true? test) (asked-next asked)]
       [else
-       (next (Asked (Asked-dependent asked)
+       (asked-next (Asked (Asked-dependent asked)
                     (Asked-parameters asked)
                     (append (Asked-arguments asked)
                             (list (list subject test (to-string (syntax->datum written)))))
@@ -547,7 +558,7 @@
           (let ([parameters (map (lambda (stx) (parameter-written stx reading)) (cdr part))])
             (and (not (member #f parameters))
                  (= (length parameters) arity)
-                 (next (Asked (Asked-dependent asked)
+                 (asked-next (Asked (Asked-dependent asked)
                               parameters
                               (Asked-arguments asked)
                               (Asked-results asked)
@@ -564,9 +575,9 @@
           (let ([test (test-of (list-ref part 1))])
             (cond
               [(equal? test refused) #f]
-              [(always-true? test) (next asked)]
+              [(always-true? test) (asked-next asked)]
               [else
-               (next (Asked (Asked-dependent asked)
+               (asked-next (Asked (Asked-dependent asked)
                             (Asked-parameters asked)
                             (Asked-arguments asked)
                             (append (Asked-results asked) (list test))
@@ -582,7 +593,7 @@
                     (all? (lambda (parameter) (not (or (car parameter) (cadr parameter)))) (Asked-parameters inner))
                     (null? (Asked-wrapped inner))
                     (all? (lambda (argument) (int? (car argument))) (Asked-arguments inner))
-                    (next (Asked (Asked-dependent asked)
+                    (asked-next (Asked (Asked-dependent asked)
                                  (Asked-parameters asked)
                                  ;; What gets wrapped has to be something that can be called
                                  (append (Asked-arguments asked)
@@ -614,7 +625,8 @@
 (define (keyword-written stx reading)
   (match-syntax stx
     [(list head (list 'quote _) keyword)
-     #:when (and (names-library-export? head "#%keyword-argument" (Reading-aliases reading)) (keyword? (syntax-e keyword)))
+     #:when (and (names-library-export? head "#%keyword-argument" (Reading-aliases reading))
+                 (keyword? (syntax-e keyword)))
      (syntax-e keyword)]
     [_ (if (equal? (syntax-e stx) #f) #f refused)]))
 
@@ -627,7 +639,6 @@
   (define by-keyword (length (filter car optional)))
   (* (+ 1 (- (length optional) by-keyword)) (expt 2 by-keyword)))
 
-;; ---------------------------------------------------------------------------
 ;; The record of a contracted function: what the passes know of it, kept in
 ;; the module as `(define name##contract-record 'record)` so a later compile
 ;; has it. A record is a list of a key and what it holds, for each key.
@@ -686,12 +697,13 @@
 (define (records-in forms)
   (filter (lambda (x) x) (map record-held forms)))
 
+;; Calls `f` with each of `exprs`, and with the forms inside a `begin` in
+;; place of it
 (define (each-form f exprs)
   (for-each (lambda (form)
-              (let ([inner (module-forms form)])
-                (if inner
-                    (for-each f inner)
-                    (f form))))
+              (match-syntax form
+                [(list 'begin inner ...) (each-form f inner)]
+                [_ (f form)]))
             exprs))
 
 ;; The records in `exprs` and in the modules compiled before
@@ -707,11 +719,11 @@
 (define (records-of kind records)
   (filter (lambda (record) (equal? (record-ref record 'kind) kind)) records))
 
-;; ---------------------------------------------------------------------------
-;; Writing the checks out
-
 (define (keyword-or-optional-parameters? parameters)
-  (and (pair? parameters) (or (car (car parameters)) (cadr (car parameters)) (keyword-or-optional-parameters? (cdr parameters)))))
+  (and (pair? parameters)
+       (or (car (car parameters))
+           (cadr (car parameters))
+           (keyword-or-optional-parameters? (cdr parameters)))))
 
 (define (argument-names parameters)
   (map argument-name (range 0 (length parameters))))
@@ -798,9 +810,19 @@
   (if (null? wrapped)
       body
       (list 'let
+            ;; A function that carries this contract was put inside these
+            ;; checks by an earlier call, and goes in as it is: one handed
+            ;; back and forth would get a layer each time. What it breaks
+            ;; is reported where that call was.
             (map (lambda (wrapped)
-                   (list (argument-name (car wrapped))
-                         (argument-wrapper record wrapped (argument-name (car wrapped)) site report)))
+                   (let ([given (argument-name (car wrapped))])
+                     (list given
+                           (list 'if
+                                 (list '#%prim.eq?
+                                       (list '#%prim.get-contract-struct given)
+                                       (argument-contract-name record (car wrapped)))
+                                 given
+                                 (argument-wrapper record wrapped given site report)))))
                  wrapped)
             ;; Each carries its contract, for whoever asks what it is
             (cons 'begin
@@ -810,9 +832,19 @@
                           (list body))))))
 
 ;; The body of a function that makes the checks, for calls at `site`
+;; The tests that each argument that has to be given by keyword was given.
+;; The function that makes the checks lets them be left out, so that a call
+;; that leaves one out is reported as breaking the contract.
+(define (required-keywords-given parameters)
+  (define (given-test parameter position)
+    (and (car parameter)
+         (not (cadr parameter))
+         (list 'if (list (library-name "unsupplied-arg?") (argument-name position)) #f #t)))
+  (filter (lambda (x) x) (map given-test parameters (range 0 (length parameters)))))
+
 (define (checking-body record site)
   (define parameters (record-ref record 'parameters))
-  (guarded-by-tests (map cadr (record-ref record 'arguments))
+  (guarded-by-tests (append (required-keywords-given parameters) (map cadr (record-ref record 'arguments)))
            (with-wrapped-arguments
             record
             (checked-call output-name
@@ -837,7 +869,8 @@
        (map (lambda (parameter position)
               (list (and (car parameter) (unplaced-code (car parameter)))
                     (argument-name position)
-                    (and (cadr parameter) (unplaced-code (library-name "the-unsupplied-arg")))))
+                    (and (or (car parameter) (cadr parameter))
+                         (unplaced-code (library-name "the-unsupplied-arg")))))
             parameters
             (range 0 (length parameters)))
        (unplaced-code body))
@@ -908,7 +941,7 @@
 ;; `bind/c` made for a contract that is not written out. It says where the
 ;; contract is, for a call of the function to be given its own place.
 (define (with-general-records forms assigned reading)
-  (define (recorded name bind bound-once)
+  (define (record-for-binding name bind bound-once)
     (let ([located (located-bind bind reading)]
           [own (identifier-name name)])
       (and located
@@ -917,8 +950,8 @@
            (record-definition own (general-record own (list-ref located 3))))))
   (define (record-for form)
     (match-syntax form
-      [(list 'define name bind) (recorded name bind (not (hash-try-get assigned (identifier-name name))))]
-      [(list 'set! name bind) (recorded name bind (equal? (hash-try-get assigned (identifier-name name)) 1))]
+      [(list 'define name bind) (record-for-binding name bind (not (hash-try-get assigned (identifier-name name))))]
+      [(list 'set! name bind) (record-for-binding name bind (equal? (hash-try-get assigned (identifier-name name)) 1))]
       [_ #f]))
   (apply append
          (map (lambda (form)
@@ -933,12 +966,12 @@
 ;; when either the contract or the function has a place in the source
 (define (locate-contracts stx aliases)
   (define inner (map-subforms (lambda (form) (locate-contracts form aliases)) stx))
-  (define (sourced form)
+  (define (place-of-form form)
     (let ([span (syntax-span form)]) (and (int? (list-ref span 2)) span)))
   (match-syntax inner
     [(list head contract function (list 'quote _))
      #:when (names-library-export? head "bind/c" aliases)
-     (let ([location (or (sourced contract) (sourced function))])
+     (let ([location (or (place-of-form contract) (place-of-form function))])
        (if location
            (rebuild inner (append (syntax-e inner) (list (unplaced-code (list 'quote location)))))
            inner))]
@@ -972,19 +1005,21 @@
 ;; that checks the contract, so `f` is never assigned. The function's calls
 ;; of itself go to that other name: the contract is checked when something
 ;; else calls it, and a call of itself in tail position stays a jump.
-(define (write-defined-contracts forms assigned reading)
+;; Each function so defined is added to the box `renamed`, as a list of its
+;; name, its other name and the function.
+(define (write-defined-contracts forms assigned reading renamed)
   (let loop ([forms forms]
              [position 0])
     (if (>= position (length forms))
         forms
-        (let ([written (defined-contract forms position assigned reading)])
+        (let ([written (defined-contract forms position assigned reading renamed)])
           (if written
               (loop (car written) (+ position (cdr written)))
               (loop forms (+ position 1)))))))
 
 ;; The forms with the `set!` at `position` written out, and how many forms
 ;; took its place. #f when it is not one to write out.
-(define (defined-contract forms position assigned reading)
+(define (defined-contract forms position assigned reading renamed)
   (match-syntax (list-ref forms position)
     [(list 'set! name bind)
      #:when (equal? (hash-try-get assigned (identifier-name name)) 1)
@@ -1011,20 +1046,23 @@
                                            raw
                                            (refers-to? function defined)
                                            reading)])
-              (if record
-                  (let* ([definitions (checked-definitions bind raw record)]
-                         [renamed (replace-last-before
-                                   forms
-                                   position
-                                   defines?
-                                   (lambda (form)
-                                     (rebuild form
-                                              (list (car (syntax-e form))
-                                                    (named-at defined raw)
-                                                    (rename-references function defined raw)))))])
-                    (cons (append (take renamed position) definitions (drop renamed (+ position 1)))
-                          (length definitions)))
-                  #f))))]
+              (let* ([definitions
+                      (if record
+                          (checked-definitions bind raw record)
+                          ;; Not written out: what `bind/c` makes of the same function
+                          (list (unplaced-code (list 'define own (rename-references bind defined raw)))))]
+                     [with-raw (replace-last-before
+                               forms
+                               position
+                               defines?
+                               (lambda (form)
+                                 (rebuild form
+                                          (list (car (syntax-e form))
+                                                (named-at defined raw)
+                                                (rename-references function defined raw)))))])
+                (set-box! renamed (cons (list defined raw function) (unbox renamed)))
+                (cons (append (take with-raw position) definitions (drop with-raw (+ position 1)))
+                      (length definitions))))))]
     [_ #f]))
 
 ;; A function a module provides with `(contract/out name contract)` is bound
@@ -1111,24 +1149,24 @@
 ;; name ...))`: the module's name, then each export paired with the name it
 ;; has in the program. #f when `forms` have no such definition.
 (define (module-provides forms)
-  (define (provided pairs)
+  (define (provided-names pairs)
     (cond
       [(or (null? pairs) (null? (cdr pairs))) '()]
       [else
        (let ([export (match-syntax (car pairs)
                        [(list 'quote export) (and (identifier? (cadr pairs)) (syntax-e export))]
                        [_ #f])]
-             [rest (provided (cddr pairs))])
+             [rest (provided-names (cddr pairs))])
          (if export
              (cons (cons export (identifier-name (cadr pairs))) rest)
              rest))]))
-  (define (provides form)
+  (define (provided-by form)
     (match-syntax form
       [(list 'define name (list make pairs ...))
        #:when (and (starts-with? (name-string name) "__module-") (equal? (name-string make) "%proto-hash%"))
-       (cons (name-string name) (provided pairs))]
+       (cons (name-string name) (provided-names pairs))]
       [_ #f]))
-  (let ([found (filter (lambda (x) x) (map provides forms))])
+  (let ([found (filter (lambda (x) x) (map provided-by forms))])
     (and (pair? found) (car found))))
 
 ;; The record of what a module provides that the modules and programs that
@@ -1197,7 +1235,10 @@
 
 ;; `unlocated` with its contracts written out. `known` has the records of
 ;; what other modules provide.
-(define (write-contracts-in unlocated assigned module? known)
+;; `where` is 'module for the forms of a module, and 'program for forms
+;; outside every module.
+(define (write-contracts-in unlocated assigned where known renamed)
+  (define module? (equal? where 'module))
   (define imports (if module? (module-imports unlocated) (hash)))
   (define aliases (library-aliases imports))
   ;; The modules in a program have been through this already
@@ -1219,7 +1260,9 @@
     (if binds
         (let* ([reading (Reading aliases (append unary structs) (hash-map-values car imported))]
                [provided (if module? (write-provided-contracts forms assigned reading) forms)]
-               [written (with-general-records (write-defined-contracts provided assigned reading) assigned reading)])
+               [defined (write-defined-contracts provided assigned reading renamed)]
+               ;; A `define/contract` written out no longer assigns its name
+               [written (with-general-records defined (assignment-counts defined) reading)])
           (append written
                   (pure-record written
                                pure
@@ -1232,6 +1275,78 @@
   (when (or binds (pair? provided))
     (contracts-rewritten!))
   (append written provided))
+
+;; `forms`, which are outside every module, with their contracts written
+;; out. A `begin` there holds more of the same.
+(define (write-contracts-outside-modules forms assigned known renamed)
+  (write-contracts-in
+   (map (lambda (form)
+          (match-syntax form
+            [(list (and keyword 'begin) inner ...)
+             #:when (not (module-forms form))
+             (rebuild form (cons keyword (write-contracts-outside-modules inner assigned known renamed)))]
+            [_ form]))
+        forms)
+   assigned
+   'program
+   known
+   renamed))
+
+;; What starts the name of a function the compiler moved out of the one it
+;; was written in, since it uses none of that function's variables
+(define lifted-prefix "##__lifted_pure_function")
+
+(define (lifted-names-in stx)
+  (match-syntax stx
+    [(list 'quote _) '()]
+    [(list parts ...) (apply append (map lifted-names-in parts))]
+    [_
+     (if (and (identifier? stx) (starts-with? (name-string stx) lifted-prefix))
+         (list (identifier-name stx))
+         '())]))
+
+;; `forms`, the whole program, with the functions that were moved out of a
+;; `define/contract` function referring to it as the function itself does:
+;; by its name without the checks. `renamed` is what
+;; `write-defined-contracts` left.
+(define (with-moved-functions-renamed forms renamed)
+  (define lifted
+    (let loop ([forms forms]
+               [found (hash)])
+      (if (null? forms)
+          found
+          (loop (cdr forms)
+                (match-syntax (car forms)
+                  [(list 'define name (and function (list 'lambda _ _)))
+                   #:when (starts-with? (name-string name) lifted-prefix)
+                   (hash-insert found (identifier-name name) function)]
+                  [_ found])))))
+  ;; For each moved function `names` lead to, the function it was moved out of
+  (define (moved-out-of names from found)
+    (cond
+      [(null? names) found]
+      [(or (hash-contains? found (car names)) (not (hash-contains? lifted (car names))))
+       (moved-out-of (cdr names) from found)]
+      [else
+       (moved-out-of (append (lifted-names-in (hash-ref lifted (car names))) (cdr names))
+                     from
+                     (hash-insert found (car names) from))]))
+  (define origins
+    (let loop ([renamed renamed]
+               [found (hash)])
+      (if (null? renamed)
+          found
+          (loop (cdr renamed) (moved-out-of (lifted-names-in (caddr (car renamed))) (car renamed) found)))))
+  (if (hash-empty? origins)
+      forms
+      (map (lambda (form)
+             (match-syntax form
+               [(list (and keyword 'define) name function)
+                #:when (hash-contains? origins (identifier-name name))
+                (let ([from (hash-ref origins (identifier-name name))])
+                  (rebuild form (list keyword name (rename-references function (car from) (cadr from)))))]
+               [_ form]))
+           forms)))
 
 (define (hash-map-values f table)
   (let loop ([keys (hash-keys->list table)]
@@ -1263,14 +1378,17 @@
     [(not (contract-library-prefix)) exprs]
     [else
      (let ([assigned (assignment-counts exprs)]
-           [known (box (records-of 'provided (records-known exprs)))])
+           [known (box (records-of 'provided (records-known exprs)))]
+           [renamed (box '())])
        ;; In order: a module can use the predicates of one before it
        (let loop ([exprs exprs]
                   [written '()])
          (cond
-           [(null? exprs) (write-contracts-in (reverse written) assigned #f (unbox known))]
+           [(null? exprs)
+            (let ([forms (write-contracts-outside-modules (reverse written) assigned (unbox known) renamed)])
+              (with-moved-functions-renamed forms (unbox renamed)))]
            [(module-forms (car exprs))
-            (let ([forms (write-contracts-in (module-forms (car exprs)) assigned #t (unbox known))])
+            (let ([forms (write-contracts-in (module-forms (car exprs)) assigned 'module (unbox known) renamed)])
               (set-box! known (append (records-of 'provided (records-in forms)) (unbox known)))
               (loop (cdr exprs) (cons (rebuild (car exprs) (cons (car (syntax-e (car exprs))) forms)) written)))]
            [else (loop (cdr exprs) (cons (car exprs) written))])))]))

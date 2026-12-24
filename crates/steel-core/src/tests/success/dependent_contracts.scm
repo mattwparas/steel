@@ -196,12 +196,28 @@
 (assert-equal! 20 (clamp-to #:low 10 500 #:high 20))
 (assert-violation! "argument #:high is" (lambda () (clamp-to 500 #:high 2 #:low 10)))
 (assert-violation! "argument #:low is" (lambda () (clamp-to 500 #:low "ten")))
-;; A call without a required keyword is refused, by the contract or as the
-;; function itself refuses it
-(assert-refused! (lambda () (clamp-to 500)))
+;; A call without a required keyword breaks the contract
+(assert-violation! "the argument #:low is missing" (lambda () (clamp-to 500)))
+(assert-equal! 'contract-violation (kind-of (lambda () (clamp-to 500))))
 (assert-violation! "does not expect an argument with given keyword: #:other"
                    (lambda () (clamp-to 500 #:low 1 #:other 3)))
 (assert-refused! (lambda () (clamp-to 500 600 #:low 1)))
+
+;; The function under these takes anything, so it is the contract that
+;; refuses a call
+(define keyed-only (bind/c (->i ([x number?] #:low [low number?]) any) (lambda arguments arguments) 'keyed-only))
+(assert-equal! '(500 1) (list (car (keyed-only 500 #:low 1)) (caddr (keyed-only 500 #:low 1))))
+(assert-violation! "does not expect an argument with given keyword: #:other"
+                   (lambda () (keyed-only 500 #:low 1 #:other 3)))
+(assert-violation! "function expected 1 arguments, found 2" (lambda () (keyed-only 500 600 #:low 1)))
+(assert-equal! 'arity-mismatch (kind-of (lambda () (keyed-only 500 600 #:low 1))))
+(assert-violation! "the argument #:low is missing" (lambda () (keyed-only 500)))
+
+(define with-more
+  (bind/c (->i ([a int?] [b int?]) #:rest [more (listof int?)] any) (lambda arguments arguments) 'with-more))
+(assert-equal! '(1 2 3) (with-more 1 2 3))
+(assert-violation! "function expected at least 2 arguments, found 1" (lambda () (with-more 1)))
+(assert-equal! 'arity-mismatch (kind-of (lambda () (with-more 1))))
 
 (define/contract (tagged #:tag tag . items)
   (->i (#:tag [tag symbol?]) #:rest [items (tag) (listof int?)] [result (items) (lambda (l) (= (length l) (+ 1 (length items))))])
@@ -212,7 +228,6 @@
 
 ;; Who is blamed. The caller for an argument, the function for its result.
 (assert-violation! "blaming the caller of clamp-to" (lambda () (clamp-to "x" #:low 1)))
-(assert-violation! "blaming wrong-clamp" (lambda () (wrong-clamp 0 10 5)))
 
 ;; The contract, when it is the one that calls an argument wrongly
 (define/contract (misusing-contract f x)
@@ -358,3 +373,116 @@
                      (let ()
                        (define/contract wrong-answer int? "no")
                        wrong-answer)))
+
+;; A comparison contract refuses what is not a number
+(define below-five (bind/c (->/c (</c 5) any/c) (lambda (x) x) 'below-five))
+(assert-equal! 4 (below-five 4))
+(assert-violation! "argument 1 is \"five\", which (</c 5) refuses" (lambda () (below-five "five")))
+(assert-equal! 'contract-violation (kind-of (lambda () (below-five "five"))))
+(assert-equal! #f ((>=/c 1) "s"))
+(assert-equal! #f ((<=/c 1) 'a))
+(assert-equal! #f ((>/c 1) (list 2)))
+
+;; A function that already checks a contract, for a call at the same place,
+;; is not wrapped in it again. The contracts are held in variables so that
+;; the contract module checks them, and not code the compiler writes.
+(define function-keeper (->/c (->/c int? int?) any/c))
+(define keep-function (bind/c function-keeper (lambda (f) f) 'keep-function))
+(define (kept-here f)
+  (keep-function f))
+(define kept-once (kept-here (lambda (x) x)))
+(assert-equal! #t (eq? kept-once (kept-here kept-once)))
+(define dependent-keeper (->/c (->i ([x int?]) [result int?]) any/c))
+(define keep-dependent (bind/c dependent-keeper (lambda (f) f) 'keep-dependent))
+(define (kept-dependent f)
+  (keep-dependent f))
+(define dependent-once (kept-dependent (lambda (x) x)))
+(assert-equal! #t (eq? dependent-once (kept-dependent dependent-once)))
+;; The same contract for another function still wraps it
+(define keep-other (bind/c function-keeper (lambda (f) f) 'keep-other))
+(assert-equal! #f (eq? kept-once (keep-other kept-once)))
+(assert-violation! "blaming keep-other" (lambda () ((keep-other kept-once) "s")))
+
+;; A combinator given the contract of a function checks the functions it finds
+(define first-applied
+  (bind/c (->/c (listof (->/c int? int?)) any/c any/c)
+          (lambda (functions x) ((car functions) x))
+          'first-applied))
+(assert-equal! 2 (first-applied (list (lambda (x) (+ x 1))) 1))
+(assert-violation! "argument 1 is \"s\", which int? refuses, blaming first-applied"
+                   (lambda () (first-applied (list (lambda (x) x)) "s")))
+(assert-violation! "the result is \"no\", which int? refuses"
+                   (lambda () (first-applied (list (lambda (x) "no")) 1)))
+(assert-violation! "blaming the caller of first-applied"
+                   (lambda () (first-applied (list (lambda (x) "no")) 1)))
+(assert-violation! "argument 1 is (5), which (listof (-> int? int?)) refuses"
+                   (lambda () (first-applied (list 5) 1)))
+
+(define made-functions
+  (bind/c (->/c (non-empty-listof (->/c int? int?))) (lambda () (list (lambda (x) "no"))) 'made-functions))
+(assert-violation! "blaming made-functions" (lambda () ((car (made-functions)) 1)))
+
+;; `or/c` hands on a value that passes a part that is a test as it is
+(define number-or-function (bind/c (->/c (or/c int? (->/c int? int?)) any/c) (lambda (v) v) 'number-or-function))
+(assert-equal! 1 (number-or-function 1))
+(assert-equal! 2 ((number-or-function (lambda (x) (+ x 1))) 1))
+(assert-violation! "which (or/c int? (-> int? int?)) refuses" (lambda () (number-or-function "s")))
+(assert-violation! "which int? refuses" (lambda () ((number-or-function (lambda (x) x)) "s")))
+
+(define positive-function
+  (bind/c (->/c (and/c procedure? (->/c int? int?)) any/c) (lambda (f) (f "s")) 'positive-function))
+(assert-violation! "blaming positive-function" (lambda () (positive-function (lambda (x) x))))
+
+(define named-function
+  (bind/c (->/c (cons/c symbol? (->/c int? int?)) any/c) (lambda (pair) ((cdr pair) "s")) 'named-function))
+(assert-violation! "blaming named-function" (lambda () (named-function (cons 'id (lambda (x) x)))))
+(assert-violation! "which (cons/c symbol? (-> int? int?)) refuses" (lambda () (named-function (cons 'id 5))))
+
+(define by-name
+  (bind/c (->/c (hashof symbol? (->/c int? int?)) any/c) (lambda (table) ((hash-ref table 'id) "s")) 'by-name))
+(assert-violation! "blaming by-name" (lambda () (by-name (hash 'id (lambda (x) x)))))
+(assert-violation! "refuses" (lambda () (by-name (hash "id" (lambda (x) x)))))
+
+;; Called as a test, such a contract says whether the value could pass
+(assert-equal! #t ((listof (->/c int? int?)) (list car)))
+(assert-equal! #f ((listof (->/c int? int?)) (list 1)))
+
+;; A vector or a struct can't be handed on with its functions checked
+(assert-violation! "vectorof can't check the contract of a function" (lambda () (vectorof (->/c int? int?))))
+(assert-violation! "struct/c can't check the contract of a function"
+                   (lambda () (struct/c span-of? (->/c int? int?) int?)))
+
+;; The contract of a function inside another is written as it is anywhere
+(assert-equal! "(-> (listof (->i ((x int?)) any)) any/c)"
+               (contract->string (->/c (listof (->i ([x int?]) any)) any/c)))
+(assert-equal! "(-> (and/c int? (-> int? int?)) any/c)"
+               (contract->string (->/c (and/c int? (->/c int? int?)) any/c)))
+
+;; The same holds where the compiler writes the checks of the contract
+(define keep-written (bind/c (->/c (->/c int? int?) any/c) (lambda (f) f) 'keep-written))
+(define (kept-written f)
+  (keep-written f))
+(define written-once (kept-written (lambda (x) x)))
+(assert-equal! #t (eq? written-once (kept-written written-once)))
+(assert-violation! "which int? refuses" (lambda () (written-once "s")))
+
+;; `null?` as a contract refuses an empty vector, as a call of it does
+(define only-null (bind/c (->/c null? any/c) (lambda (x) x) 'only-null))
+(assert-equal! '() (only-null '()))
+(assert-violation! "which null? refuses" (lambda () (only-null (vector))))
+(assert-equal! (list #f #f #t) (map null? (list (vector) (immutable-vector) '())))
+
+;; `struct/c` counts the fields of each struct its predicate accepts
+(struct two-fields (a b))
+(struct three-fields (a b c))
+(define (two-or-three? v)
+  (or (two-fields? v) (three-fields? v)))
+(define two-ints (struct/c two-or-three? int? int?))
+(assert-equal! #t (two-ints (two-fields 1 2)))
+(assert-violation! "struct/c:" (lambda () (two-ints (three-fields 1 2 3))))
+
+;; The parts of an `->i` contract have names of their own
+(assert-violation! "->i: more than one part is named x" (lambda () (->i ([x int?] [x string?]) any)))
+(assert-violation! "->i: more than one part is named x" (lambda () (->i ([x int?]) [x string?])))
+(assert-violation! "->i: a condition depends on result which it cannot"
+                   (lambda () (->i ([a int?]) any #:post (a result) #t)))

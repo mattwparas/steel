@@ -244,9 +244,7 @@ fn predicate(name: &str) -> Option<(Ty, Ty)> {
         "list?" => (T::LIST, T::LIST),
         // True for a non-empty list or a pair; '() is a list too.
         "pair?" => (T::LIST.union(T::PAIR), T::PAIR),
-        // Also true for empty vectors.
-        "null?" => (T::LIST.union(vectors), T::BOTTOM),
-        "empty?" => (T::LIST, T::BOTTOM),
+        "null?" | "empty?" => (T::LIST, T::BOTTOM),
         "number?" | "complex?" => (T::NUMBER, T::NUMBER),
         "real?" => (T::NUMBER, T::INT.union(T::FLOAT)),
         // Integral floats and bignums count; a fixnum always does.
@@ -3865,9 +3863,8 @@ mod tests {
                 // The named let shows its return type, and not the placeholder
                 // `loop` is bound to before the lambda is stored.
                 "loop -> number",
-                // `null?` is true of an empty vector, `car` and `cdr` take lists
-                // and pairs.
-                "xs : (list | pair | vector | mutable-vector)?",
+                // `null?` is true of a list, `car` and `cdr` take lists and pairs.
+                "xs : (list | pair)?",
                 "acc : number",
                 "x : int",
                 // Nothing on `or` (its binding belongs to the macro), and

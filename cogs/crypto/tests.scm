@@ -1,5 +1,3 @@
-;; Tests of SHA-256, HMAC, PBKDF2 and the password functions, against the
-;; values published for them (FIPS 180-4, RFC 4231, RFC 7914).
 (require "sha256.scm")
 (require "password.scm")
 (require "native.scm")
@@ -138,6 +136,16 @@
                           "pbkdf2-sha256$0$73616c74$c5e478d5"
                           "pbkdf2-sha256$99999999999$73616c74$c5e478d5"
                           "pbkdf2-sha256$4096$zz$c5e478d5")))
+ (check-equal? "a hash of another length is not a stored line"
+               (list #f #f #f)
+               (list (password-verify "password" "pbkdf2-sha256$4096$73616c74$c5")
+                     (password-rounds "pbkdf2-sha256$4096$73616c74$c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a00")
+                     (password-rounds "pbkdf2-sha256$4096$73616c74$c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa9813")))
+ (check-equal? "rounds are written in digits"
+               (list 4096 #f #f #f #f)
+               (map (lambda (rounds)
+                      (password-rounds (string-append "pbkdf2-sha256$" rounds "$73616c74$c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")))
+                    (list "4096" "#x1000" "+4096" "4096/1" "4e3")))
  (check-equal? "password-hash refuses no rounds" #t (errors? (lambda () (password-hash "p" #:rounds 0))))
  (check-equal? "a native line that is not one is #f"
                (if (native-crypto?) #f "error")

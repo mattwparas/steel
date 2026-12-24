@@ -1,7 +1,3 @@
-;; SHA-256, HMAC-SHA256 and PBKDF2-HMAC-SHA256, written in Steel.
-;;
-;; Everything is arithmetic on whole numbers kept below 2^32, so nothing here
-;; needs more than the language itself.
 (provide sha256
          sha256-hex
          hmac-sha256
@@ -24,7 +20,7 @@
 (define (initial-state)
   (mutable-vector #x6a09e667 #xbb67ae85 #x3c6ef372 #xa54ff53a #x510e527f #x9b05688c #x1f83d9ab #x5be0cd19))
 
-(define (rotr x n)
+(define (rotate-right x n)
   (bitwise-and (bitwise-ior (arithmetic-shift x (- n)) (arithmetic-shift x (- 32 n))) MASK))
 
 ;; Mixes the 64 bytes of `block` from `at` into `state`, eight numbers.
@@ -45,8 +41,8 @@
     (when (< i 64)
       (let* ([x (vector-ref w (- i 15))]
              [y (vector-ref w (- i 2))]
-             [s0 (bitwise-xor (rotr x 7) (rotr x 18) (arithmetic-shift x -3))]
-             [s1 (bitwise-xor (rotr y 17) (rotr y 19) (arithmetic-shift y -10))])
+             [s0 (bitwise-xor (rotate-right x 7) (rotate-right x 18) (arithmetic-shift x -3))]
+             [s1 (bitwise-xor (rotate-right y 17) (rotate-right y 19) (arithmetic-shift y -10))])
         (vector-set! w i (bitwise-and (+ (vector-ref w (- i 16)) s0 (vector-ref w (- i 7)) s1) MASK)))
       (extend (+ i 1))))
   (let round ([i 0]
@@ -59,10 +55,10 @@
               [g (vector-ref state 6)]
               [h (vector-ref state 7)])
     (if (< i 64)
-        (let* ([s1 (bitwise-xor (rotr e 6) (rotr e 11) (rotr e 25))]
+        (let* ([s1 (bitwise-xor (rotate-right e 6) (rotate-right e 11) (rotate-right e 25))]
                [ch (bitwise-xor (bitwise-and e f) (bitwise-and (bitwise-xor e MASK) g))]
                [t1 (+ h s1 ch (vector-ref K i) (vector-ref w i))]
-               [s0 (bitwise-xor (rotr a 2) (rotr a 13) (rotr a 22))]
+               [s0 (bitwise-xor (rotate-right a 2) (rotate-right a 13) (rotate-right a 22))]
                [maj (bitwise-xor (bitwise-and a b) (bitwise-and a c) (bitwise-and b c))])
           (round (+ i 1) (bitwise-and (+ t1 s0 maj) MASK) a b c (bitwise-and (+ d t1) MASK) e f g))
         (begin
@@ -192,7 +188,7 @@
     (if (> (bytes-length key) 64)
         (sha256 key)
         key))
-  (define (keyed pad)
+  (define (keyed-block pad)
     (define block (make-bytes 64 pad))
     (let loop ([i 0])
       (when (< i (bytes-length short))
@@ -201,7 +197,7 @@
     (let ([state (initial-state)])
       (compress! state (make-vector 64 0) block 0)
       state))
-  (cons (keyed #x36) (keyed #x5c)))
+  (cons (keyed-block #x36) (keyed-block #x5c)))
 
 (define (copy-state! to from)
   (let loop ([i 0])

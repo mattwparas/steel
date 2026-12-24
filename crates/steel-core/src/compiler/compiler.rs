@@ -450,6 +450,10 @@ pub struct Compiler {
     pub(crate) check_contracts: crate::config::ContractChecking,
     // The calls known to break a contract that `check_contracts` had warned about
     pub(crate) contract_warnings: Vec<super::passes::contracts::ProvenViolation>,
+    // The names the programs compiled so far have, outside their modules,
+    // for what modules provide under a contract. A call by one in a later
+    // program is checked against the contract.
+    pub(crate) contracted_imports: Vec<super::passes::pass_queries::ProgramImport>,
     // What to do with the checks of contracts that are known to pass
     pub(crate) proven_calls: ProvenCalls,
     // The use made of what contracts say of values
@@ -504,6 +508,8 @@ pub struct Compiler {
     group_lengths: Vec<LoweredGroup>,
     // What the module being lowered defines as constants, for the later ones
     learned_constants: Vec<(InternedString, SteelVal)>,
+    // The calls this compile found to break a contract, until they are reported
+    found_violations: Vec<super::passes::contracts::ProvenViolation>,
     // What modules compiled from source left for later ones, to keep on disk
     // once their code is made (`module_cache`)
     module_keeps: FxHashMap<PathBuf, ModuleKeep>,
@@ -730,6 +736,9 @@ impl SavedCompilerDelta {
     }
 }
 
+// How many contract warnings a compiler holds for its host to take
+const MOST_CONTRACT_WARNINGS_KEPT: usize = 1000;
+
 impl Compiler {
     /// Makes this compiler, a copy of the one a delta was made from, the one it
     /// was made to: the constants and the kernel are set apart
@@ -796,9 +805,13 @@ impl Compiler {
             group_lengths: _,
             module_keeps: _,
             learned_constants: _,
+            found_violations: _,
             jit: _,
             check_contracts: _,
             contract_warnings: _,
+            // Not saved: calls by these names go unreported until the
+            // module is required again
+            contracted_imports: _,
             proven_calls: _,
             contract_facts: _,
             debug: _,
@@ -1053,9 +1066,11 @@ impl Compiler {
             group_lengths: Vec::new(),
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
+            found_violations: Vec::new(),
             jit: true,
             check_contracts: crate::config::config().check_contracts,
             contract_warnings: Vec::new(),
+            contracted_imports: Vec::new(),
             proven_calls: ProvenCalls::from_config(),
             contract_facts: ContractFacts::from_config(),
             debug: false,
@@ -1102,9 +1117,11 @@ impl Compiler {
             group_lengths: Vec::new(),
             module_keeps: FxHashMap::default(),
             learned_constants: Vec::new(),
+            found_violations: Vec::new(),
             jit: true,
             check_contracts: crate::config::config().check_contracts,
             contract_warnings: Vec::new(),
+            contracted_imports: Vec::new(),
             proven_calls: ProvenCalls::from_config(),
             contract_facts: ContractFacts::from_config(),
             debug: false,
@@ -1932,8 +1949,11 @@ impl Compiler {
         #[cfg(feature = "profiling")]
         log::debug!(target: "pipeline_time", "Top level macro expansion time: {:?}", now.elapsed());
 
+        self.found_violations.clear();
         if !crate::config::config().separate_modules {
-            return self.lower_expanded(expanded_statements);
+            let lowered = self.lower_expanded(expanded_statements)?;
+            self.report_contract_violations()?;
+            return Ok(lowered);
         }
 
         // Each module compiled here, and then the rest, each on its own. Later
@@ -2027,6 +2047,7 @@ impl Compiler {
         self.pending_snapshots.clear();
         self.learned_constants.clear();
         result?;
+        self.report_contract_violations()?;
         self.symbol_map.set_non_mutable(non_mutable);
         self.module_constants.clear();
         // Code generation reads the analysis of what it compiles: each lowering
@@ -2083,10 +2104,11 @@ impl Compiler {
     }
 
     // Reports the calls known to break a contract as `check_contracts` says
-    fn report_contract_violations(
-        &mut self,
-        violations: Vec<super::passes::contracts::ProvenViolation>,
-    ) -> Result<()> {
+    fn report_contract_violations(&mut self) -> Result<()> {
+        let violations = core::mem::take(&mut self.found_violations);
+        if self.check_contracts == ContractChecking::Off {
+            return Ok(());
+        }
         if self.check_contracts == ContractChecking::Error {
             if let Some((first, rest)) = violations.split_first() {
                 let others = match rest.len() {
@@ -2120,6 +2142,12 @@ impl Compiler {
             }
         }
         self.contract_warnings.extend(violations);
+        // A host that never takes them keeps the latest
+        let stored = self.contract_warnings.len();
+        if stored > MOST_CONTRACT_WARNINGS_KEPT {
+            self.contract_warnings
+                .drain(..stored - MOST_CONTRACT_WARNINGS_KEPT);
+        }
         Ok(())
     }
 
@@ -2303,7 +2331,8 @@ impl Compiler {
             &self.sources,
             self.module_manager.modules(),
         )
-        .handling_proven_calls(proven_calls, contract_facts);
+        .handling_proven_calls(proven_calls, contract_facts)
+        .with_program_imports(self.contracted_imports.clone());
         if !debug && crate::config::config().decide_contract_checks {
             told = told.deciding_checks();
         }
@@ -2626,16 +2655,28 @@ impl Compiler {
             self.steel_pass_point("before-code-generation", expanded_statements)?;
 
         // Inlining and constant folding decide checks the pass that checks
-        // calls could not, and find again the ones it reported, which said more
+        // calls could not, and find again the ones it reported, which said
+        // more: the same message, with what was wrong after it
         let mut contract_violations: Vec<super::passes::contracts::ProvenViolation> = Vec::new();
-        for violation in contract_checks.finish() {
-            if !contract_violations.iter().any(|x| x.span == violation.span) {
-                contract_violations.push(violation);
+        let found = contract_checks.finish();
+        if let Some(imports) = found.imports {
+            self.contracted_imports = imports;
+        }
+        for violation in found.violations {
+            let same_call = contract_violations.iter_mut().find(|x| {
+                x.span == violation.span
+                    && (x.message.starts_with(violation.message.as_str())
+                        || violation.message.starts_with(x.message.as_str()))
+            });
+            match same_call {
+                Some(kept) if kept.message.len() < violation.message.len() => *kept = violation,
+                Some(_) => {}
+                None => contract_violations.push(violation),
             }
         }
-        if self.check_contracts != ContractChecking::Off {
-            self.report_contract_violations(contract_violations)?;
-        }
+        // Reported once everything is lowered, so that an error counts the
+        // violations of every module
+        self.found_violations.extend(contract_violations);
 
         if crate::config::config().debug_ast {
             steel_parser::ast::AstTools::pretty_print(&expanded_statements);

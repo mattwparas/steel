@@ -141,6 +141,13 @@ impl SyntaxBridge {
         })
     }
 
+    pub(crate) fn is_improper_list(&self, key: u32) -> bool {
+        matches!(
+            self.forms.get(&key).map(|entry| &entry.form),
+            Some(Form::List { improper: true })
+        )
+    }
+
     /// `expr`, which is not part of the program yet, as syntax a pass can
     /// put in it
     pub(crate) fn encode_detached(&mut self, expr: &ExprKind) -> Result<SteelVal> {
@@ -740,6 +747,13 @@ fn token_for(datum: &SteelVal) -> Result<Datum<InternedString>> {
         SteelVal::BoolV(b) => Datum::BooleanLiteral(*b),
         SteelVal::IntV(i) => RealLiteral::Int(IntLiteral::Small(*i)).into(),
         SteelVal::NumV(n) => RealLiteral::Float((*n).into()).into(),
+        SteelVal::BigNum(n) => RealLiteral::Int(IntLiteral::Big(Box::new(n.as_ref().clone()))).into(),
+        SteelVal::Rational(n) => RealLiteral::from(*n).into(),
+        SteelVal::BigRational(n) => RealLiteral::Rational(
+            IntLiteral::Big(Box::new(n.numer().clone())),
+            IntLiteral::Big(Box::new(n.denom().clone())),
+        )
+        .into(),
         SteelVal::StringV(s) => Datum::StringLiteral(s.as_str().into()),
         SteelVal::CharV(c) => Datum::CharacterLiteral(*c),
         SteelVal::KeywordV(s) => Datum::Keyword(crate::rvals::keyword_spelling(s).into()),

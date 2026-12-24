@@ -55,7 +55,7 @@
 
 ;; The extension of the last part of `path`, in lower case, or #f. A name
 ;; like `.profile` has none.
-(define (extension path)
+(define (file-extension path)
   (define parts (split-many (last (split-many path "/")) "."))
   (cond
     [(null? (cdr parts)) #f]
@@ -71,7 +71,7 @@
 ;; * path : string?
 ;; * types : list? = '() - more (extension . type) pairs, checked first
 (define (content-type-for path [types '()])
-  (define ext (extension path))
+  (define ext (file-extension path))
   (define found (and ext (or (assoc ext types) (assoc ext *content-types*))))
   (if found
       (cdr found)
@@ -112,7 +112,7 @@
 ;; that is still under `root`, else #f. Unless `dotfiles` is set, a link that
 ;; leads to a name starting with a dot, such as a `.git` directory, gives #f
 ;; too.
-(define (resolver root dotfiles)
+(define (path-resolver root dotfiles)
   (define prefix
     (if (ends-with? root "/")
         root
@@ -124,7 +124,7 @@
       [(equal? real root) real]
       [(not (starts-with? real prefix)) #f]
       [(and (not dotfiles)
-            (any? (lambda (part) (starts-with? part "."))
+            (any-passes? (lambda (part) (starts-with? part "."))
                   (split-many (substring real (string-length prefix) (string-length real)) "/")))
        #f]
       [else real])))
@@ -142,27 +142,27 @@
   (map trim (apply append (map (lambda (value) (split-many value ",")) (request-header* sent name)))))
 
 (define (weak-equal? a b)
-  (define (strip tag)
+  (define (strip-weak-mark tag)
     (if (starts-with? tag "W/")
         (substring tag 2 (string-length tag))
         tag))
-  (equal? (strip a) (strip b)))
+  (equal? (strip-weak-mark a) (strip-weak-mark b)))
 
 ;; Whether the client already has this version of the file
 (define (not-modified? sent etag modified)
   (define tags (listed-tags sent "If-None-Match"))
   (cond
-    [(not (null? tags)) (or (member "*" tags) (any? (lambda (tag) (weak-equal? tag etag)) tags))]
+    [(not (null? tags)) (or (member "*" tags) (any-passes? (lambda (tag) (weak-equal? tag etag)) tags))]
     [else
      (let* ([since (request-header sent "If-Modified-Since")]
             [at (and since (parse-http-date since))])
        (and at (<= modified at)))]))
 
-(define (any? ok? items)
+(define (any-passes? ok? items)
   (cond
     [(null? items) #f]
     [(ok? (car items)) #t]
-    [else (any? ok? (cdr items))]))
+    [else (any-passes? ok? (cdr items))]))
 
 ;; What a Range header asks of a file of `size` bytes: a (start . length)
 ;; pair, 'unsatisfiable, or #f to send the whole file. Several ranges at once
@@ -367,7 +367,7 @@
   (unless (or (not fallback) (procedure? fallback))
     (error "static-files: fallback is a handler or #false, got:" fallback))
   (define real-root (canonicalize-path root))
-  (define resolve (resolver real-root dotfiles))
+  (define resolve (path-resolver real-root dotfiles))
   (define (missing sent)
     (if fallback
         (fallback sent)
@@ -389,12 +389,18 @@
               [metadata (and found (metadata-of found))])
          (cond
            [(not metadata) (missing sent)]
-           [(fs-metadata-is-file? metadata) (serve-path sent resolve found types cache-control missing)]
+           ;; A slash after its name asks for a directory
+           [(fs-metadata-is-file? metadata)
+            (if (ends-with? raw "/")
+                (missing sent)
+                (serve-path sent resolve found types cache-control missing))]
            [(not (fs-metadata-is-dir? metadata)) (missing sent)]
            [(not (ends-with? raw "/"))
             (make-response 301 #:headers (list (cons "Location" (with-slash sent parts))))]
            [else
-            (let ([page (and index (resolve (string-append found "/" index)))])
-              (if page
+            ;; Opening anything but a file can wait forever
+            (let* ([page (and index (resolve (string-append found "/" index)))]
+                   [page-metadata (and page (metadata-of page))])
+              (if (and page-metadata (fs-metadata-is-file? page-metadata))
                   (serve-path sent resolve page types cache-control missing)
                   (missing sent)))]))])))

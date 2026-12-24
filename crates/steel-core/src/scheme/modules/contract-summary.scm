@@ -1,7 +1,3 @@
-;; What a contract asks of a call, worked out from how it is written, for the
-;; compiler to read. A combinator like `and/c` is known by how it is spelled,
-;; so it is written out as `(#%means and/c 'and/c test)`, for the compiler to
-;; check that the name means the contract module's where the contract is.
 (provide #%function-contract-summary
          #%dependent-contract-summary
          #%contract-location)
@@ -99,9 +95,10 @@
         [(and (= (length items) 2) (#%comparison-builtin (car items)))
          (and (or (equal? operands 'expressions) (number? (syntax-e (cadr items))))
               (with-syntax ([compare (datum->syntax library (#%comparison-builtin (car items)))]
+                            [real? (datum->syntax library 'real?)]
                             [operand (cadr items)]
                             [value value])
-                (#%meaning library (car items) #'(compare value operand))))]
+                (#%meaning library (car items) #'(if (real? value) (compare value operand) #f))))]
         [else #f])))
 
   ;; The test a combinator makes of the tests of its `parts`, each of

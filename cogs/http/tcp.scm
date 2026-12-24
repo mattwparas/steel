@@ -1,5 +1,3 @@
-;; The parts of the client and the server that touch a tcp stream. They need
-;; `steel/tcp` and `steel/fibers`; the rest of the library does not.
 (require-builtin steel/tcp)
 (require "steel/fibers")
 (require "url.scm")

@@ -61,6 +61,14 @@
 (assert! (contract-violation? (with-handler (lambda (e) e) (sum-all 1 "x"))))
 (assert! (equal? (with-handler (lambda (e) (error-object-kind e)) (sum-all)) 'arity-mismatch))
 
+;; The function under this takes anything, so it is the contract that
+;; refuses a call with too few arguments
+(define gathered (bind/c (->*/c (fixnum?) #:rest (listof fixnum?) any/c) (lambda arguments arguments) 'gathered))
+(assert! (equal? (gathered 1 2) '(1 2)))
+(assert! (equal? (with-handler (lambda (e) (error-object-kind e)) (gathered)) 'arity-mismatch))
+(assert! (string-contains? (with-handler (lambda (e) (error-object-message e)) (gathered))
+                           "function expected at least 1 arguments, found 0"))
+
 (define/contract (joined . parts)
   (->*/c () #:rest (listof string?) string?)
   (apply string-append parts))
@@ -85,3 +93,10 @@
 (assert! (not (signature-of (->i ([x number?] #:by [by number?]) [scaled number?]))))
 (assert! (not (signature-of (->i ([x number?]) ([y number?]) [sum number?]))))
 (assert! (not (signature-of (->i ([a number?] [b number?]) #:pre (a b) (< a b) [between number?]))))
+
+;; A kind only the engine raises can't be raised by a program
+(define (raised-kind kind)
+  (with-handler (lambda (e) (error-object-kind e)) (#%error-of-kind kind "raised")))
+(unless (equal? (map raised-kind '(type-mismatch contract-violation memory-limit infallible io nonsense))
+                '(type-mismatch contract-violation generic generic generic generic))
+  (error "Unexpected kinds raised" (map raised-kind '(type-mismatch memory-limit infallible io))))

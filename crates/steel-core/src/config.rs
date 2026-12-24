@@ -43,7 +43,8 @@ impl ConfigValue for ContractChecking {
             "warn" => ContractChecking::Warn,
             "collect" => ContractChecking::Collect,
             "0" | "false" | "off" | "no" => ContractChecking::Off,
-            _ => ContractChecking::Error,
+            "1" | "true" | "on" | "yes" | "error" => ContractChecking::Error,
+            _ => return None,
         })
     }
 }

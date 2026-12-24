@@ -972,6 +972,36 @@ mod hover_tests {
     }
 
     #[test]
+    fn hover_on_a_macro_is_not_of_a_function_whose_name_ends_the_same() {
+        let source = r#";;@doc
+;; Returns what it is given.
+(define (checked-guard x)
+  x)
+
+;;@doc
+;; Guards its argument.
+(define-syntax guard
+  (syntax-rules ()
+    [(_ e) (checked-guard e)]))
+
+(define (run)
+  (guard 1))
+"#;
+
+        let mut server = TestServer::new();
+        server.write("guarded.scm", source);
+        server.index_workspace();
+
+        let uri = server.open("guarded.scm", source);
+
+        let hover = server
+            .hover(&uri, find_nth(source, "guard", 3))
+            .expect("expected documentation for the macro");
+
+        assert_eq!(hover_text(&hover), "Guards its argument.");
+    }
+
+    #[test]
     fn hover_shows_the_doc_comment_of_a_required_function() {
         let lib_source = r#"(provide greet)
 
@@ -1851,5 +1881,31 @@ mod contract_diagnostics_tests {
             .map(|d| d.range)
             .collect();
         assert_eq!(left, vec![range_of_nth(&fixed, "total", 1)]);
+    }
+
+    // Indexing the workspace compiles the file too. What that finds is not
+    // shown a second time when the file is opened.
+    #[test]
+    fn a_file_the_index_compiled_reports_each_call_once() {
+        let provider = r#"(provide (contract/out halve (->/c even? number?)))
+(define (halve n) (/ n 2))
+"#;
+        let source = r#"(require "halves.scm")
+(define (odd) (halve 3))
+"#;
+
+        let mut server = TestServer::new();
+        server.write("halves.scm", provider);
+        server.write("indexed-caller.scm", source);
+        server.index_workspace();
+        let uri = server.open("indexed-caller.scm", source);
+
+        let broken: Vec<_> = server
+            .diagnostics(&uri)
+            .into_iter()
+            .filter(|d| d.message.contains("breaks the contract"))
+            .map(|d| d.range)
+            .collect();
+        assert_eq!(broken, vec![range_of_nth(source, "halve", 1)]);
     }
 }

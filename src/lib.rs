@@ -91,7 +91,17 @@ pub fn run(clap_args: SteelCliArgs) -> Result<(), Box<dyn Error>> {
                         .collect(),
                 ),
             );
-            debugger::run(vm, file, all, breaks, first)
+            let stops = if all {
+                steel::steel_vm::debugger::ErrorStops::All
+            } else {
+                steel::steel_vm::debugger::ErrorStops::Uncaught
+            };
+            let start = if first {
+                debugger::Start::AtFirstLine
+            } else {
+                debugger::Start::Running
+            };
+            debugger::run(vm, file, stops, breaks, start)
         }
 
         SteelCliArgs {

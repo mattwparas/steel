@@ -568,6 +568,34 @@
                                              (http-get "http://a/first" #:auth (cons "u" "p"))))
                               1)
                 "Authorization: "))
+ (check-equal? "proxy credentials dropped on cross origin redirect, kept on the same origin"
+               (list #f #t)
+               (map (lambda (location)
+                      (string-contains?
+                       (request-text (requests-of (list (redirect-to location)
+                                                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                                  (lambda ()
+                                                    (http-get "http://a/first"
+                                                              #:headers
+                                                              '(("Proxy-Authorization" . "Basic cA==")))))
+                                     1)
+                       "Proxy-Authorization: "))
+                    (list "http://b/there" "/next")))
+ (check-err? "a Content-Length that is not the body's length errors"
+             (requests-of (list "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                          (lambda ()
+                            (http-post "http://a/" #:body "abcdef" #:headers '(("Content-Length" . "2")))))
+             'error)
+ (check-equal? "a Content-Length that is the body's length is sent once"
+               (list 2 #t)
+               (let ([text (request-text
+                            (requests-of (list "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                         (lambda ()
+                                           (http-post "http://a/"
+                                                      #:body "abcdef"
+                                                      #:headers '(("Content-Length" . "6")))))
+                            0)])
+                 (list (length (split-many text "Content-Length: 6\r\n")) (ends-with? text "\r\n\r\nabcdef"))))
  (check-equal? "Host header updated on cross origin redirect"
                #t
                (string-contains?
@@ -1693,6 +1721,9 @@
                        (string-contains? (text "/.//posts") "404"))))
  (check-equal? "a directory with no index is not found" 404 (static-status "/empty/"))
  (check-equal? "a missing file is not found" 404 (static-status "/missing.txt"))
+ (check-equal? "a file asked for as a directory is not found"
+               "HTTP/1.1 404 Not Found"
+               (static-raw-status "/a.txt/"))
  (check-equal? "an escaped path is decoded"
                "spaced"
                (response-text (static-get "/posts/hello%20world.html")))

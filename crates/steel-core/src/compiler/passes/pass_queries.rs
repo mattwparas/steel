@@ -86,6 +86,27 @@ pub(crate) struct ContractChecks {
     // Whether a pass said it changed the program for a contract
     rewritten: bool,
     violations: Vec<ProvenViolation>,
+    // The names earlier programs had for what modules provide under a
+    // contract, and the same after this one, once a pass has said
+    imports: Vec<ProgramImport>,
+    imports_after: Option<Vec<ProgramImport>>,
+}
+
+// A name a program has outside its modules for what a module provides: the
+// name, the module's name in the program, and what the module calls it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProgramImport {
+    name: InternedString,
+    module: String,
+    export: String,
+}
+
+// What a compile found of contracts
+pub(crate) struct ContractChecksFound {
+    // The calls passes reported as always breaking a contract
+    pub(crate) violations: Vec<ProvenViolation>,
+    // The names the program leaves for contracted imports, when they changed
+    pub(crate) imports: Option<Vec<ProgramImport>>,
 }
 
 impl ContractChecks {
@@ -108,7 +129,14 @@ impl ContractChecks {
             reported: false,
             rewritten: false,
             violations: Vec::new(),
+            imports: Vec::new(),
+            imports_after: None,
         }
+    }
+
+    pub(crate) fn with_program_imports(mut self, imports: Vec<ProgramImport>) -> Self {
+        self.imports = imports;
+        self
     }
 
     pub(crate) fn handling_proven_calls(mut self, proven: ProvenCalls, facts: ContractFacts) -> Self {
@@ -157,12 +185,17 @@ pub(crate) fn know_declared_contract_types() {
 pub(crate) struct ContractChecksGuard;
 
 impl ContractChecksGuard {
-    // The calls passes reported as always breaking a contract
-    pub(crate) fn finish(self) -> Vec<ProvenViolation> {
-        CONTRACT_CHECKS
-            .with(|current| current.borrow_mut().take())
-            .map(|checks| checks.violations)
-            .unwrap_or_default()
+    pub(crate) fn finish(self) -> ContractChecksFound {
+        match CONTRACT_CHECKS.with(|current| current.borrow_mut().take()) {
+            Some(checks) => ContractChecksFound {
+                violations: checks.violations,
+                imports: checks.imports_after,
+            },
+            None => ContractChecksFound {
+                violations: Vec::new(),
+                imports: None,
+            },
+        }
     }
 }
 
@@ -196,6 +229,10 @@ impl Facts {
 
     fn form_node(&self, key: u32) -> Option<(u32, Option<bool>)> {
         self.bridge().form_node(key)
+    }
+
+    fn is_improper_list(&self, key: u32) -> bool {
+        self.bridge().is_improper_list(key)
     }
 
     fn analysis(&mut self) -> &Analysis {
@@ -454,6 +491,15 @@ fn lambda_rest(value: SteelVal) -> Result<bool> {
             .and_then(|key| facts.form_node(key))
             .and_then(|(_, rest)| rest)
             .unwrap_or(false),
+        _ => false,
+    })
+}
+
+/// `(improper-list-form? form)`: whether a list from the program is a dotted
+/// one, like `(1 . 2)`
+fn improper_list_form(value: SteelVal) -> Result<bool> {
+    with_facts(|facts| match &value {
+        SteelVal::SyntaxObject(s) => s.id().is_some_and(|key| facts.is_improper_list(key)),
         _ => false,
     })
 }
@@ -839,7 +885,12 @@ fn contract_records() -> Result<SteelVal> {
             let mut records = Vec::new();
             for module in modules.values() {
                 let found = module.contract_records();
-                if found.iter().any(|(name, _)| names.contains(name)) {
+                let imported = || {
+                    let module_name = format!("__module-{}", module.prefix());
+                    (checks.imports.iter())
+                        .any(|import| import.module == module_name && names.contains(&import.name))
+                };
+                if found.iter().any(|(name, _)| names.contains(name)) || imported() {
                     for (_, record) in found {
                         records.push(quoted_value(record)?);
                     }
@@ -848,6 +899,58 @@ fn contract_records() -> Result<SteelVal> {
             Ok(SteelVal::ListV(records.into()))
         })
     })?
+}
+
+/// `(program-imports-remembered)`: the names earlier programs had outside
+/// their modules for what modules provide under a contract, each a list of
+/// the name, the module's name and what the module calls it.
+fn program_imports_remembered() -> SteelVal {
+    CONTRACT_CHECKS.with(|checks| {
+        let checks = checks.borrow();
+        let imports = checks.as_ref().map_or(&[][..], |checks| &checks.imports[..]);
+        let listed = imports.iter().map(|import| {
+            SteelVal::ListV(
+                alloc::vec![
+                    SteelVal::SymbolV(import.name.resolve().into()),
+                    SteelVal::StringV(import.module.as_str().into()),
+                    SteelVal::StringV(import.export.as_str().into()),
+                ]
+                .into(),
+            )
+        });
+        SteelVal::ListV(listed.collect::<Vec<_>>().into())
+    })
+}
+
+/// `(remember-program-imports! imports)`: has later programs told `imports`
+/// by `program-imports-remembered`, in place of what this one was told.
+fn remember_program_imports(imports: SteelVal) -> Result<SteelVal> {
+    let malformed = || SteelErr::new(ErrorKind::TypeMismatch, "remember-program-imports!: expects a list of lists of a name and two strings".into());
+    let SteelVal::ListV(imports) = &imports else {
+        return Err(malformed());
+    };
+    let mut remembered = Vec::new();
+    for import in imports.iter() {
+        let SteelVal::ListV(parts) = import else {
+            return Err(malformed());
+        };
+        match parts.iter().collect::<Vec<_>>()[..] {
+            [SteelVal::SymbolV(name), SteelVal::StringV(module), SteelVal::StringV(export)] => {
+                remembered.push(ProgramImport {
+                    name: name.as_str().into(),
+                    module: module.as_str().into(),
+                    export: export.as_str().into(),
+                })
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    CONTRACT_CHECKS.with(|checks| {
+        if let Some(checks) = checks.borrow_mut().as_mut() {
+            checks.imports_after = Some(remembered);
+        }
+    });
+    Ok(SteelVal::Void)
 }
 
 /// `(contract-library-prefix)`: what the names of the contract module's own
@@ -932,6 +1035,8 @@ fn keyword_function_definition(
 pub(crate) fn register(module: &mut BuiltInModule) {
     module
         .register_fn("contract-library-prefix", contract_library_prefix)
+        .register_fn("program-imports-remembered", program_imports_remembered)
+        .register_fn("remember-program-imports!", remember_program_imports)
         .register_fn("form-type", form_type)
         .register_fn("form-type-given-contracts", form_type_given_contracts)
         .register_fn("type-decides", type_decides)
@@ -948,6 +1053,7 @@ pub(crate) fn register(module: &mut BuiltInModule) {
         .register_fn("binding-info", binding_info)
         .register_fn("function-info", function_info)
         .register_fn("lambda-rest?", lambda_rest)
+        .register_fn("improper-list-form?", improper_list_form)
         .register_fn("syntax-id", syntax_id)
         .register_fn("struct-predicate?", struct_predicate)
         .register_fn("bound-name?", bound_name)

@@ -307,13 +307,20 @@ pub fn transduce_plan(args: &[SteelVal]) -> Result<SteelVal> {
 
 /// Raises an error of `kind`, a symbol `error-object-kind` gives, like
 /// `type-mismatch` or `contract-violation`. Its message is `message`, then
-/// `value` and `suffix` if given, with `value` shown as it is written.
+/// `value` and `suffix` if given, with `value` shown as it is written. A
+/// kind only the engine raises, like `memory-limit`, is raised as `generic`.
 #[steel_derive::native(name = "#%error-of-kind", arity = Range(2, 4))]
 pub fn transduce_error(args: &[SteelVal]) -> Result<SteelVal> {
     use crate::rerrs::ErrorKind;
 
     let kind = match &args[0] {
-        SteelVal::SymbolV(s) => ErrorKind::from_name(s.as_str()).unwrap_or(ErrorKind::Generic),
+        SteelVal::SymbolV(s) => match ErrorKind::from_name(s.as_str()) {
+            // What a host takes as the engine's word on what went wrong
+            Some(ErrorKind::MemoryLimit | ErrorKind::Infallible | ErrorKind::Io) | None => {
+                ErrorKind::Generic
+            }
+            Some(kind) => kind,
+        },
         _ => ErrorKind::Generic,
     };
     let SteelVal::StringV(message) = &args[1] else {

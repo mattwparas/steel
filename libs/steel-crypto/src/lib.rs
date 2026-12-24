@@ -1,12 +1,3 @@
-//! Native code for work that is too slow in Steel itself: a password hash
-//! (Argon2id), SHA-256, random bytes from the operating system, and
-//! unpacking deflate data with its CRC-32.
-//!
-//! `cogs/crypto` and `cogs/zip` do the same in Steel code and use this when
-//! it is installed. Measured on one machine, a password hash that an
-//! attacker has to match is 14 ms here and would be minutes in Steel, and
-//! inflate is some hundreds of times faster.
-
 use std::io::Read;
 
 use abi_stable::std_types::RVec;
@@ -33,11 +24,11 @@ impl From<Problem> for FFIValue {
     }
 }
 
-fn problem<T>(text: impl Into<String>) -> Result<T, Problem> {
+fn raise_problem<T>(text: impl Into<String>) -> Result<T, Problem> {
     Err(Problem(text.into()))
 }
 
-fn bytes(data: Vec<u8>) -> FFIValue {
+fn bytes_value(data: Vec<u8>) -> FFIValue {
     FFIValue::ByteVector(data.into())
 }
 
@@ -47,12 +38,12 @@ const MOST_RANDOM: usize = 1 << 20;
 /// `count` bytes from the operating system's random source.
 fn random_bytes(count: usize) -> Result<FFIValue, Problem> {
     if count > MOST_RANDOM {
-        return problem(format!("random-bytes: at most {MOST_RANDOM} bytes at once, found: {count}"));
+        return raise_problem(format!("random-bytes: at most {MOST_RANDOM} bytes at once, found: {count}"));
     }
     let mut out = vec![0u8; count];
     match getrandom::getrandom(&mut out) {
-        Ok(()) => Ok(bytes(out)),
-        Err(e) => problem(format!("random-bytes: the system's random source failed: {e}")),
+        Ok(()) => Ok(bytes_value(out)),
+        Err(e) => raise_problem(format!("random-bytes: the system's random source failed: {e}")),
     }
 }
 
@@ -62,12 +53,12 @@ fn random_bytes(count: usize) -> Result<FFIValue, Problem> {
 fn password_hash(password: String) -> Result<String, Problem> {
     let mut salt = [0u8; 16];
     if let Err(e) = getrandom::getrandom(&mut salt) {
-        return problem(format!("password-hash: the system's random source failed: {e}"));
+        return raise_problem(format!("password-hash: the system's random source failed: {e}"));
     }
     let salt = SaltString::encode_b64(&salt).map_err(|e| Problem(format!("password-hash: {e}")))?;
     match Argon2::default().hash_password(password.as_bytes(), &salt) {
         Ok(hash) => Ok(hash.to_string()),
-        Err(e) => problem(format!("password-hash: {e}")),
+        Err(e) => raise_problem(format!("password-hash: {e}")),
     }
 }
 
@@ -92,37 +83,37 @@ fn password_line(stored: String) -> bool {
     stored.starts_with("$argon2") && PasswordHash::new(&stored).is_ok()
 }
 
-fn range(data: &[u8], start: usize, end: usize, who: &str) -> Result<(), Problem> {
+fn check_range(data: &[u8], start: usize, end: usize, who: &str) -> Result<(), Problem> {
     if start > end || end > data.len() {
-        return problem(format!("{who}: the range {start} to {end} is not inside {} bytes", data.len()));
+        return raise_problem(format!("{who}: the range {start} to {end} is not inside {} bytes", data.len()));
     }
     Ok(())
 }
 
 /// The SHA-256 of the bytes from `start` up to `end`, as 32 bytes.
 fn sha256(data: RVec<u8>, start: usize, end: usize) -> Result<FFIValue, Problem> {
-    range(&data, start, end, "sha256")?;
-    Ok(bytes(sha2::Sha256::digest(&data[start..end]).to_vec()))
+    check_range(&data, start, end, "sha256")?;
+    Ok(bytes_value(sha2::Sha256::digest(&data[start..end]).to_vec()))
 }
 
 /// The CRC-32 of the bytes from `start` up to `end`.
 fn crc32(data: RVec<u8>, start: usize, end: usize) -> Result<isize, Problem> {
-    range(&data, start, end, "crc32")?;
+    check_range(&data, start, end, "crc32")?;
     Ok(crc32fast::hash(&data[start..end]) as isize)
 }
 
 /// Unpack deflate data: the bytes of `packed` from `start` up to `end`,
 /// which unpack to exactly `size` bytes. No more than that is ever written.
 fn inflate(packed: RVec<u8>, size: usize, start: usize, end: usize) -> Result<FFIValue, Problem> {
-    range(&packed, start, end, "inflate")?;
+    check_range(&packed, start, end, "inflate")?;
     let mut out = Vec::with_capacity(size.min(1 << 20));
     // One byte more than it says it holds, to notice data that holds more.
     let read = flate2::read::DeflateDecoder::new(&packed[start..end]).take(size as u64 + 1).read_to_end(&mut out);
     match read {
-        Err(_) => problem("inflate: the data is damaged"),
-        Ok(_) if out.len() > size => problem("inflate: the data unpacks to more than it says"),
-        Ok(_) if out.len() < size => problem("inflate: the data unpacks to fewer bytes than it says"),
-        Ok(_) => Ok(bytes(out)),
+        Err(_) => raise_problem("inflate: the data is damaged"),
+        Ok(_) if out.len() > size => raise_problem("inflate: the data unpacks to more than it says"),
+        Ok(_) if out.len() < size => raise_problem("inflate: the data unpacks to fewer bytes than it says"),
+        Ok(_) => Ok(bytes_value(out)),
     }
 }
 

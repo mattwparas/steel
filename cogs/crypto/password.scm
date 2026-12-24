@@ -1,34 +1,3 @@
-;; Keeping passwords: a hash to store in place of the password, and a check
-;; of a password against a stored hash.
-;;
-;; There are two hashes. With the `steel-crypto` dylib installed
-;; (`native.scm`), `password-hash` makes Argon2id in native code:
-;;
-;;   $argon2id$v=19$m=19456,t=2,p=1$SALT$HASH
-;;
-;; Without it, it makes PBKDF2-HMAC-SHA256 in Steel code, on `sha256.scm`:
-;;
-;;   pbkdf2-sha256$ROUNDS$SALT$HASH       (salt and hash as hex)
-;;
-;; Either way what is stored is one line of text that says how it was made,
-;; and `password-verify` checks whichever kind it is given. So a server can
-;; start without the dylib and gain it later, and `password-native?` tells
-;; it which lines to make again at the next login.
-;;
-;; The first is much the stronger, and is the one to use where it can be.
-;; The rest of this note is about the second.
-;;
-;; How strong this is. A password hash is slow on purpose: each guess costs
-;; whoever is guessing the same work. This one runs in Steel, at about
-;; 100,000 rounds a second on the machine it was measured on. The same hash
-;; in Rust, on a processor with SHA instructions, did 100,000 rounds in 7.5
-;; milliseconds there: about 130 times faster. So for the same wait at login
-;; this does that many times fewer rounds than a native library would, and
-;; someone with a stolen file can guess that much faster. The default,
-;; 100,000 rounds, is about a second here; what is usually advised for this
-;; hash is 600,000. A weak password is found either way and a long random
-;; one is safe either way; it is the ones in between that the rounds
-;; protect. Where a native hash can be had, use it.
 (require "sha256.scm")
 (require "native.scm")
 
@@ -41,7 +10,10 @@
          *password-rounds*)
 
 ;;@doc
-;; How many rounds `password-hash` uses unless told otherwise
+;; How many rounds `password-hash` uses for the hash it makes in Steel,
+;; unless told otherwise. This is about a second of work. 600,000 is what is
+;; usually advised for PBKDF2, and the native hash is the stronger one where
+;; the `steel-crypto` dylib can be installed.
 (define *password-rounds* 100000)
 
 ;; The most rounds `password-verify` will do for a stored hash, so that a
@@ -152,16 +124,25 @@
   (and parts
        (equal? (length parts) 4)
        (equal? (car parts) NAME)
-       (let ([rounds (string->number (list-ref parts 1))]
+       (let ([rounds (and (all-digits? (list-ref parts 1)) (string->number (list-ref parts 1)))]
              [salt (hex->bytes (list-ref parts 2))]
              [hash (hex->bytes (list-ref parts 3))])
+         ;; The work is the rounds times the length of the hash, so a line
+         ;; with a longer hash than `password-hash` makes is not one
          (and (int? rounds)
               (>= rounds 1)
               (<= rounds MOST-ROUNDS)
               salt
               hash
-              (> (bytes-length hash) 0)
+              (equal? (bytes-length hash) HASH-BYTES)
               (list rounds salt hash)))))
+
+;; Whether `text` is one or more of the digits 0 to 9
+(define (all-digits? text)
+  (define (digits-from? index)
+    (or (equal? index (string-length text))
+        (and (char-digit? (string-ref text index)) (digits-from? (+ index 1)))))
+  (and (> (string-length text) 0) (digits-from? 0)))
 
 ;;@doc
 ;; Whether a password is the one a stored line was made from, whichever of

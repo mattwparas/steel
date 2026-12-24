@@ -1,13 +1,11 @@
-//! `steel debug FILE`: runs a file with debugging on, stopping it with a
-//! prompt for looking at its frames and variables at breakpoints, after
-//! steps, and when it raises an error (STEEL-DEBUGGER.md)
-
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use steel::steel_vm::debugger::{ErrorStops, Frame, Resume, Stop, StopReason, Variable};
+
+use crate::heap::readable_bytes;
 use steel::steel_vm::engine::Engine;
 
 const HELP: &str = "\
@@ -57,30 +55,39 @@ static HINTED: AtomicBool = AtomicBool::new(false);
 // The longest a value is shown
 const SHOWN: usize = 400;
 
+// Whether the program stops before it runs anything
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Start {
+    Running,
+    AtFirstLine,
+}
+
+// Which of a frame's slots `locals` shows: the ones the program named, or all
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    Named,
+    All,
+}
+
 /// Runs `path` on `vm`, stopping at `breaks` (`[FILE:]LINE`, the file
-/// `path` when left out), at the first line with `first`, and on errors no
-/// handler catches, or on every error with `all`
+/// `path` when left out), where `start` says, and on the errors `stops`
+/// names
 pub(crate) fn run(
     mut vm: Engine,
     path: PathBuf,
-    all: bool,
+    stops: ErrorStops,
     breaks: Vec<String>,
-    first: bool,
+    start: Start,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let contents = std::fs::read_to_string(&path)?;
     vm.set_debugging(true);
-    let stops = if all {
-        ErrorStops::All
-    } else {
-        ErrorStops::Uncaught
-    };
     for spec in &breaks {
         let Some((file, line)) = breakpoint_spec(spec, &path) else {
             return Err(format!("not a breakpoint: `{spec}` (give [FILE:]LINE)").into());
         };
         vm.set_breakpoint(file, line);
     }
-    if first {
+    if start == Start::AtFirstLine {
         vm.stop_at_next_line();
     }
     let main = path.clone();
@@ -193,8 +200,8 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
                     Some(n) => self.select(n),
                     None => eprintln!("already at the innermost frame"),
                 },
-                ["l" | "locals"] => self.variables(false),
-                ["l" | "locals", "all"] => self.variables(true),
+                ["l" | "locals"] => self.variables(Slots::Named),
+                ["l" | "locals", "all"] => self.variables(Slots::All),
                 ["captures"] => self.captures(),
                 ["list"] => self.list(5),
                 ["s" | "step"] => return_if!(self.step(Resume::StepIn)),
@@ -277,21 +284,23 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
     fn backtrace(&self) {
         for (n, frame) in self.frames.iter().enumerate() {
             let marker = if n == self.current { ">" } else { " " };
-            eprintln!("{marker}#{n:<3} {}", describe(frame));
+            eprintln!("{marker}#{n:<3} {}", describe_frame(frame));
         }
     }
 
     fn show_frame(&mut self) {
-        eprintln!("#{} {}", self.current, describe(self.frame()));
+        eprintln!("#{} {}", self.current, describe_frame(self.frame()));
         self.list(0);
     }
 
-    fn variables(&self, all: bool) {
+    fn variables(&self, slots: Slots) {
         let shown: Vec<&Variable> = self
             .frame()
             .locals
             .iter()
-            .filter(|variable| all || (variable.name.is_some() && !variable.introduced))
+            .filter(|variable| {
+                slots == Slots::All || (variable.name.is_some() && !variable.introduced)
+            })
             .collect();
         if shown.is_empty() {
             eprintln!("no named variables (`locals all` shows every slot)");
@@ -311,16 +320,15 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
         }
     }
 
-    // Evaluates code in the frame, and shows what it gives
     fn heap(&mut self) {
         let snapshot = self.stop.heap_snapshot();
         eprintln!(
             "{} objects, about {} reachable",
             snapshot.objects,
-            bytes(snapshot.bytes)
+            readable_bytes(snapshot.bytes)
         );
         for row in snapshot.census.iter().take(20) {
-            eprintln!("  {:>10}  {:>8}  {}", bytes(row.bytes), row.count, row.kind);
+            eprintln!("  {:>10}  {:>8}  {}", readable_bytes(row.bytes), row.count, row.kind);
         }
         if snapshot.census.len() > 20 {
             eprintln!("  ... {} more kinds", snapshot.census.len() - 20);
@@ -330,7 +338,7 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
             let path = snapshot.path_to(node).unwrap_or_default();
             eprintln!(
                 "  {:>10}  {}  via {}",
-                bytes(retained),
+                readable_bytes(retained),
                 snapshot.kind(node),
                 snapshot.describe_path(&path).join(" ▸ ")
             );
@@ -339,7 +347,7 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
         for row in &snapshot.roots {
             eprintln!(
                 "  {:>10}  {:>8}  {} ({} roots)",
-                bytes(row.bytes),
+                readable_bytes(row.bytes),
                 row.objects,
                 row.kind,
                 row.roots
@@ -370,7 +378,7 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
         };
         let snapshot = self.stop.heap_snapshot();
         let Some(node) = snapshot.node_of(&value) else {
-            eprintln!("{} is not on the heap, or nothing reaches it", shorten(value.to_string()));
+            eprintln!("{} is not on the heap, or nothing reaches it", shorten_text(value.to_string()));
             return;
         };
         let (_, retained) = snapshot.dominators();
@@ -390,21 +398,22 @@ impl<'a, 'b, 'c> Session<'a, 'b, 'c> {
         eprintln!(
             "a {} of about {}, keeping about {} alive with it",
             snapshot.kind(node),
-            bytes(snapshot.nodes[node as usize].shallow as usize),
-            bytes(retained[node as usize])
+            readable_bytes(snapshot.nodes[node as usize].shallow as usize),
+            readable_bytes(retained[node as usize])
         );
         drop(value);
     }
 
     fn heap_tables(&self) {
         for entry in self.stop.memory_report().iter().take(30) {
-            eprintln!("  {:>10}  {}", bytes(entry.bytes), entry.path);
+            eprintln!("  {:>10}  {}", readable_bytes(entry.bytes), entry.path);
         }
     }
 
+    // Evaluates code in the frame, and shows what it gives
     fn eval(&mut self, code: &str) {
         match self.stop.eval(self.current, code) {
-            Ok(value) => eprintln!("{}", shorten(value.to_string())),
+            Ok(value) => eprintln!("{}", shorten_text(value.to_string())),
             Err(e) => eprintln!("error: {e}"),
         }
         // It can have changed the frame's variables
@@ -478,7 +487,7 @@ fn read_lines(path: &Path) -> Option<Vec<String>> {
         .map(|text| text.lines().map(str::to_string).collect())
 }
 
-fn describe(frame: &Frame) -> String {
+fn describe_frame(frame: &Frame) -> String {
     let name = if frame.top_level {
         "top level".to_string()
     } else {
@@ -516,10 +525,10 @@ fn show_variable(variable: &Variable) -> String {
     } else {
         ""
     };
-    format!("{name}{marker} = {}", shorten(variable.value.to_string()))
+    format!("{name}{marker} = {}", shorten_text(variable.value.to_string()))
 }
 
-fn shorten(mut text: String) -> String {
+fn shorten_text(mut text: String) -> String {
     if let Some((cut, _)) = text.char_indices().nth(SHOWN) {
         text.truncate(cut);
         text.push_str(" ...");
@@ -528,10 +537,3 @@ fn shorten(mut text: String) -> String {
 }
 
 // A byte count for people
-fn bytes(n: usize) -> String {
-    match n {
-        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1 << 20) as f64),
-        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / (1 << 10) as f64),
-        n => format!("{n} B"),
-    }
-}

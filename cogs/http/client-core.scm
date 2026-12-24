@@ -1,9 +1,3 @@
-;; The client, without a way to open a connection. Nothing here needs
-;; `steel/tcp` or `steel/fibers`, so it loads in an engine that has neither,
-;; such as a sandboxed one. Such a program supplies its own connector with
-;; `current-http-connector` or `set-default-http-connector!`.
-;;
-;; `client.scm` is this plus the tcp connector as the default.
 (require "chars.scm")
 (require "url.scm")
 (require "headers.scm")
@@ -141,7 +135,13 @@
     (error
      "http: this client sends a body with a Content-Length, not chunked - take Transfer-Encoding off the request"))
   (cond
-    [body (header-default headers "Content-Length" (int->string (bytes-length body)))]
+    [body
+     ;; A length that is not the body's would put the next request out of step
+     (let ([length (int->string (bytes-length body))]
+           [given (header-ref headers "Content-Length")])
+       (when (and given (not (equal? (trim given) length)))
+         (error "http: the Content-Length header is" given "but the body is" length "bytes"))
+       (header-default headers "Content-Length" length))]
     [(expects-body? (request-method request)) (header-default headers "Content-Length" "0")]
     [else headers]))
 
@@ -265,6 +265,7 @@
                          (~> (request-headers sent)
                              (header-remove "Host")
                              (header-remove "Authorization")
+                             (header-remove "Proxy-Authorization")
                              (header-remove "Cookie")))])
        (if (and (member (response-status received) (list 301 302 303))
                 (not (equal? (request-method sent) "HEAD")))
@@ -288,6 +289,12 @@
 ;; * target : (or/c string? url?)
 ;; * headers, body, form, query, auth - as in `make-request`
 ;; * follow : int? = 5 - redirects to follow, where `0` returns the 3xx
+;;
+;; A redirect to another origin is sent without the `Authorization`,
+;; `Proxy-Authorization` and `Cookie` headers. Every other header goes with
+;; it, and so does the body when the status is 307 or 308. A request that
+;; carries a secret in a header of its own should use `#:follow 0` and
+;; follow redirects itself.
 (define (http-send method
                    target
                    #:headers [headers '()]

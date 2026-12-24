@@ -341,11 +341,11 @@ fn dependent_contracts_check_at_module_boundaries() {
         .to_string(),
         r#"(("ab" 5 #\space) ("ab" 7 #\space) ("ab" 5 #\x) ("ab" 7 #\x))"#
     );
-    // A call without a required keyword is refused as the function refuses it
+    // A call without a required keyword breaks the contract
     let missing = engine
         .run(r#"(require "checked") (keyed 1)"#.to_owned())
         .unwrap_err();
-    assert!(missing.to_string().contains("arity mismatch"), "{missing}");
+    assert!(missing.to_string().contains("the argument #:low is missing"), "{missing}");
 
     for (call, expected) in [
         ("(vector-at (vector 'a 'b) 2)", "argument 2 is"),
@@ -650,16 +650,32 @@ fn defined_contracts_still_check() {
 }
 
 // The types settle some violations that literal arguments alone don't
+const INLINED_CALLER: &str = r#"
+(require "through")
+(provide caller)
+(define (caller) (through "s"))
+"#;
+
 #[test]
 fn violations_the_types_settle_can_be_compile_errors() {
-    let mut engine = Engine::new();
+    // The call of `add` breaks its contract only where `through` is inlined
+    // into `caller`, so the pass that checks calls where they are written
+    // finds nothing
+    let mut engine = engine();
     engine.check_contracts_when_compiling(ContractChecking::Error);
-    engine.register_steel_module("defined".to_owned(), DEFINED.to_owned());
+    engine.register_steel_module(
+        "through".to_owned(),
+        r#"(require "checked")
+           (provide through)
+           (define (through x) (add x 1))"#
+            .to_owned(),
+    );
+    engine.register_steel_module("caller".to_owned(), INLINED_CALLER.to_owned());
     let error = engine
-        .run(r#"(require "defined")"#.to_owned())
-        .expect_err("the module has calls that always break a contract");
+        .run(r#"(require "caller")"#.to_owned())
+        .expect_err("the call always breaks a contract");
     assert!(
-        error.to_string().contains("always breaks the contract of"),
+        error.to_string().contains("always breaks the contract of add"),
         "{error}"
     );
 }
@@ -1125,29 +1141,21 @@ fn violations_point_at_calls_in_tail_position() {
 }
 
 const REASSIGNED: &str = r#"
-(provide old-count count-all)
+(provide old-count)
 (define (count-down n)
   (if (= n 0) 'done (count-down (- n 1))))
 (define old-count count-down)
 (set! count-down (lambda (n) (list 'replaced n)))
-
-(define/contract (count-all xs)
-  (->/c (non-empty-listof fixnum?) any/c)
-  (count-all (if (null? (cdr xs)) "end" (cdr xs))))
 "#;
 
 // A function that calls itself in tail position calls whatever its name
-// holds by then, like any other call of it. That includes the function a
-// `define/contract` puts in its place for a contract the compiler does not
-// write out, so the call is checked.
+// holds by then, like any other call of it
 #[test]
 fn a_tail_call_of_itself_finds_the_function_assigned_since() {
     let mut engine = Engine::new();
     engine.register_steel_module("reassigned".to_owned(), REASSIGNED.to_owned());
     engine.run(r#"(require "reassigned")"#.to_owned()).unwrap();
     assert_eq!(run(&mut engine, "(old-count 3)").to_string(), "(replaced 2)");
-    let checked = error_message_of(&mut engine, "(count-all (list 1 2))");
-    assert!(checked.contains(r#"argument 1 is "end""#), "{checked}");
 
     // Outside a module too
     let program = r#"
@@ -1919,5 +1927,427 @@ fn calls_outside_modules_are_reported() {
     assert_eq!(
         run(&mut engine, r#"(define (total x) x) (text)"#).to_string(),
         r#""numbers""#
+    );
+}
+
+const DOTTED: &str = r#"
+(provide (contract/out as-list (->/c list? any/c))
+         (contract/out as-pair (->/c improper-pair? any/c))
+         (contract/out of-numbers (->/c (listof fixnum?) any/c)))
+(define (as-list x) 'ran)
+(define (as-pair x) 'ran)
+(define (of-numbers x) 'ran)
+"#;
+
+const DOTTED_CALLER: &str = r#"
+(require "dotted")
+(provide not-a-list a-pair not-all-numbers)
+(define (not-a-list) (as-list '(1 . 2)))
+(define (a-pair) (as-pair '(1 . 2)))
+(define (not-all-numbers) (of-numbers '(1 2 . 3)))
+"#;
+
+// `'(1 . 2)` is a pair, not a list of two
+#[test]
+fn a_quoted_dotted_list_is_checked_as_the_pair_it_is() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("dotted".to_owned(), DOTTED.to_owned());
+    engine.register_steel_module("caller".to_owned(), DOTTED_CALLER.to_owned());
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("is (1 . 2), which list? refuses"), "{warnings:?}");
+    assert!(warnings[1].contains("which (listof fixnum?) refuses"), "{warnings:?}");
+
+    assert_eq!(run(&mut engine, "(a-pair)").to_string(), "ran");
+    assert_breaks_a_contract(&mut engine, "(not-a-list)");
+    assert_breaks_a_contract(&mut engine, "(not-all-numbers)");
+}
+
+fn contract_warnings(engine: &mut Engine) -> Vec<String> {
+    engine
+        .take_contract_warnings()
+        .into_iter()
+        .map(|x| x.message)
+        .collect()
+}
+
+// `reserved?` is too large to inline, so the test of `unreserved?` stays
+// `(not (reserved? d))` where it is inlined, and the compiler swaps the
+// branches of an `if` on a `not`.
+fn negated_module() -> String {
+    let arms: String = (1..30).map(|n| format!("[(= d {}) #t] ", n * 7)).collect();
+    format!(
+        r#"
+(provide (contract/out move (->/c unreserved? any/c)))
+(define (reserved? d) (cond {arms}[else #f]))
+(define (unreserved? d) (not (reserved? d)))
+(define (move d) (list 'moved d))
+"#
+    )
+}
+
+const NEGATED_CALLER: &str = r#"
+(require "negated")
+(provide moved)
+(define (moved x) (move x))
+"#;
+
+const NEGATED_USER: &str = r#"
+(require "caller")
+(provide fifth seventh)
+(define (fifth) (moved 5))
+(define (seventh) (moved 7))
+"#;
+
+#[test]
+fn a_check_on_a_negated_test_is_not_reported_as_always_failing() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("negated".to_owned(), negated_module());
+    engine.register_steel_module("caller".to_owned(), NEGATED_CALLER.to_owned());
+    engine.register_steel_module("user".to_owned(), NEGATED_USER.to_owned());
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    assert_eq!(
+        run(&mut engine, r#"(require "user") (fifth)"#).to_string(),
+        "(moved 5)"
+    );
+    assert_eq!(contract_warnings(&mut engine), Vec::<String>::new());
+    assert_breaks_a_contract(&mut engine, "(seventh)");
+}
+
+// A `begin` at the top level is not a module: its names can be defined
+// again, so the contract keeps the predicate it was made with.
+#[test]
+fn a_begin_at_the_top_level_is_not_a_module() {
+    let mut engine = Engine::new();
+    engine
+        .run(
+            r#"(begin (define (whole? x) (int? x))
+                      (define/contract (same x) (->/c whole? whole?) x))"#
+                .to_owned(),
+        )
+        .unwrap();
+    assert_eq!(run(&mut engine, "(same 1)").to_string(), "1");
+    engine.run("(define (whole? x) #t)".to_owned()).unwrap();
+    assert_breaks_a_contract(&mut engine, r#"(same "text")"#);
+}
+
+const LARGE_NUMBERS: &str = r#"
+(provide (contract/out under (->/c small? any/c)) half)
+(define (small? x) (< x 100000000000000000000000))
+(define (half x) (* x 1/2))
+(define (under x) 'ran)
+"#;
+
+const LARGE_NUMBER_CALLER: &str = r#"
+(require "large")
+(provide fine over)
+(define (fine) (under 5))
+(define (over) (under 1000000000000000000000000))
+"#;
+
+// A pure function is kept in the program as data, numbers of every kind included
+#[test]
+fn a_pure_function_can_hold_a_large_number_or_a_fraction() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("large".to_owned(), LARGE_NUMBERS.to_owned());
+    engine.register_steel_module("caller".to_owned(), LARGE_NUMBER_CALLER.to_owned());
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "caller")"#, None)
+        .unwrap();
+    assert!(program.contains("under##contracted"), "{program}");
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("which small? refuses"), "{warnings:?}");
+
+    let mut engine = Engine::new();
+    engine.register_steel_module("large".to_owned(), LARGE_NUMBERS.to_owned());
+    engine.register_steel_module("caller".to_owned(), LARGE_NUMBER_CALLER.to_owned());
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    assert_eq!(run(&mut engine, "(fine)").to_string(), "ran");
+    assert_breaks_a_contract(&mut engine, "(over)");
+}
+
+const COUNTED_CHECKS: &str = r#"
+(provide count-down checks-made)
+(define checks 0)
+(define (counted? x) (set! checks (+ checks 1)) (int? x))
+(define/contract (count-down n)
+  (->/c counted? any/c)
+  (if (= n 0) 'done (count-down (- n 1))))
+(define (checks-made) checks)
+"#;
+
+// A function's calls of itself are not checked, whether or not its contract
+// is one the compiler writes out: `counted?` changes something, so it is not.
+#[test]
+fn a_function_with_a_contract_calls_itself_unchecked() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("counted".to_owned(), COUNTED_CHECKS.to_owned());
+    assert_eq!(
+        run(&mut engine, r#"(require "counted") (list (count-down 10) (checks-made))"#).to_string(),
+        "(done 1)"
+    );
+    assert_breaks_a_contract(&mut engine, r#"(count-down "ten")"#);
+}
+
+#[test]
+fn the_rest_argument_is_numbered_after_the_optional_ones() {
+    let mut engine = Engine::new();
+    engine
+        .run(
+            r#"(define/contract (gather a [b 0] . others)
+                 (->i ([a int?]) ([b int?]) #:rest [others (listof int?)] any)
+                 (list a b others))
+               (define (unknown) (read (open-input-string "\"x\"")))"#
+                .to_owned(),
+        )
+        .unwrap();
+    let message = run(
+        &mut engine,
+        "(with-handler (lambda (e) (error-object-message e)) (gather 1 2 (unknown)))",
+    )
+    .to_string();
+    assert!(message.contains(r#"argument 3 is (\"x\")"#), "{message}");
+}
+
+// Two calls a macro writes have the place of the name it was given
+#[test]
+fn calls_at_the_same_place_that_break_a_contract_are_each_reported() {
+    let mut engine = engine();
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine
+        .emit_fully_expanded_ast_to_string(
+            r#"(require "checked")
+               (define-syntax both
+                 (syntax-rules () [(_ f) (list (f -1) (f -2))]))
+               (define (twice) (both positive))"#,
+            None,
+        )
+        .unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("argument 1 is -1"), "{warnings:?}");
+    assert!(warnings[1].contains("argument 1 is -2"), "{warnings:?}");
+}
+
+#[test]
+fn a_misspelt_setting_for_contract_checking_is_not_read_as_error() {
+    use crate::config::ConfigValue;
+    assert_eq!(ContractChecking::parse("wran"), None);
+    assert_eq!(ContractChecking::parse("error"), Some(ContractChecking::Error));
+    assert_eq!(ContractChecking::parse("1"), Some(ContractChecking::Error));
+    assert_eq!(ContractChecking::parse("off"), Some(ContractChecking::Off));
+}
+
+// A comparison with a string raises in the builtin, which is not what a
+// contract that refuses the value does
+#[test]
+fn a_comparison_contract_refuses_what_is_not_a_number() {
+    let mut engine = engine();
+    engine
+        .run(
+            r#"(require "checked")
+               (define (unknown) (read (open-input-string "\"x\"")))"#
+                .to_owned(),
+        )
+        .unwrap();
+    assert_breaks_a_contract(&mut engine, "(positive (unknown))");
+    let message = error_message(&mut engine, "(positive (unknown))");
+    assert!(message.contains("which (>/c 0) refuses"), "{message}");
+}
+
+const KEYWORDS: &str = r#"
+(provide (contract/out scaled (->i ([x number?] #:by [by number?]) [result number?])))
+(define (scaled x #:by by) (* x by))
+"#;
+
+#[test]
+fn a_call_without_a_keyword_it_has_to_give_breaks_the_contract() {
+    let mut engine = Engine::new();
+    engine.register_steel_module("keywords".to_owned(), KEYWORDS.to_owned());
+    engine.run(r#"(require "keywords")"#.to_owned()).unwrap();
+    assert_eq!(run(&mut engine, "(scaled 2 #:by 3)").to_string(), "6");
+    assert_breaks_a_contract(&mut engine, "(scaled 2)");
+    let message = run(
+        &mut engine,
+        "(with-handler (lambda (e) (error-object-message e)) (scaled 2))",
+    )
+    .to_string();
+    assert!(
+        message.contains("the argument #:by is missing, blaming the caller of scaled"),
+        "{message}"
+    );
+}
+
+// Each `let` calls a function of the module, which takes a step of what a
+// check may run. Running each one twice takes more steps than there are, and
+// the call is then not known to break the contract.
+#[test]
+fn a_predicate_with_nested_lets_is_run_once_through() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "nested".to_owned(),
+        r#"(provide (contract/out small (->/c below-ten? any/c)))
+           (define (next v) (+ v 1))
+           (define (below-ten? x) (< LETS 10))
+           (define (small x) x)"#
+            .replace("LETS", "(let ([v13 (let ([v12 (let ([v11 (let ([v10 (let ([v9 (let ([v8 (let ([v7 (let ([v6 (let ([v5 (let ([v4 (let ([v3 (let ([v2 (let ([v1 (let ([v0 x]) (next v0))]) (next v1))]) (next v2))]) (next v3))]) (next v4))]) (next v5))]) (next v6))]) (next v7))]) (next v8))]) (next v9))]) (next v10))]) (next v11))]) (next v12))]) (next v13))"),
+    );
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine
+        .run(
+            r#"(require "nested")
+               (define (over) (small 0))"#
+                .to_owned(),
+        )
+        .unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("argument 1 is 0"), "{warnings:?}");
+}
+
+// How deep the stack is where `program` raises
+fn frames_where_it_raises(program: &str) -> usize {
+    let mut engine = Engine::new();
+    let error = engine.run(program.to_owned()).unwrap_err();
+    let trace = error.stack_trace().as_ref().expect("a stack trace");
+    trace.trace().len()
+}
+
+// With `any` for the result there is nothing to do after the function
+// returns, so a loop through the contract does not grow the stack
+#[test]
+fn a_dependent_contract_with_any_result_calls_in_tail_position() {
+    let looping = |contract: &str| {
+        format!(
+            r#"(define even-steps #f)
+               (define odd-steps #f)
+               (define contract {contract})
+               (set! even-steps
+                     (bind/c contract (lambda (n) (if (= n 0) (error "done") (odd-steps (- n 1)))) 'even-steps))
+               (set! odd-steps
+                     (bind/c contract (lambda (n) (if (= n 0) (error "done") (even-steps (- n 1)))) 'odd-steps))
+               (even-steps (read (open-input-string "300")))"#
+        )
+    };
+    let direct = frames_where_it_raises(&looping("(->i ([n int?]) any)"));
+    assert!(direct < 50, "{direct} frames");
+    // An optional argument takes the path that collects the arguments
+    let general = frames_where_it_raises(&looping("(->i ([n int?]) ([m int?]) any)"));
+    assert!(general < 50, "{general} frames");
+    let checked = frames_where_it_raises(&looping("(->i ([n int?]) [result any/c])"));
+    assert!(checked > 300, "{checked} frames");
+}
+
+#[test]
+fn a_call_in_a_later_program_is_checked_by_the_name_it_was_required_under() {
+    let mut engine = engine();
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine.run(r#"(require "checked")"#.to_owned()).unwrap();
+    assert!(contract_warnings(&mut engine).is_empty());
+
+    engine.run(r#"(define (wrong) (add 1 "two"))"#.to_owned()).unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(r#"argument 2 is "two""#), "{warnings:?}");
+
+    // A program that uses no contract leaves the name as it was
+    engine.run("(define unrelated 5)".to_owned()).unwrap();
+    engine.run(r#"(define (wrong-again) (add 1 "two"))"#.to_owned()).unwrap();
+    assert_eq!(contract_warnings(&mut engine).len(), 1);
+
+    // Defined again, the name is no longer the module's function
+    engine.run("(define (add a b) (list a b))".to_owned()).unwrap();
+    assert_eq!(run(&mut engine, r#"(add 1 "two")"#).to_string(), r#"(1 "two")"#);
+    assert!(contract_warnings(&mut engine).is_empty());
+}
+
+#[test]
+fn a_call_by_a_prefixed_name_in_a_module_is_checked() {
+    let mut engine = engine();
+    engine.register_steel_module(
+        "prefixed".to_owned(),
+        r#"(require (prefix-in c: "checked"))
+           (provide fine wrong)
+           (define (fine) (c:add 1 2))
+           (define (wrong) (c:add 1 "two"))"#
+            .to_owned(),
+    );
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    let program = engine
+        .emit_fully_expanded_ast_to_string(r#"(require "prefixed")"#, None)
+        .unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(r#"argument 2 is "two""#), "{warnings:?}");
+    // The arguments are known to pass, so the call makes no check of them
+    let fine = definition(&program, "fine");
+    assert!(!fine.contains("#%contract-violation"), "{fine}");
+
+    let mut engine = self::engine();
+    engine.register_steel_module(
+        "prefixed".to_owned(),
+        r#"(require (prefix-in c: "checked"))
+           (provide wrong)
+           (define (wrong) (c:add 1 (read (open-input-string "\"two\""))))"#
+            .to_owned(),
+    );
+    engine.run(r#"(require "prefixed")"#.to_owned()).unwrap();
+    assert_breaks_a_contract(&mut engine, "(wrong)");
+}
+
+// A function that uses no variable of the one it is written in is moved out
+// of it before contracts are written out. Either way it is part of the
+// function, which calls itself without its checks.
+#[test]
+fn a_function_inside_a_contracted_one_calls_it_unchecked_wherever_it_ends_up() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "inside".to_owned(),
+        r#"(provide moved kept)
+           (define/contract (moved x)
+             (->/c int? any/c)
+             (if (int? x) (lambda (y) (moved y)) 'unchecked))
+           (define/contract (kept x)
+             (->/c int? any/c)
+             (if (int? x) (lambda (y) (kept (if (int? x) y x))) 'unchecked))"#
+            .to_owned(),
+    );
+    engine.run(r#"(require "inside")"#.to_owned()).unwrap();
+    assert_eq!(run(&mut engine, r#"((kept 1) "s")"#).to_string(), "unchecked");
+    assert_eq!(run(&mut engine, r#"((moved 1) "s")"#).to_string(), "unchecked");
+    assert_breaks_a_contract(&mut engine, r#"(moved "s")"#);
+}
+
+#[test]
+fn a_function_contract_with_no_parts_is_a_syntax_error() {
+    let error = Engine::new().run("(->/c)".to_owned()).unwrap_err();
+    assert!(error.to_string().contains("->/c: expected the contract of the result"), "{error}");
+}
+
+// `through` is inlined into `caller`, where its call of `add` always breaks
+// the contract. The call in `through` itself does not.
+#[test]
+fn a_violation_found_after_inlining_is_reported_where_it_was_inlined() {
+    let mut engine = engine();
+    engine.register_steel_module(
+        "through".to_owned(),
+        r#"(require "checked")
+           (provide through)
+           (define (through x) (add x 1))"#
+            .to_owned(),
+    );
+    engine.register_steel_module("caller".to_owned(), INLINED_CALLER.to_owned());
+    engine.check_contracts_when_compiling(ContractChecking::Collect);
+    engine.run(r#"(require "caller")"#.to_owned()).unwrap();
+    let warnings = contract_warnings(&mut engine);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("a call made from here always breaks the contract of add"),
+        "{warnings:?}"
     );
 }

@@ -1,5 +1,3 @@
-//! The `steel` command line, parsed with lexopt
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -137,7 +135,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("completions", "", "Generate shell completions", "Usage: steel completions <SHELL>\n\nShells: bash, zsh, fish\n"),
 ];
 
-pub(crate) fn help() -> String {
+pub(crate) fn help_text() -> String {
     let commands: String = COMMANDS
         .iter()
         .map(|(name, alias, summary, _)| match *alias {
@@ -229,14 +227,14 @@ impl From<lexopt::Error> for CliExit {
     }
 }
 
-fn string(value: OsString) -> Result<String, CliExit> {
+fn unicode_argument(value: OsString) -> Result<String, CliExit> {
     value
         .into_string()
         .map_err(|x| CliExit::Error(format!("argument is not valid unicode: {:?}", x)))
 }
 
-fn boolean(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, CliExit> {
-    let value = string(parser.value()?)?;
+fn boolean_value(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, CliExit> {
+    let value = unicode_argument(parser.value()?)?;
     match value.as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -249,7 +247,7 @@ fn boolean(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, CliExit> {
 fn command_help(name: &str) -> String {
     match COMMANDS.iter().find(|(command, ..)| *command == name) {
         Some((_, _, summary, rest)) => format!("{summary}\n\n{rest}"),
-        None => help(),
+        None => help_text(),
     }
 }
 
@@ -290,19 +288,22 @@ impl SteelCliArgs {
                 arguments: Vec::new(),
             });
         };
-        let first = string(first)?;
+        let first = unicode_argument(first)?;
 
         match first.as_str() {
-            "-h" | "--help" => return Err(CliExit::Help(help())),
+            "-h" | "--help" => return Err(CliExit::Help(help_text())),
             "-V" | "--version" => return Err(CliExit::Version),
             _ => {}
         }
 
         let Some(command) = command_name(&first) else {
+            if first.starts_with('-') && first != "-" {
+                return Err(CliExit::Error(format!("unknown option `{first}`")));
+            }
             return Ok(SteelCliArgs {
                 action: None,
                 default_file: Some(PathBuf::from(first)),
-                arguments: args.map(string).collect::<Result<_, _>>()?,
+                arguments: args.map(unicode_argument).collect::<Result<_, _>>()?,
             });
         };
 
@@ -332,7 +333,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                 return Err(exit);
             }
             match arg {
-                Value(v) if value.is_none() => value = Some(string(v)?),
+                Value(v) if value.is_none() => value = Some(unicode_argument(v)?),
                 arg => return Err(arg.unexpected().into()),
             }
         }
@@ -391,9 +392,9 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                     return Err(exit);
                 }
                 match arg {
-                    Long("expanded") => expanded = Some(boolean(parser, "expanded")?),
-                    Long("pretty") => pretty = Some(boolean(parser, "pretty")?),
-                    Long("require") => require = Some(boolean(parser, "require")?),
+                    Long("expanded") => expanded = Some(boolean_value(parser, "expanded")?),
+                    Long("pretty") => pretty = Some(boolean_value(parser, "pretty")?),
+                    Long("require") => require = Some(boolean_value(parser, "require")?),
                     Value(v) if default_file.is_none() => default_file = Some(PathBuf::from(v)),
                     arg => return Err(arg.unexpected().into()),
                 }
@@ -418,7 +419,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                     arg => return Err(arg.unexpected().into()),
                 }
                 for raw in parser.raw_args()? {
-                    arguments.push(string(raw)?);
+                    arguments.push(unicode_argument(raw)?);
                 }
             }
             SteelSubcommand::Interactive {
@@ -439,7 +440,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                 match arg {
                     Long("all") => all = true,
                     Long("first") => first = true,
-                    Short('b') | Long("break") => breaks.push(string(parser.value()?)?),
+                    Short('b') | Long("break") => breaks.push(unicode_argument(parser.value()?)?),
                     Value(v) => {
                         file = Some(PathBuf::from(v));
                         break;
@@ -454,7 +455,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
             };
             let arguments = parser
                 .raw_args()?
-                .map(string)
+                .map(unicode_argument)
                 .collect::<Result<_, _>>()?;
             SteelSubcommand::Debug {
                 file,
@@ -474,7 +475,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                 }
                 match arg {
                     Long("rate") => {
-                        let value = string(parser.value()?)?;
+                        let value = unicode_argument(parser.value()?)?;
                         rate = value.parse().map_err(|_| {
                             CliExit::Error(format!("--rate: expected bytes, found {value}"))
                         })?;
@@ -494,7 +495,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
             };
             let arguments = parser
                 .raw_args()?
-                .map(string)
+                .map(unicode_argument)
                 .collect::<Result<_, _>>()?;
             SteelSubcommand::Heap {
                 file,
@@ -515,7 +516,7 @@ fn parse_command(command: &'static str, parser: &mut lexopt::Parser) -> Result<S
                         doc.output_path = Some(parser.value()?.into())
                     }
                     Short('t') | Long("output-type") => {
-                        doc.output_type = Some(match string(parser.value()?)?.as_str() {
+                        doc.output_type = Some(match unicode_argument(parser.value()?)?.as_str() {
                             "html" => OutputType::Html,
                             "markdown" => OutputType::Markdown,
                             other => {
@@ -591,12 +592,14 @@ mod tests {
 
     #[test]
     fn help_version_and_errors() {
-        assert!(matches!(parse("--help"), Err(CliExit::Help(h)) if h == help()));
+        assert!(matches!(parse("--help"), Err(CliExit::Help(h)) if h == help_text()));
         assert!(matches!(parse("-V"), Err(CliExit::Version)));
         assert!(matches!(parse("ast --help"), Err(CliExit::Help(h)) if h.contains("--pretty")));
         assert!(matches!(parse("ast --pretty nope"), Err(CliExit::Error(e)) if e.contains("possible values")));
         assert!(matches!(parse("compile"), Err(CliExit::Error(_))));
         assert!(matches!(parse("doc --nope"), Err(CliExit::Error(_))));
         assert!(matches!(parse("completions powershell"), Err(CliExit::Error(_))));
+        assert!(matches!(parse("--bogus"), Err(CliExit::Error(e)) if e.contains("--bogus")));
+        assert!(matches!(parse("- x"), Ok(args) if args.default_file == Some(PathBuf::from("-"))));
     }
 }
