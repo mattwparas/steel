@@ -69,13 +69,26 @@
 ;; `(read port)`, and when a port made by `make-input-port` has run out of what it was given,
 ;; its `read-in` asked for more until `read` can finish
 (define (#%refilling port read)
-  (let loop ()
-    (let ([result (read port)])
-      (if (and (would-block-object? result) (#%custom-port? port))
-          (begin
-            (#%custom-refill! port)
-            (loop))
-          result))))
+  (#%refilled port read (read port)))
+
+;; The same, given `result`, what `(read port)` just returned
+(define (#%refilled port read result)
+  (if (and (would-block-object? result) (#%custom-port? port))
+      (begin
+        (#%custom-refill! port)
+        (#%refilled port read (read port)))
+      result))
+
+;; `(#%refilling port read)` for a `read` that mostly returns what `usual?`
+;; accepts. One that does is returned at once, with `read` called where this
+;; is written and not through a function.
+(define-syntax reading-usually
+  (syntax-rules ()
+    [(_ usual? port read)
+     (let ([result (read port)])
+       (if (usual? result)
+           result
+           (#%refilled port read result)))]))
 
 ;; Reads into `buf` from `start` to `end` from a port made by `make-input-port`, asking `read-in`
 ;; for more until it has them all or reaches the end of the input, as Racket's `read-bytes!`
@@ -348,7 +361,7 @@
 (define read-line*
   (case-lambda
     [() (read-line* (current-input-port))]
-    [(port) (#%refilling port #%read-line*)]
+    [(port) (reading-usually string? port #%read-line*)]
     [(port max) (#%refilling port (lambda (port) (#%read-line-limited* port max)))]))
 
 ;;@doc
@@ -358,7 +371,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-byte
-  (input-port-case port (#%refilling port #%read-byte)))
+  (input-port-case port (reading-usually int? port #%read-byte)))
 
 ;;@doc
 ;; Alias of `read-byte`.
@@ -371,7 +384,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define peek-byte
-  (input-port-case port (#%refilling port #%peek-byte)))
+  (input-port-case port (reading-usually int? port #%peek-byte)))
 
 ;;@doc
 ;; Alias of `peek-byte`.
@@ -482,7 +495,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define read-char
-  (input-port-case port (#%refilling port #%read-char)))
+  (input-port-case port (reading-usually char? port #%read-char)))
 
 ;;@doc
 ;; Peeks the next character from an input port.
@@ -491,7 +504,7 @@
 ;;
 ;; * port : input-port? = (current-input-port)
 (define peek-char
-  (input-port-case port (#%refilling port #%peek-char)))
+  (input-port-case port (reading-usually char? port #%peek-char)))
 
 ;;@doc
 ;; Calls the given *proc* with the *port*.

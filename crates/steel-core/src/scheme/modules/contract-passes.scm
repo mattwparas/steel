@@ -977,17 +977,32 @@
            inner))]
     [_ inner]))
 
-;; `stx` with each reference to the binding `defined` names made `to`
+;; Whether `stx` refers to the binding one of `defined` names. A name can be
+;; defined more than once: a module that defines a name of the prelude has
+;; the definition that imports it too, and a reference can be to either.
+(define (refers-to-one-of? stx defined)
+  (and (pair? defined) (or (same-binding? stx (car defined)) (refers-to-one-of? stx (cdr defined)))))
+
+;; `stx` with each reference to a binding `defined` names made `to`
 (define (rename-references stx defined to)
   (cond
-    [(and (identifier? stx) (same-binding? stx defined)) (named-at stx to)]
+    [(and (identifier? stx) (refers-to-one-of? stx defined)) (named-at stx to)]
     [else (map-subforms (lambda (form) (rename-references form defined to)) stx)]))
 
 (define (refers-to? stx defined)
   (match-syntax stx
     [(list 'quote _) #f]
     [(list parts ...) (and (not (all? (lambda (part) (not (refers-to? part defined))) parts)) #t)]
-    [_ (and (identifier? stx) (same-binding? stx defined) #t)]))
+    [_ (and (identifier? stx) (refers-to-one-of? stx defined) #t)]))
+
+;; The name in each of `forms` that defines `name`
+(define (definitions-naming name forms)
+  (filter (lambda (x) x)
+          (map (lambda (form)
+                 (match-syntax form
+                   [(list 'define defined _) (and (equal? (identifier-name defined) name) defined)]
+                   [_ #f]))
+               forms)))
 
 ;; `forms` with what `replace` makes of it in place of the last form that
 ;; `found?` holds for and that comes before `position`, or #f without one
@@ -1038,7 +1053,8 @@
                                  [else (find (- index 1))])))])
        (and definition
             (let* ([raw (name-with-suffix own raw-suffix)]
-                   [defined (cadr (syntax-e definition))]
+                   [defined-here (cadr (syntax-e definition))]
+                   [defined (definitions-naming own forms)]
                    [function (caddr (syntax-e definition))]
                    [record (written-record bind
                                            own
@@ -1058,7 +1074,7 @@
                                (lambda (form)
                                  (rebuild form
                                           (list (car (syntax-e form))
-                                                (named-at defined raw)
+                                                (named-at defined-here raw)
                                                 (rename-references function defined raw)))))])
                 (set-box! renamed (cons (list defined raw function) (unbox renamed)))
                 (cons (append (take with-raw position) definitions (drop with-raw (+ position 1)))

@@ -2351,3 +2351,21 @@ fn a_violation_found_after_inlining_is_reported_where_it_was_inlined() {
         "{warnings:?}"
     );
 }
+
+// A module that defines a name of the prelude has the definition that
+// imports it as well as its own. The function's use of its own name in the
+// contract's `bind/c` has to be found whichever one it refers to.
+#[test]
+fn a_contracted_function_can_have_the_name_of_a_prelude_function() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "shadowing".to_owned(),
+        r#"(provide sum length)
+           (define/contract (sum . xs) (->*/c () #:rest (listof int?) int?) (apply + xs))
+           (define/contract (length x) (->/c int? int?) (if (= x 0) 0 (+ 1 (length (- x 1)))))"#
+            .to_owned(),
+    );
+    engine.run(r#"(require "shadowing")"#.to_owned()).unwrap();
+    assert_eq!(run(&mut engine, "(list (sum 1 2) (length 3))").to_string(), "(3 3)");
+    assert_breaks_a_contract(&mut engine, r#"(sum 1 "two")"#);
+}

@@ -551,20 +551,163 @@ pub(crate) fn lock_jit_for_interpreter(
 
 steel_parser::process_state! {
     #[state(Runtime)]
-    static BACKGROUND_QUEUE: std::sync::OnceLock<crossbeam_channel::Sender<QueuedJob>> =
+    static BACKGROUND_QUEUE: std::sync::OnceLock<crossbeam_channel::Sender<Request>> =
         std::sync::OnceLock::new();
+    #[state(Runtime)]
+    // Compiles queued and not started
+    static WAITING_BACKGROUND_JOBS: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
 }
 
-fn background_queue() -> &'static crossbeam_channel::Sender<QueuedJob> {
+// What the worker is sent
+enum Request {
+    Compile(QueuedJob),
+    // The interpreter called the function with this body, by the address of
+    // the body
+    Wanted(usize),
+}
+
+// The compiles the worker has been sent and has not run. They run in the
+// order they were queued, which is the order the functions were defined in,
+// except that one the interpreter calls goes first. Either way a function is
+// compiled after the functions it refers to that were queued before it: the
+// calls it makes to a function compiled before it are direct ones.
+#[derive(Default)]
+struct WaitingCompiles {
+    // By the order they were queued in
+    queued: std::collections::BTreeMap<u64, QueuedJob>,
+    // Where each one is in `queued`, by the address of the function's body
+    place_of: std::collections::HashMap<usize, u64>,
+    queued_so_far: u64,
+    // The bodies the interpreter called, latest last. The latest is served
+    // first: starting up calls most of the prelude once, and what was called
+    // last is what is running now.
+    wanted: Vec<usize>,
+    // What to run next, in order
+    planned: std::collections::VecDeque<QueuedJob>,
+}
+
+fn body_address(lambda: &ByteCodeLambda) -> usize {
+    lambda.body_exp.as_ptr() as usize
+}
+
+impl WaitingCompiles {
+    fn take_requests(&mut self, receiver: &crossbeam_channel::Receiver<Request>) {
+        while let Ok(request) = receiver.try_recv() {
+            self.add(request);
+        }
+    }
+
+    fn add(&mut self, request: Request) {
+        match request {
+            Request::Compile(queued) => {
+                let place = self.queued_so_far;
+                self.queued_so_far += 1;
+                self.place_of.insert(body_address(&queued.lambda), place);
+                self.queued.insert(place, queued);
+            }
+            Request::Wanted(body) => {
+                if self.place_of.contains_key(&body) {
+                    self.wanted.push(body);
+                }
+            }
+        }
+    }
+
+    // The places of `first` and of the compiles queued before it that it
+    // refers to, and that those refer to
+    fn needed_for(&self, first: u64) -> std::collections::BTreeSet<u64> {
+        let mut needed = std::collections::BTreeSet::new();
+        needed.insert(first);
+        let mut to_visit = vec![first];
+        while let Some(place) = to_visit.pop() {
+            for (_, value) in &self.queued[&place].job.globals.values {
+                let SteelVal::Closure(function) = value else {
+                    continue;
+                };
+                match self.place_of.get(&body_address(function)) {
+                    Some(before) if *before < first && needed.insert(*before) => {
+                        to_visit.push(*before)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        needed
+    }
+
+    fn take(&mut self, place: u64) -> Option<QueuedJob> {
+        let queued = self.queued.remove(&place)?;
+        self.place_of.remove(&body_address(&queued.lambda));
+        Some(queued)
+    }
+
+    fn next(&mut self) -> Option<QueuedJob> {
+        while self.planned.is_empty() {
+            let place = match self.wanted.pop() {
+                // Not there once it has been compiled
+                Some(body) => match self.place_of.get(&body) {
+                    Some(place) => *place,
+                    None => continue,
+                },
+                None => *self.queued.keys().next()?,
+            };
+            for place in self.needed_for(place) {
+                let queued = self.take(place);
+                self.planned.extend(queued);
+            }
+        }
+        self.planned.pop_front()
+    }
+}
+
+steel_parser::process_state! {
+    #[state(Runtime)]
+    thread_local! {
+        // The bodies this thread last asked to have compiled, so that a
+        // function that stays interpreted is not asked for on every call
+        static ASKED_FOR: core::cell::RefCell<[usize; 256]> = const { core::cell::RefCell::new([0; 256]) };
+    }
+}
+
+/// Has `lambda`, which the interpreter is about to run, compiled ahead of the
+/// functions nothing has called yet.
+#[cold]
+pub(crate) fn compile_wanted(lambda: &ByteCodeLambda) {
+    let body = body_address(lambda);
+    let slot = (body >> 4) & 255;
+    let asked = ASKED_FOR.with(|asked| core::mem::replace(&mut asked.borrow_mut()[slot], body) == body);
+    if asked {
+        return;
+    }
+    if let Some(queue) = BACKGROUND_QUEUE.get() {
+        let _ = queue.send(Request::Wanted(body));
+    }
+}
+
+fn background_queue() -> &'static crossbeam_channel::Sender<Request> {
     BACKGROUND_QUEUE.get_or_init(|| {
-        let (sender, receiver) = crossbeam_channel::unbounded::<QueuedJob>();
+        let (sender, receiver) = crossbeam_channel::unbounded::<Request>();
         std::thread::Builder::new()
             .name("steel-jit".to_string())
             // Translation recurses over the bytecode; the main thread gets a
             // large stack for the same reason.
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
-                for mut queued in receiver {
+                let mut waiting = WaitingCompiles::default();
+                loop {
+                    waiting.take_requests(&receiver);
+                    let mut queued = match waiting.next() {
+                        Some(queued) => queued,
+                        None => match receiver.recv() {
+                            Ok(request) => {
+                                waiting.add(request);
+                                continue;
+                            }
+                            Err(_) => break,
+                        },
+                    };
+                    WAITING_BACKGROUND_JOBS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                     let _memory_tag =
                         crate::memory_profile::tag("<jit>", crate::memory_profile::JIT);
                     // A panic in one compile must not take the worker (and every
@@ -617,14 +760,16 @@ fn queue_background_job(job: BackgroundJob, lambda: Gc<ByteCodeLambda>, in_use: 
         returns,
         leaks: Vec::new(),
     };
-    if background_queue().send(queued).is_err() {
+    WAITING_BACKGROUND_JOBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if background_queue().send(Request::Compile(queued)).is_err() {
+        WAITING_BACKGROUND_JOBS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         BACKGROUND_OUTSTANDING.with(|n| n.set(n.get() - 1));
     }
 }
 
 /// Compiles waiting for the background worker
 pub(crate) fn queued_background_jobs() -> usize {
-    BACKGROUND_QUEUE.get().map_or(0, |queue| queue.len())
+    WAITING_BACKGROUND_JOBS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -1092,3 +1237,79 @@ pub use numeric::*;
 pub use primitive_calls::*;
 pub use refcount::*;
 pub use tail_calls::*;
+
+#[cfg(test)]
+mod waiting_compiles_tests {
+    use super::*;
+    use crate::core::instructions::{u24, DenseInstruction};
+
+    fn function() -> Gc<ByteCodeLambda> {
+        let body = vec![DenseInstruction::new(OpCode::VOID, u24::from_u32(0))];
+        Gc::new(ByteCodeLambda::main(body))
+    }
+
+    fn compile_of(lambda: &Gc<ByteCodeLambda>, refers_to: &[&Gc<ByteCodeLambda>]) -> Request {
+        let values = (refers_to.iter().enumerate())
+            .map(|(index, function)| (index, SteelVal::Closure(Gc::clone(function))))
+            .collect();
+        Request::Compile(QueuedJob {
+            job: BackgroundJob {
+                name: String::new(),
+                arity: 0,
+                maybe_index: None,
+                fn_ptr_name: None,
+                globals: SparseGlobals { len: refers_to.len(), values },
+                constants: crate::compiler::constants::ConstantMap::new(),
+                closed_globals: Default::default(),
+                jit: std::sync::Weak::new(),
+                environment: std::sync::Weak::new(),
+                self_slot: false,
+            },
+            lambda: Gc::clone(lambda),
+            in_use: InUse::WhileHeld,
+            returns: crossbeam_channel::unbounded().0,
+            leaks: Vec::new(),
+        })
+    }
+
+    fn next_of(waiting: &mut WaitingCompiles, functions: &[&Gc<ByteCodeLambda>]) -> Option<usize> {
+        let next = waiting.next()?;
+        functions.iter().position(|function| Gc::ptr_eq(function, &next.lambda))
+    }
+
+    // Defined in this order: `first`, `second` (calls `first`), `third`,
+    // `fourth` (calls `second` and `fifth`), `fifth`
+    #[test]
+    fn a_called_function_goes_first_after_the_earlier_ones_it_refers_to() {
+        let (first, second, third, fourth, fifth) =
+            (function(), function(), function(), function(), function());
+        let all = [&first, &second, &third, &fourth, &fifth];
+        let mut waiting = WaitingCompiles::default();
+        waiting.add(compile_of(&first, &[]));
+        waiting.add(compile_of(&second, &[&first]));
+        waiting.add(compile_of(&third, &[]));
+        waiting.add(compile_of(&fourth, &[&second, &fifth]));
+        waiting.add(compile_of(&fifth, &[]));
+
+        waiting.add(Request::Wanted(body_address(&fourth)));
+        let order: Vec<_> = core::iter::from_fn(|| next_of(&mut waiting, &all)).collect();
+        // `fifth` was defined after `fourth`, so it is not compiled before it
+        assert_eq!(order, [0, 1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn the_function_called_last_is_compiled_first() {
+        let (first, second, third) = (function(), function(), function());
+        let all = [&first, &second, &third];
+        let mut waiting = WaitingCompiles::default();
+        for function in all {
+            waiting.add(compile_of(function, &[]));
+        }
+        waiting.add(Request::Wanted(body_address(&second)));
+        waiting.add(Request::Wanted(body_address(&third)));
+        // One nothing is waiting for is ignored
+        waiting.add(Request::Wanted(1));
+        let order: Vec<_> = core::iter::from_fn(|| next_of(&mut waiting, &all)).collect();
+        assert_eq!(order, [2, 1, 0]);
+    }
+}

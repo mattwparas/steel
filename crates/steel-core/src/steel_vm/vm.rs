@@ -6102,6 +6102,7 @@ impl<'a> VmCore<'a> {
         payload_size: usize,
     ) -> Result<()> {
         self.cut_sequence();
+        Self::note_call_of(&closure);
 
         let mut new_arity = payload_size;
 
@@ -6507,12 +6508,23 @@ impl<'a> VmCore<'a> {
     }
 
     // // #[inline(always)]
+    // Called where the interpreter is about to run `closure`. One with no
+    // compiled code yet is compiled ahead of the functions nothing has called.
+    #[inline(always)]
+    fn note_call_of(closure: &ByteCodeLambda) {
+        #[cfg(feature = "jit2")]
+        if closure.super_instructions().is_none() {
+            jit::compile_wanted(closure);
+        }
+    }
+
     pub(crate) fn handle_function_call_closure(
         &mut self,
         closure: Gc<ByteCodeLambda>,
         payload_size: usize,
     ) -> Result<()> {
         self.cut_sequence();
+        Self::note_call_of(&closure);
 
         #[cfg(feature = "jit")]
         {
@@ -6550,6 +6562,7 @@ impl<'a> VmCore<'a> {
         closure: Gc<ByteCodeLambda>,
         payload_size: usize,
     ) -> Result<()> {
+        Self::note_call_of(&closure);
         self.adjust_stack_for_multi_arity(&closure, payload_size, &mut 0)?;
         self.sp = self.thread.stack.len() - closure.arity();
 
@@ -6593,6 +6606,7 @@ impl<'a> VmCore<'a> {
         &mut self,
         closure: Gc<ByteCodeLambda>,
     ) -> Result<()> {
+        Self::note_call_of(&closure);
         self.sp = self.thread.stack.len() - closure.arity();
 
         #[cfg(not(feature = "rooted-instructions"))]
