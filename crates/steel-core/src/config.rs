@@ -224,6 +224,8 @@ steel_config! {
     jit_stack_budget: Option<usize> = None, "STEEL_JIT_STACK_BUDGET";
     /// Self-recursive calls that push no vm frame.
     jit_frameless: bool = true, "STEEL_JIT_FRAMELESS";
+    /// Let a frameless copy use `car`, `cdr`, `cons` and `null?`.
+    jit_frameless_lists: bool = true, "STEEL_JIT_FRAMELESS_LISTS";
     /// Direct calls to global closures proven never `set!`.
     jit_callglobal_direct: bool = true, "STEEL_JIT_CALLGLOBAL_DIRECT";
     /// Direct (address baked) global tail calls.

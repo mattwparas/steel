@@ -369,6 +369,38 @@ fn functions_that_tail_call_each_other_are_merged() {
     }
 }
 
+// `case` calls a primitive by the standard library's name for it. Compiled
+// code calls that directly, and has to answer as the interpreter does.
+#[test]
+fn case_answers_the_same_once_compiled() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "case-check/kinds".to_string(),
+        r##"
+        (provide kinds)
+        (define (kind x)
+          (list (case x
+                  [(#\a #\e #\i #\o #\u) 'vowel]
+                  [(1 2 3) 'small]
+                  [(alpha beta) 'greek]
+                  [else 'other])))
+        (define (kinds l) (map kind l))
+        "##
+        .to_string(),
+    );
+    let program = r##"
+    (require "case-check/kinds")
+    (define inputs (list #\a #\z 2 9 'beta 'gamma "a" '()))
+    (define before (kinds inputs))
+    (#%jit-drain)
+    (list before (equal? before (kinds inputs)))
+    "##;
+    assert_eq!(
+        run(&mut engine, program).unwrap().to_string(),
+        "(((vowel) (other) (small) (other) (greek) (other) (other) (other)) #true)"
+    );
+}
+
 #[test]
 fn unused_lets() {
     let mut engine = Engine::new();

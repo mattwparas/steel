@@ -1003,7 +1003,14 @@ fn frameless_eligible(stmts: &[DenseInstruction], function_index: Option<usize>)
         return false;
     };
     let mut calls_self = false;
-    let ok = stmts.iter().all(|ins| match ins.op_code {
+    let lists = crate::config::config().jit_frameless_lists;
+    // The list primitives are an opcode and the `FUNC` that applies it
+    let list_primitive = |op: OpCode| {
+        lists && matches!(op, OpCode::CAR | OpCode::CDR | OpCode::CONS | OpCode::NULL)
+    };
+    let ok = stmts.iter().enumerate().all(|(i, ins)| match ins.op_code {
+        op if list_primitive(op) => true,
+        OpCode::FUNC | OpCode::TAILCALL if i > 0 && list_primitive(stmts[i - 1].op_code) => true,
         OpCode::READLOCAL
         | OpCode::READLOCAL0
         | OpCode::READLOCAL1
@@ -8399,6 +8406,18 @@ impl FunctionTranslator<'_> {
     }
 
     fn call_global_impl(&mut self, payload: usize) {
+        // A closed global that holds a plain primitive, like the standard
+        // library's name for one that a macro refers to, is called the way
+        // `CALLPRIMITIVE` calls it
+        if self.global_is_closed(payload)
+            && matches!(self._globals.get(payload), Some(SteelVal::FuncV(_)))
+        {
+            let arity = self.instructions[self.ip + 1].payload_size.to_usize();
+            if CallPrimitiveDefinitions::arity_to_name(arity).is_some() {
+                return self.lower_call_primitive(payload);
+            }
+        }
+
         // First - find the index that we have to lookup.
         let function_index = payload;
         self.ip += 1;
