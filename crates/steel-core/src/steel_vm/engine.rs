@@ -1857,7 +1857,7 @@ impl Engine {
         &mut self,
         exprs: E,
     ) -> Result<Vec<SteelVal>> {
-        #[cfg(feature = "biased")]
+        #[cfg(all(feature = "biased", feature = "sync"))]
         QueueHandle::register_thread();
 
         let program = self.with_sources_guard(|| {
