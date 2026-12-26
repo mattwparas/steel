@@ -84,7 +84,7 @@
 (assert-equal! 7/12 (+ 1/4 1/3))
 (assert-equal! 120.0 (+ 1e2 2e1))
 ;; Float + Rational is promoted to Float.
-(assert-equal! (/ 7.0 12.0) (+ 0.25 1/3))
+(assert-equal! 0.5833333333333333 (+ 0.25 1/3))
 (assert-equal! 9223372036854775808 (+ 9223372036854775808))
 (assert-equal! 18446744073709551616 (+ 9223372036854775808 9223372036854775808))
 (assert-equal! 27670116110564327424 (+ 9223372036854775808 9223372036854775808 9223372036854775808))
@@ -135,6 +135,19 @@
 (assert-equal! -1/2147483649 (/ 1 -2147483649))
 (assert-equal! -1/2147483648 (/ 1 -2147483648))
 (assert-equal! 1 (/ -2147483648 -2147483648))
+;; Floats are divided directly, and not multiplied by the rounded reciprocal
+(assert-equal! 1.0 (/ 49.0 49.0))
+(assert-equal! 1.0 (/ 49.0 49))
+(assert-equal! 1.0 (/ 49 49.0))
+(assert-equal! 1.6666666666666667 (/ 5.0 3))
+(assert-equal! 0.006802721088435374 (/ 1/3 49.0))
+(assert-equal! 1.0 (/ 1e-310 1e-310))
+;; Associates to the left
+(assert-equal! 1e-100 (/ 1e300 1e200 1e200))
+(assert-equal! 1/300000000000000000000 (/ 1 3 10000000000 10000000000))
+;; Rational divided by an integer that is too large for a small rational
+(assert-equal! 1/30000000000 (/ 1/3 10000000000))
+(assert-equal! 1/150000000000000000000 (* 2/3 1/100000000000000000000))
 
 ;; Comparisons
 (assert! (< -10 9223372036854775808))
