@@ -179,132 +179,61 @@ mod list_drop_handler {
 
     use crate::rvals::cycles::{drop_impls::DROP_BUFFER, IterativeDropHandler};
 
-    impl
-        DropHandler<
-            im_lists::list::GenericList<SteelVal, PointerType, LIST_SIZE, GROWTH_RATE, Self>,
-        > for ListDropHandler
-    {
+    type DroppedList =
+        im_lists::list::GenericList<SteelVal, PointerType, LIST_SIZE, GROWTH_RATE, ListDropHandler>;
+
+    // Empties a list nothing else holds. The values that may hold others in
+    // turn go on `waiting` to be dropped from there, and the rest drop here.
+    #[inline]
+    fn drain_onto(list: DroppedList, waiting: &mut VecDeque<SteelVal>) {
+        list.drain_each(|value| match &value {
+            SteelVal::BoolV(_)
+            | SteelVal::NumV(_)
+            | SteelVal::IntV(_)
+            | SteelVal::CharV(_)
+            | SteelVal::Void
+            | SteelVal::StringV(_)
+            | SteelVal::FuncV(_)
+            | SteelVal::SymbolV(_)
+            | SteelVal::KeywordV(_)
+            | SteelVal::FutureFunc(_)
+            | SteelVal::FutureV(_)
+            | SteelVal::BoxedFunction(_)
+            | SteelVal::MutFunc(_)
+            | SteelVal::BuiltIn(_)
+            | SteelVal::BigNum(_)
+            | SteelVal::MutableVector(_) => {}
+            SteelVal::ListV(l) => {
+                if l.strong_count() == 1 {
+                    waiting.push_back(value);
+                }
+            }
+            _ => waiting.push_back(value),
+        });
+    }
+
+    impl DropHandler<DroppedList> for ListDropHandler {
         #[inline(always)]
-        fn drop_handler(
-            obj: &mut im_lists::list::GenericList<
-                SteelVal,
-                PointerType,
-                LIST_SIZE,
-                GROWTH_RATE,
-                Self,
-            >,
-        ) {
+        fn drop_handler(obj: &mut DroppedList) {
             if obj.is_empty() {
                 return;
             }
 
             if obj.strong_count() == 1 {
-                if DROP_BUFFER
-                    .try_with(|drop_buffer| {
-                        if let Ok(mut drop_buffer) = drop_buffer.try_borrow_mut() {
-                            let taken = core::mem::take(obj);
+                let shared_buffer = DROP_BUFFER.try_with(|drop_buffer| {
+                    let Ok(mut drop_buffer) = drop_buffer.try_borrow_mut() else {
+                        return false;
+                    };
+                    drain_onto(core::mem::take(obj), &mut drop_buffer);
+                    IterativeDropHandler::bfs(&mut drop_buffer);
+                    true
+                });
 
-                            for value in taken.draining_iterator() {
-                                match &value {
-                                    SteelVal::BoolV(_)
-                                    | SteelVal::NumV(_)
-                                    | SteelVal::IntV(_)
-                                    | SteelVal::CharV(_)
-                                    | SteelVal::Void
-                                    | SteelVal::StringV(_)
-                                    | SteelVal::FuncV(_)
-                                    | SteelVal::SymbolV(_)
-                                    | SteelVal::KeywordV(_)
-                                    | SteelVal::FutureFunc(_)
-                                    | SteelVal::FutureV(_)
-                                    | SteelVal::BoxedFunction(_)
-                                    | SteelVal::MutFunc(_)
-                                    | SteelVal::BuiltIn(_)
-                                    | SteelVal::BigNum(_)
-                                    | SteelVal::MutableVector(_) => continue,
-                                    SteelVal::ListV(l) => {
-                                        // println!("Value: {}", l.strong_count());
-                                        if l.strong_count() == 1 {
-                                            drop_buffer.push_back(value);
-                                        }
-                                    }
-                                    _ => {
-                                        drop_buffer.push_back(value);
-                                    }
-                                }
-                            }
-
-                            // println!("{:?}", now.elapsed());
-
-                            IterativeDropHandler::bfs(&mut drop_buffer);
-                        } else {
-                            let mut drop_buffer = VecDeque::new();
-
-                            for value in core::mem::take(obj).draining_iterator() {
-                                match &value {
-                                    SteelVal::BoolV(_)
-                                    | SteelVal::NumV(_)
-                                    | SteelVal::IntV(_)
-                                    | SteelVal::CharV(_)
-                                    | SteelVal::Void
-                                    | SteelVal::StringV(_)
-                                    | SteelVal::FuncV(_)
-                                    | SteelVal::SymbolV(_)
-                                    | SteelVal::KeywordV(_)
-                                    | SteelVal::FutureFunc(_)
-                                    | SteelVal::FutureV(_)
-                                    | SteelVal::BoxedFunction(_)
-                                    | SteelVal::MutFunc(_)
-                                    | SteelVal::BuiltIn(_)
-                                    | SteelVal::BigNum(_)
-                                    | SteelVal::MutableVector(_) => continue,
-
-                                    SteelVal::ListV(l) => {
-                                        if l.strong_count() == 1 {
-                                            drop_buffer.push_back(value);
-                                        }
-                                    }
-
-                                    _ => {
-                                        drop_buffer.push_back(value);
-                                    }
-                                }
-                            }
-                            IterativeDropHandler::bfs(&mut drop_buffer);
-                        }
-                    })
-                    .is_err()
-                {
+                // The shared buffer is in use further up the stack, or the
+                // thread is exiting and it is gone
+                if shared_buffer != Ok(true) {
                     let mut drop_buffer = VecDeque::new();
-                    for value in core::mem::take(obj).draining_iterator() {
-                        match &value {
-                            SteelVal::BoolV(_)
-                            | SteelVal::NumV(_)
-                            | SteelVal::IntV(_)
-                            | SteelVal::CharV(_)
-                            | SteelVal::Void
-                            | SteelVal::StringV(_)
-                            | SteelVal::FuncV(_)
-                            | SteelVal::SymbolV(_)
-                            | SteelVal::KeywordV(_)
-                            | SteelVal::FutureFunc(_)
-                            | SteelVal::FutureV(_)
-                            | SteelVal::BoxedFunction(_)
-                            | SteelVal::MutFunc(_)
-                            | SteelVal::BuiltIn(_)
-                            | SteelVal::BigNum(_)
-                            | SteelVal::MutableVector(_) => continue,
-                            SteelVal::ListV(l) => {
-                                if l.strong_count() == 1 {
-                                    drop_buffer.push_back(value);
-                                }
-                            }
-                            _ => {
-                                drop_buffer.push_back(value);
-                            }
-                        }
-                    }
-
+                    drain_onto(core::mem::take(obj), &mut drop_buffer);
                     IterativeDropHandler::bfs(&mut drop_buffer);
                 }
             }

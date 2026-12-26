@@ -5798,6 +5798,42 @@ impl<'a> VmCore<'a> {
         self.ip = forward_index;
     }
 
+    // Makes a closure of a function that has been made before, which is
+    // nearly every closure a program makes. `None` changes nothing and leaves
+    // the work to `read_closure`.
+    #[inline]
+    fn closure_of_known_function(&mut self, offset: usize) -> Option<SteelVal> {
+        let instructions: &[DenseInstruction] = &self.instructions;
+        let first_capture = self.ip + 4;
+        let closure_id = instructions.get(self.ip + 2)?.payload_size.to_u32();
+        let capture_count = instructions.get(self.ip + 3)?.payload_size.to_usize();
+        let sources = instructions.get(first_capture..first_capture + capture_count)?;
+
+        let prototype = self
+            .thread
+            .function_interner
+            .closure_interner
+            .get(&closure_id)?;
+
+        let locals = self.thread.stack.get(self.get_offset()..)?;
+        let enclosing = self.thread.stack_frames.last();
+
+        let mut captures = CaptureVec::with_capacity(capture_count);
+        for source in sources {
+            let index = source.payload_size.to_usize();
+            let value = match source.op_code {
+                OpCode::COPYCAPTURESTACK => locals.get(index)?,
+                OpCode::COPYCAPTURECLOSURE => enclosing?.function.captures().get(index)?,
+                _ => return None,
+            };
+            push_clone_by_halves(&mut captures, value);
+        }
+
+        let closure = Gc::new(ByteCodeLambda::from_prototype(prototype, captures));
+        self.ip = first_capture + offset - 3;
+        Some(SteelVal::Closure(closure))
+    }
+
     // Read a closure's header and captures at `self.ip`, leaving `self.ip` at
     // its body. Gives an instance of the interned prototype, or a new lambda
     // with its captures and spans that the caller compiles and interns, and
@@ -5983,6 +6019,11 @@ impl<'a> VmCore<'a> {
     }
 
     fn handle_new_start_closure(&mut self, offset: usize) -> Result<()> {
+        if let Some(closure) = self.closure_of_known_function(offset) {
+            self.thread.stack.push(closure);
+            return Ok(());
+        }
+
         let (lambda, forward_index) = self.read_closure(offset);
 
         // TODO: Consider moving these captures into the interned closure directly
@@ -9222,6 +9263,26 @@ pub(crate) fn add_handler_none_none(l: &SteelVal, r: &SteelVal) -> Result<SteelV
 enum PureFunction {
     Interned(Gc<ByteCodeLambda>),
     New(u32, ByteCodeLambda),
+}
+
+// Pushes a clone of `value`. The clone is written as a tag and a payload, and
+// reading it back whole to store it stalls, so it is stored as the two words
+// it is read as: see `jit::copy_by_halves`.
+#[inline(always)]
+fn push_clone_by_halves(values: &mut CaptureVec, value: &SteelVal) {
+    #[cfg(feature = "jit2")]
+    if values.len() < values.capacity() {
+        let clone = core::mem::ManuallyDrop::new(value.clone());
+        unsafe {
+            let halves = jit::value_halves(&*clone);
+            let slot = values.as_mut_ptr().add(values.len()) as *mut u64;
+            slot.write_volatile(halves[0]);
+            slot.add(1).write_volatile(halves[1]);
+            values.set_len(values.len() + 1);
+        }
+        return;
+    }
+    values.push(value.clone());
 }
 
 // What `read_closure` found

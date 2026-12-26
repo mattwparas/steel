@@ -566,6 +566,7 @@ impl RcWord {
         );
     }
 
+    #[inline]
     pub(crate) fn fast_increment(&self) {
         let counter = self.biased_count();
 
@@ -579,6 +580,8 @@ impl RcWord {
         self.set_biased_count(counter + 1);
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn slow_increment(&self) {
         let mut old = self.shared.load(Ordering::Relaxed);
 
@@ -598,6 +601,7 @@ impl RcWord {
         }
     }
 
+    #[inline]
     pub(crate) fn increment(&self) {
         if self.owner() == Some(ThreadId::current_thread()) {
             self.fast_increment();
@@ -615,6 +619,7 @@ impl RcWord {
     /// shared count of a queued value can come back up to zero (another thread
     /// clones a reference the owner later drops) with the queue entry still
     /// pending.
+    #[inline(never)]
     pub(crate) fn fast_decrement_drop_impl(&self) -> DecrementAction {
         let mut new;
 
@@ -655,6 +660,7 @@ impl RcWord {
         }
     }
 
+    #[inline]
     pub(crate) fn fast_decrement(&self) -> DecrementAction {
         self.set_biased_count(self.biased_count() - 1);
         if self.biased_count() > 0 {
@@ -668,6 +674,8 @@ impl RcWord {
     /// shared count below zero queues the value: `queue` is called with the
     /// owner, and hands it the caller's handle, which the queue keeps without
     /// a reference until the owner merges. Never returns `Queue`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn slow_decrement_with(&self, queue: impl FnOnce(ThreadId)) -> DecrementAction {
         loop {
             // Read before the change below. Once this thread queues the value,
@@ -731,6 +739,7 @@ impl RcWord {
     }
 
     /// `queue` is as for `slow_decrement_with`.
+    #[inline]
     pub(crate) fn decrement_with(&self, queue: impl FnOnce(ThreadId)) -> DecrementAction {
         if self.owner() == Some(ThreadId::current_thread()) {
             self.fast_decrement()

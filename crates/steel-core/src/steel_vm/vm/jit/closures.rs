@@ -121,6 +121,10 @@ fn handle_new_start_closure(ctx: *mut VmCore, ip: usize, offset: usize) -> Steel
     let ctx = unsafe { &mut *ctx };
     ctx.ip = ip;
 
+    if let Some(closure) = ctx.closure_of_known_function(offset) {
+        return closure;
+    }
+
     let (lambda, forward_index) = ctx.read_closure(offset);
 
     let constructed_lambda = match lambda {

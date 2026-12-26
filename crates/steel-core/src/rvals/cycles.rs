@@ -1333,16 +1333,7 @@ impl<'a> BreadthFirstSearchSteelValVisitor for IterativeDropHandler<'a> {
         // println!("list: {:?}", list);
 
         if list.strong_count() == 1 {
-            for value in list.draining_iterator() {
-                // println!(
-                // "PUSHING BACK VALUE - queue size: {}",
-                // self.drop_buffer.len()
-                // );
-
-                // println!("enqueueing: {}", value);
-
-                self.push_back(value);
-            }
+            list.drain_each(|value| self.push_back(value));
         }
     }
 
@@ -1718,16 +1709,7 @@ impl BreadthFirstSearchSteelValVisitor for OwnedIterativeDropHandler {
         // println!("list: {:?}", list);
 
         if list.strong_count() == 1 {
-            for value in list.draining_iterator() {
-                // println!(
-                // "PUSHING BACK VALUE - queue size: {}",
-                // self.drop_buffer.len()
-                // );
-
-                // println!("enqueueing: {}", value);
-
-                self.push_back(value);
-            }
+            list.drain_each(|value| self.push_back(value));
         }
     }
 

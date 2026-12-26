@@ -401,6 +401,39 @@ fn case_answers_the_same_once_compiled() {
     );
 }
 
+// A closure of a function made before is built on a short path, from the
+// enclosing function's arguments and from what that function captured. It has
+// to hold the same values whatever their kind.
+#[test]
+fn closures_hold_what_they_capture() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "closure-check/holders".to_string(),
+        r##"
+        (provide held)
+        (define (holder a b c)
+          (lambda (d)
+            (lambda () (list a b c d))))
+        (define (held values)
+          (map (lambda (v) (((holder v (list v) "s") v)))
+               values))
+        "##
+        .to_string(),
+    );
+    let program = r##"
+    (require "closure-check/holders")
+    (define inputs (list 1 2.5 #\a #true 1/3 'sym "str" (list 1 2) (vector 1) void car))
+    (define before (held inputs))
+    (#%jit-drain)
+    (define after (held inputs))
+    (list (length after) (equal? before after) (car after) (list-ref after 4))
+    "##;
+    assert_eq!(
+        run(&mut engine, program).unwrap().to_string(),
+        "(11 #true (1 (1) \"s\" 1) (1/3 (1/3) \"s\" 1/3))"
+    );
+}
+
 #[test]
 fn unused_lets() {
     let mut engine = Engine::new();
