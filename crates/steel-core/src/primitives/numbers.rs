@@ -1136,15 +1136,26 @@ pub fn divide_primitive(args: &[SteelVal]) -> Result<SteelVal> {
             }
         }
     };
+    let div = |x: &SteelVal, y: &SteelVal| -> Result<SteelVal> {
+        match (x, y) {
+            // An exact zero is an error, even if the dividend is a float.
+            (_, SteelVal::IntV(0)) | (SteelVal::Complex(_), _) | (_, SteelVal::Complex(_)) => {
+                multiply_two(x, &recip(y)?)
+            }
+            // Divide floats directly. The reciprocal is already rounded, so multiplying by it
+            // would round twice, and (/ 49.0 49.0) would return 0.9999999999999999.
+            (SteelVal::NumV(_), _) | (_, SteelVal::NumV(_)) => {
+                (number_to_float(x)? / number_to_float(y)?).into_steelval()
+            }
+            // TODO: Provide custom implementation to optimize by joining the multiply and recip calls.
+            _ => multiply_two(x, &recip(y)?),
+        }
+    };
     match &args {
         [] => steelerr!(ArityMismatch => "/ requires at least one argument"),
         [x] => recip(x),
-        // TODO: Provide custom implementation to optimize by joining the multiply and recip calls.
-        [x, y] => multiply_two(x, &recip(y)?),
-        [x, ys @ ..] => {
-            let d = multiply_primitive_impl(ys)?;
-            multiply_two(x, &recip(&d)?)
-        }
+        [x, y] => div(x, y),
+        [x, ys @ ..] => ys.iter().try_fold(x.clone(), |acc, y| div(&acc, y)),
     }
 }
 
@@ -2385,7 +2396,8 @@ fn multiply_two(x: &SteelVal, y: &SteelVal) -> Result<SteelVal> {
             let y = SteelComplex::new(y.clone(), SteelVal::IntV(0));
             multiply_complex(x, &y)
         }
-        (SteelVal::BigRational(x), SteelVal::Rational(y)) => {
+        (SteelVal::BigRational(x), SteelVal::Rational(y))
+        | (SteelVal::Rational(y), SteelVal::BigRational(x)) => {
             let mut res = BigRational::new(x.numer().clone(), x.denom().clone());
             res *= BigRational::new(BigInt::from(*y.numer()), BigInt::from(*y.denom()));
             res.into_steelval()
