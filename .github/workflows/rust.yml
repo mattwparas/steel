@@ -35,7 +35,13 @@ jobs:
           override: true
 
       - name: Remove sync feature from build
-        run: sed -i 's/"stacker", "sync"/"stacker"/' Cargo.toml
+        run: |
+          git ls-files -z '*Cargo.toml' | xargs -0 sed -i -E 's/"sync"(, *)?//g'
+          features=$(cargo tree --workspace -e features -i steel-core)
+          if grep -E 'steel-core feature "sync"' <<< "$features"; then
+            echo "error: steel-core is still built with sync"
+            exit 1
+          fi
 
       - name: Set the STEEL_HOME environment variable
         run: echo STEEL_HOME=${PWD}/.steel >> $GITHUB_ENV 

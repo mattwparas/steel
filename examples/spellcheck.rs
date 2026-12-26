@@ -11,6 +11,9 @@ use std::cmp::{max, min};
 use std::collections::HashMap;
 use std::process;
 
+// Provides `write` when steel is built without the `sync` feature
+#[allow(unused_imports)]
+use steel::gc::ShareableMut;
 use steel::gc::{MutContainer, Shared, SharedMut};
 use steel::steel_vm::register_fn::RegisterFn;
 

@@ -74,7 +74,7 @@ pub(crate) fn jit_compile_lambda(ctx: &mut VmCore, mut func: ByteCodeLambda) -> 
 
     instructions[0].op_code = OpCode::DynSuperInstruction;
 
-    func.body_exp = Arc::from(instructions.into_boxed_slice());
+    func.body_exp = StandardShared::from(instructions.into_boxed_slice());
 
     func
 }
@@ -123,7 +123,7 @@ pub(crate) fn jit_compile_two(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Res
                     let mut instructions = func.body_exp.iter().copied().collect::<Vec<_>>();
                     instructions[0].op_code = OpCode::DynSuperInstruction;
 
-                    func.body_exp = Arc::from(instructions.into_boxed_slice());
+                    func.body_exp = StandardShared::from(instructions.into_boxed_slice());
 
                     let return_func = Gc::new(func);
                     ctx.thread
@@ -140,8 +140,13 @@ pub(crate) fn jit_compile_two(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Res
     }
 
     if let Some((index, value_to_assign)) = value_to_assign {
+        #[cfg(feature = "sync")]
         ctx.thread
             .with_locked_env(|_, env| env.set_idx(index, value_to_assign));
+        #[cfg(not(feature = "sync"))]
+        ctx.thread
+            .with_locked_env(|this| this.global_env.repl_set_idx(index, value_to_assign))
+            .ok()?;
     }
 
     Some(Ok(SteelVal::Void))
@@ -189,7 +194,7 @@ pub(crate) fn jit_compile(ctx: &mut VmCore, args: &[SteelVal]) -> Option<Result<
         let mut instructions = func.body_exp.iter().copied().collect::<Vec<_>>();
         instructions[0].op_code = OpCode::DynSuperInstruction;
 
-        func.body_exp = Arc::from(instructions.into_boxed_slice());
+        func.body_exp = StandardShared::from(instructions.into_boxed_slice());
 
         let return_func = Gc::new(func);
         ctx.thread
@@ -323,7 +328,8 @@ fn set_handler_c(ctx: *mut VmCore, index: usize, value_to_assign: SteelVal) -> S
 
         #[cfg(not(feature = "sync"))]
         this.thread
-            .with_locked_env(|this| this.global_env.repl_set_idx(index, value_to_assign))?
+            .with_locked_env(|this| this.global_env.repl_set_idx(index, value_to_assign))
+            .unwrap()
     } else {
         this.thread.local_set(index, value_to_assign).unwrap()
     };
