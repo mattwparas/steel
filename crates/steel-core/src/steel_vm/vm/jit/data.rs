@@ -1088,11 +1088,12 @@ helper_family! {
     arities [0 1 2 3 4 5 6 7 8],
     |args| {
         let guard = unsafe { &mut *ctx };
-        crate::steel_vm::primitives::make_packed_struct_known(
+        let mut args = args;
+        SteelVal::MutableStruct(crate::steel_vm::primitives::make_packed_struct_known(
             guard,
             crate::values::structs::StructTypeDescriptor::from_key(descriptor),
-            args,
-        )
+            &mut args,
+        ))
     }
 }
 

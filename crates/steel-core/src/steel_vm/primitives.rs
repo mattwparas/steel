@@ -2826,9 +2826,11 @@ pub(crate) fn make_packed_struct(ctx: &mut VmCore, args: &[SteelVal]) -> Option<
         };
 
         let descriptor = StructTypeDescriptor::from_key_value(descriptor)?;
-        let fields: smallvec::SmallVec<[SteelVal; 8]> = fields.iter().cloned().collect();
+        let mut fields: smallvec::SmallVec<[SteelVal; 8]> = fields.iter().cloned().collect();
 
-        Ok(make_packed_struct_known(ctx, descriptor, fields))
+        Ok(SteelVal::MutableStruct(make_packed_struct_known(
+            ctx, descriptor, &mut fields,
+        )))
     }
 
     Some(inner(ctx, args))
@@ -2845,9 +2847,11 @@ pub(crate) fn make_packed_struct_from_owned(
     }
 
     let descriptor = StructTypeDescriptor::from_key_value(&args[0])?;
-    args.remove(0);
-
-    Ok(make_packed_struct_known(ctx, descriptor, args))
+    Ok(SteelVal::MutableStruct(make_packed_struct_known(
+        ctx,
+        descriptor,
+        &mut args[1..],
+    )))
 }
 
 /// `(#%struct-type-key descriptor)`. The accessors of a mutable struct name
@@ -2862,17 +2866,27 @@ pub(crate) fn struct_type_key(args: &[SteelVal]) -> Result<SteelVal> {
     ))
 }
 
-/// A mutable struct of a known type, for a caller that owns the fields.
+/// A mutable struct of a known type, holding the values taken out of
+/// `fields`, which are left void.
+///
+/// The handle comes back bare. A value returned through memory is written as
+/// a tag byte and a payload, and a jit helper that returns it in registers
+/// then reads the tag back as a word, which stalls.
 #[inline]
-pub(crate) fn make_packed_struct_known<V>(
+pub(crate) fn make_packed_struct_known(
     ctx: &mut VmCore,
     descriptor: StructTypeDescriptor,
-    fields: V,
-) -> SteelVal
-where
-    V: AsRef<[SteelVal]> + IntoIterator<Item = SteelVal>,
-    V::IntoIter: ExactSizeIterator,
-{
+    fields: &mut [SteelVal],
+) -> crate::values::structs::MutableStructRef {
+    // A thread that has the heap to itself reuses a cell it kept without the
+    // heap's lock.
+    let heap = ctx.thread.heap.data_ptr();
+    let reused =
+        unsafe { crate::values::closed::Heap::mutable_struct_in_spare_cell(heap, descriptor, fields) };
+    if let Some(value) = reused {
+        return value;
+    }
+
     // See `make_mutable_struct_known` for why the lock is tried first.
     {
         let free = ctx.thread.heap.try_lock();
@@ -2886,11 +2900,11 @@ where
                 &ctx.thread.thread_local_storage,
                 &mut ctx.thread.synchronizer,
             );
-            return SteelVal::MutableStruct(value);
+            return value;
         }
     }
 
-    let mut heap = ctx.thread.lock_heap_holding(fields.as_ref());
+    let mut heap = ctx.thread.lock_heap_holding(fields);
     let value = heap.allocate_mutable_struct(
         descriptor,
         fields,
@@ -2901,7 +2915,7 @@ where
         &mut ctx.thread.synchronizer,
     );
 
-    SteelVal::MutableStruct(value)
+    value
 }
 
 // The struct of an accessor call, once it is known to be of the type the

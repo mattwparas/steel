@@ -392,10 +392,10 @@ pub struct MutableStructHeader {
 // its state. The heap swaps in `ORPHAN` and frees the cell only if it was
 // `DEAD`. A holder that finds it orphaned frees it.
 
-/// Has handles, or is waiting on the collector to empty it.
+/// Has handles, or is waiting on the collector to empty it, or was emptied
+/// and kept by a thread to hand out again. A kept cell needs no state of its
+/// own: the heap only frees what is dead, and emptying it again does nothing.
 pub(crate) const MUTABLE_STRUCT_LIVE: u8 = 0;
-/// Emptied, with no handles, and kept by a thread to hand out again.
-pub(crate) const MUTABLE_STRUCT_SPARE: u8 = 1;
 /// Emptied, with no handles. The heap frees it.
 pub(crate) const MUTABLE_STRUCT_DEAD: u8 = 2;
 /// The heap that owned the cell is gone, so whoever has the cell frees it.
@@ -422,6 +422,38 @@ impl steel_rc::PackedDropHandler<SteelVal> for MutableStructDrop {
         cell.release_fields();
 
         crate::values::closed::retire_mutable_struct(cell)
+    }
+}
+
+// Takes the value out of `slot`, leaving void. The jit writes a field as a tag
+// and a payload, and reading it back whole stalls, so with the jit it is read
+// as the two words it was written as.
+#[inline(always)]
+pub(crate) fn take_by_halves(slot: &mut SteelVal) -> SteelVal {
+    #[cfg(feature = "jit2")]
+    let value = unsafe { crate::steel_vm::vm::jit::copy_by_halves(slot) };
+    #[cfg(not(feature = "jit2"))]
+    let value = unsafe { core::ptr::read(slot) };
+    unsafe { core::ptr::write(slot, SteelVal::Void) };
+    value
+}
+
+// Moves the value in `from` to `to`, leaving void, by the same two words.
+// The stores are volatile or the compiler pairs them back into one value on
+// the stack.
+#[inline(always)]
+pub(crate) unsafe fn move_by_halves(from: &mut SteelVal, to: *mut SteelVal) {
+    #[cfg(feature = "jit2")]
+    unsafe {
+        let halves = crate::steel_vm::vm::jit::value_halves(from);
+        let to = to as *mut u64;
+        to.write_volatile(halves[0]);
+        to.add(1).write_volatile(halves[1]);
+        core::ptr::write(from, SteelVal::Void);
+    }
+    #[cfg(not(feature = "jit2"))]
+    unsafe {
+        to.write(core::mem::replace(from, SteelVal::Void));
     }
 }
 
@@ -562,22 +594,40 @@ impl MutableStructCell {
 
     /// Empties a struct that has no handles left. A field that holds nothing
     /// is left as it is, since the next `fill` writes over it.
+    ///
+    /// The heap empties structs too, when it is dropped or collects, and that
+    /// can be on another thread while a handle goes away here. So the lock is
+    /// taken unless this thread has the heap to itself.
     fn release_fields(&self) {
         let len = self.len();
         let fields = self.fields_ptr();
-        let mut taken: SmallVec<[SteelVal; 4]> = SmallVec::new();
-
-        self.lock();
-        for i in 0..len {
-            let field = unsafe { &mut *fields.add(i) };
-            if !matches!(
+        let holds_nothing = |field: &SteelVal| {
+            matches!(
                 field,
                 SteelVal::Void
                     | SteelVal::IntV(_)
                     | SteelVal::BoolV(_)
                     | SteelVal::CharV(_)
                     | SteelVal::NumV(_)
-            ) {
+            )
+        };
+
+        if crate::values::closed::runs_struct_list_alone(self.header().owner) {
+            for i in 0..len {
+                let field = unsafe { &mut *fields.add(i) };
+                if !holds_nothing(field) {
+                    crate::values::closed::HeapAble::release(take_by_halves(field));
+                }
+            }
+            return;
+        }
+
+        let mut taken: SmallVec<[SteelVal; 4]> = SmallVec::new();
+
+        self.lock();
+        for i in 0..len {
+            let field = unsafe { &mut *fields.add(i) };
+            if !holds_nothing(field) {
                 taken.push(core::mem::replace(field, SteelVal::Void));
             }
         }
@@ -613,23 +663,24 @@ impl MutableStructCell {
         (handle.cell(), handle)
     }
 
-    /// The first handle to a cell that has none, filled with `fields`.
+    /// The first handle to a cell that has none, filled with the values
+    /// taken out of `fields`.
     ///
     /// # Safety
     /// The cell has no handles and was emptied, and nothing else is using
-    /// it.
+    /// it. It has as many fields as `fields`.
     pub(crate) unsafe fn fill(
         &self,
         descriptor: StructTypeDescriptor,
-        fields: impl Iterator<Item = SteelVal>,
+        fields: &mut [SteelVal],
     ) -> MutableStructRef {
         unsafe {
             core::ptr::addr_of_mut!((*self.0.as_ptr()).header.descriptor).write(descriptor);
         }
+        debug_assert!(fields.len() == self.len());
         let slots = self.fields_ptr();
-        for (i, value) in fields.enumerate() {
-            debug_assert!(i < self.len());
-            unsafe { slots.add(i).write(value) };
+        for (i, value) in fields.iter_mut().enumerate() {
+            unsafe { move_by_halves(value, slots.add(i)) };
         }
         self.set_reachable(true);
         self.set_state(MUTABLE_STRUCT_LIVE);

@@ -631,7 +631,18 @@ impl RcWord {
         // shared count says.
         self.clear_owner();
 
-        let mut old = self.shared.load(Ordering::Relaxed);
+        // Acquire, so what another thread did to the value before it gave up
+        // its reference is seen by the drop, on the path that skips the merge
+        // as on the one that makes it.
+        let mut old = self.shared.load(Ordering::Acquire);
+
+        // Nothing counted by another thread, and nothing queued. The biased
+        // count was the whole count then, and it is zero, so there is no
+        // reference left for another thread to copy or drop, and no merge
+        // for one to see.
+        if old == Packed::new() {
+            return DecrementAction::Deallocate;
+        }
 
         loop {
             if old.is_queued() && !old.is_merged() {

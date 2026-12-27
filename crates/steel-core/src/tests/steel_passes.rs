@@ -434,6 +434,44 @@ fn closures_hold_what_they_capture() {
     );
 }
 
+// A mutable struct is made in a cell an earlier one gave up, and its fields
+// are stored a word at a time. Whatever their kind, they read back the same,
+// from a cell that held something else before.
+#[test]
+fn mutable_structs_hold_what_they_are_given() {
+    let mut engine = Engine::new();
+    engine.register_steel_module(
+        "struct-check/cells".to_string(),
+        r##"
+        (provide read-back)
+        (struct cell (first second) #:mutable)
+        (define (fields c) (list (cell-first c) (cell-second c)))
+        (define (once v)
+          (let ([made (cell v (list v))])
+            (let ([read (fields made)])
+              (set-cell-first! made "replaced")
+              (set-cell-second! made v)
+              (append read (fields made)))))
+        ;; The cell made for one value is given up before the next is made.
+        (define (read-back values)
+          (map (lambda (v) (once v)) values))
+        "##
+        .to_string(),
+    );
+    let program = r##"
+    (require "struct-check/cells")
+    (define inputs (list 1 2.5 #\a #true 1/3 'sym "str" (list 1 2) (vector 1) void car))
+    (define before (read-back inputs))
+    (#%jit-drain)
+    (define after (read-back inputs))
+    (list (length after) (equal? before after) (car after) (list-ref after 4) (list-ref after 3))
+    "##;
+    assert_eq!(
+        run(&mut engine, program).unwrap().to_string(),
+        "(11 #true (1 (1) \"replaced\" 1) (1/3 (1/3) \"replaced\" 1/3) (#true (#true) \"replaced\" #true))"
+    );
+}
+
 #[test]
 fn unused_lets() {
     let mut engine = Engine::new();

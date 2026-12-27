@@ -69,7 +69,7 @@ use super::{
     port::SteelPort,
     structs::{
         MutableStructCell, MutableStructRef, StructRef, StructTypeDescriptor, MUTABLE_STRUCT_DEAD,
-        MUTABLE_STRUCT_LIVE, MUTABLE_STRUCT_SPARE,
+        MUTABLE_STRUCT_LIVE,
     },
     transducers::{Reducer, Transducer},
 };
@@ -2560,9 +2560,8 @@ pub(crate) fn retire_mutable_struct(cell: MutableStructCell) -> bool {
                 if stack.len() >= spare_handles() {
                     return false;
                 }
-                if !cell.move_state(MUTABLE_STRUCT_LIVE, MUTABLE_STRUCT_SPARE) {
-                    return false;
-                }
+                // If the heap goes away now, the cell is freed when it
+                // comes off the stack: see `release_spare_struct`.
                 stack.push(cell);
                 true
             })
@@ -3059,6 +3058,12 @@ steel_parser::process_state! {
     }
     #[state(Runtime)]
     thread_local! {
+        // The struct list of the heap this thread is running, while no other
+        // thread has that heap. Zero otherwise.
+        static MY_SOLE_STRUCT_LIST: Cell<u32> = const { Cell::new(0) };
+    }
+    #[state(Runtime)]
+    thread_local! {
         static DEFERRED_DROPS: RefCell<DeferredDrops> = const { RefCell::new(DeferredDrops(Vec::new())) };
     }
     #[state(Runtime)]
@@ -3193,6 +3198,7 @@ pub(crate) struct Running {
     state: Arc<MutatorState>,
     outer: Option<(usize, Arc<MutatorState>)>,
     outer_thread: *mut SteelThread,
+    outer_sole_struct_list: u32,
     // What the run allocates is charged to its engine's budget, if it has
     // one; a nested run of an engine without one stays in the outer budget
     #[cfg(feature = "memory-limits")]
@@ -3216,7 +3222,25 @@ impl Drop for Running {
         ));
         MY_SAFEPOINT_SLOT.with(|mine| mine.set(outer.as_ref().map(|x| x.0).unwrap_or(0)));
         let _ = MY_RUNNING.try_with(|current| *current.borrow_mut() = outer);
+        let _ = MY_SOLE_STRUCT_LIST.try_with(|mine| mine.set(self.outer_sole_struct_list));
     }
+}
+
+/// The struct list `id` belongs to a heap that this thread is running and
+/// that no other thread can reach, so nothing else can be collecting it,
+/// dropping it, or allocating from it.
+///
+/// A heap is reached through its `Arc`. A thread started from this one sets
+/// `cells_shared` first. Any other holder, such as a copy of the engine, had
+/// its copy before the run began, and then the run did not record the list.
+#[inline]
+pub(crate) fn runs_struct_list_alone(id: u32) -> bool {
+    // Zero is what the thread holds when it has no such list.
+    id != 0
+        && !cells_shared()
+        && MY_SOLE_STRUCT_LIST
+            .try_with(|mine| mine.get() == id)
+            .unwrap_or(false)
 }
 
 impl Running {
@@ -3246,6 +3270,15 @@ pub(crate) fn enter_mutator(
 
     let outer_thread = running.thread.swap(thread, Ordering::SeqCst);
     let family = unsafe { (*thread).heap.data_ptr() as usize };
+    let sole_struct_list = unsafe {
+        let heap = &(*thread).heap;
+        if Arc::strong_count(heap) == 1 {
+            core::ptr::addr_of!((*heap.data_ptr()).mutable_structs.id).read()
+        } else {
+            0
+        }
+    };
+    let outer_sole_struct_list = MY_SOLE_STRUCT_LIST.with(|mine| mine.replace(sole_struct_list));
     running.family.store(family, Ordering::SeqCst);
     flush_recent_deferred(Some(Some(family)));
 
@@ -3267,6 +3300,7 @@ pub(crate) fn enter_mutator(
         state: running,
         outer,
         outer_thread,
+        outer_sole_struct_list,
         #[cfg(feature = "memory-limits")]
         _budget: budget,
         _compiling: crate::steel_vm::interrupt::CompileGuard::for_run(),
@@ -3615,7 +3649,7 @@ pub(crate) fn detached_mutable_struct(
 // Hands a spare back to whichever heap owns it.
 fn release_spare_struct(cell: MutableStructCell) {
     // If the heap is gone the cell is this thread's to free
-    if !cell.move_state(MUTABLE_STRUCT_SPARE, MUTABLE_STRUCT_DEAD) {
+    if !cell.move_state(MUTABLE_STRUCT_LIVE, MUTABLE_STRUCT_DEAD) {
         unsafe { cell.free() };
     }
 }
@@ -3663,12 +3697,12 @@ impl MutableStructList {
         self.cells.len() >= self.floor + self.mark_budget
     }
 
+    // A cell this thread kept that belongs to the list `id`.
     #[inline]
-    fn take_spare(&self, len: usize) -> Option<MutableStructCell> {
+    fn take_spare(id: u32, len: usize) -> Option<MutableStructCell> {
         if len >= SPARE_STRUCT_LENGTHS {
             return None;
         }
-        let id = self.id;
         SPARE_STRUCTS
             .try_with(|spares| {
                 let mut spares = spares.try_borrow_mut().ok()?;
@@ -3689,15 +3723,18 @@ impl MutableStructList {
     fn allocate(
         &mut self,
         descriptor: StructTypeDescriptor,
-        fields: impl ExactSizeIterator<Item = SteelVal>,
+        fields: &mut [SteelVal],
     ) -> MutableStructRef {
         let len = fields.len();
-        if let Some(cell) = self.take_spare(len) {
+        if let Some(cell) = Self::take_spare(self.id, len) {
             // The cell has no handles, and the collector only runs under the
             // heap lock this caller holds.
             return unsafe { cell.fill(descriptor, fields) };
         }
 
+        let fields = fields
+            .iter_mut()
+            .map(crate::values::structs::take_by_halves);
         let (cell, handle) = MutableStructCell::allocate(descriptor, self.id, fields);
         self.cells.push(cell);
         self.since_scan += 1;
@@ -3978,24 +4015,41 @@ impl Heap {
         self.memory_free_list.allocate(value)
     }
 
-    /// A mutable struct holding `values`.
-    pub fn allocate_mutable_struct<'a, V>(
+    /// A mutable struct in a cell this thread kept, if it has one and no
+    /// other thread can reach the heap, for a caller that has not taken the
+    /// heap's lock. The values are taken out of `values` and left void.
+    ///
+    /// # Safety
+    /// `heap` is alive.
+    #[inline]
+    pub(crate) unsafe fn mutable_struct_in_spare_cell(
+        heap: *const Heap,
+        descriptor: StructTypeDescriptor,
+        values: &mut [SteelVal],
+    ) -> Option<MutableStructRef> {
+        let id = unsafe { core::ptr::addr_of!((*heap).mutable_structs.id).read() };
+        if !runs_struct_list_alone(id) {
+            return None;
+        }
+        let cell = MutableStructList::take_spare(id, values.len())?;
+        Some(unsafe { cell.fill(descriptor, values) })
+    }
+
+    /// A mutable struct holding the values taken out of `values`, which are
+    /// left void.
+    pub fn allocate_mutable_struct<'a>(
         &mut self,
         descriptor: StructTypeDescriptor,
-        values: V,
+        values: &mut [SteelVal],
         roots: &'a [SteelVal],
         live_functions: impl Iterator<Item = &'a ByteCodeLambda>,
         globals: &'a [SteelVal],
         tls: &'a [SteelVal],
         synchronizer: &'a mut Synchronizer,
-    ) -> MutableStructRef
-    where
-        V: AsRef<[SteelVal]> + IntoIterator<Item = SteelVal>,
-        V::IntoIter: ExactSizeIterator,
-    {
+    ) -> MutableStructRef {
         if self.mutable_structs.due_for_scan() {
             self.mutable_struct_collection(
-                values.as_ref().iter().cloned(),
+                values.iter().cloned(),
                 roots,
                 live_functions,
                 globals,
@@ -4004,8 +4058,7 @@ impl Heap {
             );
         }
 
-        self.mutable_structs
-            .allocate(descriptor, values.into_iter())
+        self.mutable_structs.allocate(descriptor, values)
     }
 
     pub fn allocate_mutable_struct_without_collection(
@@ -4013,7 +4066,8 @@ impl Heap {
         descriptor: StructTypeDescriptor,
         values: impl ExactSizeIterator<Item = SteelVal>,
     ) -> MutableStructRef {
-        self.mutable_structs.allocate(descriptor, values)
+        let mut values: smallvec::SmallVec<[SteelVal; 8]> = values.collect();
+        self.mutable_structs.allocate(descriptor, &mut values)
     }
 
     #[inline(never)]
@@ -4637,12 +4691,16 @@ impl HeapAble for SteelVal {
         // A box's value is usually a struct or a list. Dropping it in place
         // skips the work list, and a chain of them, like a list of mutable
         // pairs, only nests so far before the rest goes through the list.
-        if box_release_direct_enabled() {
-            release_bounded(self, |value| {
-                let _ = crate::rvals::cycles::drop_fields_iteratively(core::iter::once(value));
-            });
+        //
+        // It is dropped where the caller put it. Moving it first reads it
+        // whole, which stalls when it was written as a tag and a payload.
+        let mut value = core::mem::ManuallyDrop::new(self);
+        if box_release_direct_enabled() && enter_direct_release() {
+            unsafe { core::mem::ManuallyDrop::drop(&mut value) };
+            leave_direct_release();
         } else {
-            let _ = crate::rvals::cycles::drop_fields_iteratively(core::iter::once(self));
+            let value = core::mem::ManuallyDrop::into_inner(value);
+            let _ = crate::rvals::cycles::drop_fields_iteratively(core::iter::once(value));
         }
     }
 }
@@ -4671,7 +4729,18 @@ steel_parser::process_state! {
 /// the work list after `RELEASE_DIRECT_DEPTH`.
 #[inline]
 fn release_bounded<V>(value: V, queue: impl FnOnce(V)) {
-    let direct = RELEASE_DEPTH
+    if enter_direct_release() {
+        drop(value);
+        leave_direct_release();
+    } else {
+        queue(value);
+    }
+}
+
+// Counts one more release nested on the native stack, unless that is too many.
+#[inline]
+fn enter_direct_release() -> bool {
+    RELEASE_DEPTH
         .try_with(|depth| {
             let current = depth.get();
             if current < RELEASE_DIRECT_DEPTH {
@@ -4681,14 +4750,12 @@ fn release_bounded<V>(value: V, queue: impl FnOnce(V)) {
                 false
             }
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    if direct {
-        drop(value);
-        let _ = RELEASE_DEPTH.try_with(|depth| depth.set(depth.get() - 1));
-    } else {
-        queue(value);
-    }
+#[inline]
+fn leave_direct_release() {
+    let _ = RELEASE_DEPTH.try_with(|depth| depth.set(depth.get() - 1));
 }
 
 /// Whether dropping the value does work worth routing through the work list.
@@ -5822,6 +5889,16 @@ mod mutable_struct_list_tests {
         StructTypeDescriptor::for_test(n)
     }
 
+    // `allocate` takes its fields out of a slice.
+    fn allocate_in(
+        list: &mut MutableStructList,
+        descriptor: StructTypeDescriptor,
+        fields: impl Iterator<Item = SteelVal>,
+    ) -> MutableStructRef {
+        let mut fields: Vec<SteelVal> = fields.collect();
+        list.allocate(descriptor, &mut fields)
+    }
+
     fn ints(values: &[isize]) -> impl ExactSizeIterator<Item = SteelVal> {
         values
             .iter()
@@ -5849,7 +5926,7 @@ mod mutable_struct_list_tests {
     #[test]
     fn a_new_struct_is_in_use_and_holds_what_it_was_given() {
         let mut list = MutableStructList::new();
-        let handle = list.allocate(descriptor(3), ints(&[10, 20, 30]));
+        let handle = allocate_in(&mut list, descriptor(3), ints(&[10, 20, 30]));
 
         assert_eq!(list.cells.len(), 1);
         assert_eq!(handle.cell().state(), MUTABLE_STRUCT_LIVE);
@@ -5864,7 +5941,7 @@ mod mutable_struct_list_tests {
     #[test]
     fn fields_can_be_set_and_hand_back_what_they_held() {
         let mut list = MutableStructList::new();
-        let handle = list.allocate(descriptor(1), ints(&[1, 2]));
+        let handle = allocate_in(&mut list, descriptor(1), ints(&[1, 2]));
 
         assert!(matches!(
             handle.set_index(1, SteelVal::IntV(99)),
@@ -5878,7 +5955,7 @@ mod mutable_struct_list_tests {
     #[test]
     fn handles_share_one_struct() {
         let mut list = MutableStructList::new();
-        let handle = list.allocate(descriptor(1), ints(&[1]));
+        let handle = allocate_in(&mut list, descriptor(1), ints(&[1]));
         let other = handle.clone();
 
         assert!(handle.ptr_eq(&other));
@@ -5896,26 +5973,36 @@ mod mutable_struct_list_tests {
     fn the_last_handle_empties_it_and_keeps_it_spare() {
         let mut list = MutableStructList::new();
         let (value, pair) = counted();
-        let handle = list.allocate(descriptor(1), [value, SteelVal::IntV(1)].into_iter());
+        let handle = allocate_in(&mut list, descriptor(1), [value, SteelVal::IntV(1)].into_iter());
         let cell = handle.cell();
         assert_eq!(Gc::strong_count(&pair), 2);
 
         drop(handle);
 
         assert_eq!(Gc::strong_count(&pair), 1, "what it held was let go of");
-        assert_eq!(cell.state(), MUTABLE_STRUCT_SPARE);
+        assert_eq!(cell.state(), MUTABLE_STRUCT_LIVE);
         assert_eq!(list.cells.len(), 1, "the heap still has the cell");
+    }
+
+    // Skipping a struct's lock, or the heap's, is for a thread inside a run
+    // of the engine that owns the heap. A thread that only holds values from
+    // it, as here, is not known to have it alone.
+    #[test]
+    fn a_thread_that_is_not_running_a_heap_does_not_have_it_alone() {
+        let list = MutableStructList::new();
+        assert!(!runs_struct_list_alone(list.id));
+        assert!(!runs_struct_list_alone(0));
     }
 
     #[test]
     fn a_spare_is_what_the_next_struct_of_its_size_is_made_in() {
         let mut list = MutableStructList::new();
-        let first = list.allocate(descriptor(1), ints(&[1, 2]));
+        let first = allocate_in(&mut list, descriptor(1), ints(&[1, 2]));
         let address = first.as_ptr();
         drop(first);
 
         // Of another type, which makes no difference to the memory.
-        let second = list.allocate(descriptor(2), ints(&[7, 8]));
+        let second = allocate_in(&mut list, descriptor(2), ints(&[7, 8]));
 
         assert_eq!(second.as_ptr(), address);
         assert_eq!(list.cells.len(), 1);
@@ -5929,16 +6016,16 @@ mod mutable_struct_list_tests {
     #[test]
     fn a_spare_is_not_used_for_a_struct_of_another_size() {
         let mut list = MutableStructList::new();
-        let two = list.allocate(descriptor(1), ints(&[1, 2]));
+        let two = allocate_in(&mut list, descriptor(1), ints(&[1, 2]));
         let address = two.as_ptr();
         drop(two);
 
-        let three = list.allocate(descriptor(1), ints(&[1, 2, 3]));
+        let three = allocate_in(&mut list, descriptor(1), ints(&[1, 2, 3]));
         assert_ne!(three.as_ptr(), address);
         assert_eq!(list.cells.len(), 2);
 
         // The one of two fields is still there for the next of two.
-        let two_again = list.allocate(descriptor(1), ints(&[5, 6]));
+        let two_again = allocate_in(&mut list, descriptor(1), ints(&[5, 6]));
         assert_eq!(two_again.as_ptr(), address);
         assert_eq!(list.cells.len(), 2);
     }
@@ -5946,13 +6033,13 @@ mod mutable_struct_list_tests {
     #[test]
     fn a_struct_with_no_fields_goes_through_the_same_states() {
         let mut list = MutableStructList::new();
-        let empty = list.allocate(descriptor(1), ints(&[]));
+        let empty = allocate_in(&mut list, descriptor(1), ints(&[]));
         let cell = empty.cell();
         assert_eq!(empty.len(), 0);
         drop(empty);
-        assert_eq!(cell.state(), MUTABLE_STRUCT_SPARE);
+        assert_eq!(cell.state(), MUTABLE_STRUCT_LIVE);
 
-        let again = list.allocate(descriptor(2), ints(&[]));
+        let again = allocate_in(&mut list, descriptor(2), ints(&[]));
         assert_eq!(again.as_ptr(), cell.0.as_ptr() as *const u8);
     }
 
@@ -5960,7 +6047,7 @@ mod mutable_struct_list_tests {
     fn a_large_struct_is_not_kept_spare() {
         let mut list = MutableStructList::new();
         let fields: Vec<isize> = (0..SPARE_STRUCT_LENGTHS as isize).collect();
-        let large = list.allocate(descriptor(1), ints(&fields));
+        let large = allocate_in(&mut list, descriptor(1), ints(&fields));
         let cell = large.cell();
         drop(large);
 
@@ -5974,14 +6061,14 @@ mod mutable_struct_list_tests {
         let mut list = MutableStructList::new();
         let kept = spare_handles();
         let handles: Vec<_> = (0..kept + 5)
-            .map(|n| list.allocate(descriptor(1), ints(&[n as isize])))
+            .map(|n| allocate_in(&mut list, descriptor(1), ints(&[n as isize])))
             .collect();
         let cells: Vec<_> = handles.iter().map(|handle| handle.cell()).collect();
         drop(handles);
 
         let spare = cells
             .iter()
-            .filter(|cell| cell.state() == MUTABLE_STRUCT_SPARE)
+            .filter(|cell| cell.state() == MUTABLE_STRUCT_LIVE)
             .count();
         let dead = cells
             .iter()
@@ -5995,7 +6082,7 @@ mod mutable_struct_list_tests {
     fn freeing_the_dead_takes_the_spares_too() {
         let mut list = MutableStructList::new();
         let handles: Vec<_> = (0..4)
-            .map(|n| list.allocate(descriptor(1), ints(&[n])))
+            .map(|n| allocate_in(&mut list, descriptor(1), ints(&[n])))
             .collect();
         let kept = handles[0].clone();
         drop(handles);
@@ -6008,7 +6095,7 @@ mod mutable_struct_list_tests {
         assert_eq!(int_at(&kept, 0), 0);
 
         // With no spare left the next one is new memory.
-        let next = list.allocate(descriptor(1), ints(&[9]));
+        let next = allocate_in(&mut list, descriptor(1), ints(&[9]));
         assert_eq!(list.cells.len(), 2);
         assert_eq!(int_at(&next, 0), 9);
     }
@@ -6016,8 +6103,8 @@ mod mutable_struct_list_tests {
     #[test]
     fn a_cycle_is_only_found_by_what_the_mark_did_not_reach() {
         let mut list = MutableStructList::new();
-        let a = list.allocate(descriptor(1), ints(&[0]));
-        let b = list.allocate(descriptor(1), ints(&[0]));
+        let a = allocate_in(&mut list, descriptor(1), ints(&[0]));
+        let b = allocate_in(&mut list, descriptor(1), ints(&[0]));
         a.set_index(0, SteelVal::MutableStruct(b.clone()));
         b.set_index(0, SteelVal::MutableStruct(a.clone()));
         let (a_cell, b_cell) = (a.cell(), b.cell());
@@ -6034,9 +6121,8 @@ mod mutable_struct_list_tests {
         assert_eq!(released.len(), 2);
         drop(released);
 
-        // Letting go of what they held let go of them.
-        assert_ne!(a_cell.state(), MUTABLE_STRUCT_LIVE);
-        assert_ne!(b_cell.state(), MUTABLE_STRUCT_LIVE);
+        // Letting go of what they held let go of them, and both were kept
+        // to be handed out again, which the heap takes back.
         assert_eq!(list.free_dead(), 2);
         assert!(list.cells.is_empty());
     }
@@ -6044,8 +6130,8 @@ mod mutable_struct_list_tests {
     #[test]
     fn what_the_mark_reached_is_left_alone() {
         let mut list = MutableStructList::new();
-        let reached = list.allocate(descriptor(1), ints(&[1]));
-        let missed = list.allocate(descriptor(1), ints(&[2]));
+        let reached = allocate_in(&mut list, descriptor(1), ints(&[1]));
+        let missed = allocate_in(&mut list, descriptor(1), ints(&[2]));
 
         list.mark_all_unreachable();
         assert!(!reached.cell().is_reachable());
@@ -6068,12 +6154,12 @@ mod mutable_struct_list_tests {
         let mut first = MutableStructList::new();
         let mut second = MutableStructList::new();
 
-        let handle = first.allocate(descriptor(1), ints(&[1, 2]));
+        let handle = allocate_in(&mut first, descriptor(1), ints(&[1, 2]));
         let cell = handle.cell();
         drop(handle);
-        assert_eq!(cell.state(), MUTABLE_STRUCT_SPARE);
+        assert_eq!(cell.state(), MUTABLE_STRUCT_LIVE);
 
-        let other = second.allocate(descriptor(1), ints(&[3, 4]));
+        let other = allocate_in(&mut second, descriptor(1), ints(&[3, 4]));
         assert_ne!(other.as_ptr(), cell.0.as_ptr() as *const u8);
         assert_eq!(second.cells.len(), 1);
         // It was handed back to the heap it came from, to free.
@@ -6086,7 +6172,7 @@ mod mutable_struct_list_tests {
         let (value, pair) = counted();
         let handle = {
             let mut list = MutableStructList::new();
-            list.allocate(descriptor(1), [value, SteelVal::IntV(7)].into_iter())
+            allocate_in(&mut list, descriptor(1), [value, SteelVal::IntV(7)].into_iter())
         };
 
         // A heap that goes away empties what it owns, since a cycle among
@@ -6112,8 +6198,8 @@ mod mutable_struct_list_tests {
         let (value, pair) = counted();
         {
             let mut list = MutableStructList::new();
-            let a = list.allocate(descriptor(1), [value, SteelVal::IntV(0)].into_iter());
-            let b = list.allocate(descriptor(1), ints(&[0, 0]));
+            let a = allocate_in(&mut list, descriptor(1), [value, SteelVal::IntV(0)].into_iter());
+            let b = allocate_in(&mut list, descriptor(1), ints(&[0, 0]));
             // A cycle, which no handle going away would have found.
             a.set_index(1, SteelVal::MutableStruct(b.clone()));
             b.set_index(1, SteelVal::MutableStruct(a.clone()));
