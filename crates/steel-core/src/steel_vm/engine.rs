@@ -547,6 +547,10 @@ impl EngineConfig {
     }
 }
 
+// The copy shares the heap, and every box, mutable vector and mutable struct
+// that exists, with the original. Each engine collects from its own roots
+// only, so don't keep running both: a collection in one empties cells that
+// only the other still uses.
 impl Clone for Engine {
     fn clone(&self) -> Self {
         let mut virtual_machine = self.virtual_machine.clone();

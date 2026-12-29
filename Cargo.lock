@@ -2902,6 +2902,7 @@ dependencies = [
 [[package]]
 name = "im-lists"
 version = "0.13.0"
+source = "git+https://github.com/mattwparas/im-lists.git?branch=mwp-repr-experiments#13bb2a53a0cb902e9458cd8248860b8d0aea4e1d"
 dependencies = [
  "allocator-api2",
  "generic_singleton",
@@ -4899,6 +4900,7 @@ dependencies = [
 [[package]]
 name = "steel-imbl"
 version = "7.1.0"
+source = "git+https://github.com/mattwparas/steel-imbl.git?branch=mwp-cleanup#ac0732c069e92c0dd36de14cc8c1904139e4ab76"
 dependencies = [
  "imbl-sized-chunks",
  "rand_core 0.9.5",
