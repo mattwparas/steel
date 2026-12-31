@@ -814,6 +814,26 @@ fn append(args: &mut [SteelVal]) -> Result<SteelVal> {
         }
 
         Ok(last)
+    } else if args.len() > 2 {
+        // Collect all the proper lists at once: repeated append_mut calls traverse
+        // the growing prefix each time, making append quadratic in the number of lists.
+        let mut lists = Vec::with_capacity(args.len());
+        for value in args.iter() {
+            if let SteelVal::ListV(list) = value {
+                if !list.is_empty() {
+                    lists.push(list);
+                }
+            } else {
+                stop!(TypeMismatch => "append expects a list, found: {}", value);
+            }
+        }
+
+        // Avoid rebuilding the sole nonempty list (including append with empty operands).
+        let appended = match lists.as_slice() {
+            [only] => (*only).clone(),
+            _ => lists.into_iter().collect(),
+        };
+        Ok(SteelVal::ListV(appended))
     } else if let Some((first, rest)) = args.split_first_mut() {
         let initial = if let SteelVal::ListV(ref mut l) = first {
             l
@@ -1151,6 +1171,17 @@ mod list_operation_tests {
 
     use super::*;
     use crate::rerrs::ErrorKind;
+
+    #[test]
+    fn append_rejects_a_non_list_before_the_final_argument() {
+        let mut args = [
+            crate::list![1i32],
+            SteelVal::IntV(2),
+            crate::list![3i32],
+        ];
+
+        assert_eq!(append(&mut args).unwrap_err().kind(), ErrorKind::TypeMismatch);
+    }
 
     #[test]
     fn cons_test_normal_input() {
